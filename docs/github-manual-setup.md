@@ -3,33 +3,41 @@
 What code can do is done in the repo. These GitHub-UI steps need the
 account owner. Do them in order; tick each box with date + initials.
 
-Repo facts (verified 12 Dec 2026): existing public repo
-`bhuwanb23/forge` on `main`; name `qnx-foundry` is free for `bhuwanb23`
-and in GitHub search. Spec 0.1.1 renames `forge` → `qnx-foundry`.
+Repo facts (verified 12 Dec 2026): public repo
+`bhuwanb23/qnx-foundry` on `main` (renamed from `forge`);
+name confirmed free before rename.
+
+Status after Phase 0 push: A and B and C are done (see ticks).
+D (project board), Arctic Vault, and website (Phase 13) stay manual.
 
 ## A. Repository (spec 0.1)
 
-- [ ] Rename repo `forge` → `qnx-foundry` (Settings → General → Repository
-      name). GitHub redirects old URLs. Update local remote after push.
-- [ ] Description: *The Missing Developer Platform for QNX 8.0*
-- [ ] Topics: `qnx`, `embedded`, `developer-tools`, `rust`, `porting`,
-      `qnx8`, `rtos`, `hackathon`
-- [ ] Settings → Features: enable Issues, Discussions, Projects;
-      disable Wiki.
+- [x] Rename repo `forge` → `qnx-foundry` (done 12 Dec 2026 via `gh repo rename`;
+      GitHub redirects old URLs. Local remote updated.)
+- [x] Description: *The Missing Developer Platform for QNX 8.0* (done)
+- [x] Topics: `qnx`, `embedded`, `developer-tools`, `rust`, `porting`,
+      `qnx8`, `rtos`, `hackathon` (done, verified by `gh repo view`)
+- [x] Settings → Features: enable Issues, Discussions, Projects;
+      disable Wiki. (done via API: has_issues/has_discussions/
+      has_projects=true, has_wiki=false)
 - [ ] Settings → General: enable "Preserve this repository" (Arctic Vault).
 - [ ] Website field: set to the Codelab URL in Phase 13.
 
 ## B. Branches and protection (spec 0.1.3, 0.4.7)
 
-- [ ] Create `develop` branch from `main` (done by script if push allowed).
-- [ ] Settings → Branches → protect `main`: require PR, require status
-      checks (the 7 CI jobs) before merge. `develop` optional; prefer same.
+- [x] Create `develop` branch from `main` (done, pushed).
+- [x] Settings → Branches → protect `main`: require PR, require status
+      checks (the 7 CI jobs) before merge. (done via API;
+      enforce_admins=false so the solo owner can still push fixes.
+      First runs on main + develop: success. `develop` protection optional.)
 
 ## C. Labels (spec 0.8.3)
 
 Create: `phase-0` … `phase-17`, `fix-rule`, `bug`, `enhancement`,
 `documentation`, `good first issue`, `help wanted`, `qnx-7-to-8`,
 `linux-porting`, `qemu`, `dashboard`, `ci`.
+Status: done 12 Dec 2026 via `gh label create --force` (all verified
+in `gh label list`; defaults bug/enhancement/documentation/etc. kept).
 (Templates already set default labels: bug_report → bug,
 feature_request → enhancement, new_fix_rule → fix-rule.)
 
