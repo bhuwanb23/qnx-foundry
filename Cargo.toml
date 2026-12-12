@@ -1,0 +1,35 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/foundry-cli",
+    "crates/foundry-core",
+    "crates/foundry-port",
+    "crates/foundry-analyze",
+    "crates/foundry-migrate",
+    "crates/foundry-dashboard",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "The Missing Developer Platform for QNX 8.0"
+repository = "https://github.com/bhuwanb23/qnx-foundry"
+
+# Phase 0 dependencies: pure-Rust only, so the skeleton builds on any host
+# (including this Windows dev machine, which has no C compiler).
+# Planned for later phases and added only when their feature is built:
+#   tokio, tree-sitter + tree-sitter-c/-cpp (needs a host C compiler),
+#   git2 (needs libgit2 headers), ratatui + crossterm, tera, reqwest,
+#   walkdir + ignore, serde_yaml, tracing, indicatif, owo-colors,
+#   pulldown-cmark, dirs, shellexpand, thiserror (if needed),
+#   dev-deps: assert_cmd, predicates, tempfile.
+# See docs/dev-environment.md "Dependency status".
+[workspace.dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+clap = { version = "4", features = ["derive"] }
+
+[profile.release]
+lto = true

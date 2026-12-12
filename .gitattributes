@@ -1,0 +1,11 @@
+# Enforce LF line endings for text files on every OS.
+* text=auto eol=lf
+
+# Binary files: do not diff, do not convert line endings.
+*.qcow2 binary
+*.img binary
+*.ifs binary
+*.png binary
+*.gif binary
+*.so binary
+*.a binary
