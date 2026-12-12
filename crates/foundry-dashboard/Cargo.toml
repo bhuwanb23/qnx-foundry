@@ -1,0 +1,10 @@
+[package]
+name = "foundry-dashboard"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "QNX Foundry live terminal dashboard (Phase 10, last priority)"
+
+[dependencies]
+anyhow.workspace = true
+foundry-core = { path = "../foundry-core" }

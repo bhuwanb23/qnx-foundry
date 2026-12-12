@@ -1,0 +1,12 @@
+[package]
+name = "foundry-analyze"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "QNX Foundry static analysis: buildfile linter and slog2 log analyzer (Phase 7)"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+foundry-core = { path = "../foundry-core" }

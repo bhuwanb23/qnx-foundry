@@ -1,0 +1,19 @@
+[package]
+name = "foundry-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "QNX Foundry command line interface (binary name: foundry)"
+
+[[bin]]
+name = "foundry"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+foundry-core = { path = "../foundry-core" }
+foundry-port = { path = "../foundry-port" }
+foundry-analyze = { path = "../foundry-analyze" }
+foundry-migrate = { path = "../foundry-migrate" }
+foundry-dashboard = { path = "../foundry-dashboard" }

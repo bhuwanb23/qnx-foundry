@@ -1,0 +1,12 @@
+[package]
+name = "foundry-port"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "QNX Foundry porting engine: build-system detection, qcc builds, fix rules, patches (Phase 5)"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+foundry-core = { path = "../foundry-core" }
