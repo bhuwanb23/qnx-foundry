@@ -2,47 +2,40 @@
 
 Research date: 12 December 2026
 Deadline: 15 December 2026, 2:00 pm Eastern Time (ET)
-Time left: about 3 days
+Time left at lock: about 3 days. Hackathon opened 2 Nov 2026 (6-week event).
 
-## What this folder is
+## Read in this order
 
-This folder has all research and templates for this hackathon.
-No code is in this folder yet. You asked for docs and brainstorming only.
+1. `README.md` — docs index. What each file is. Locked state. Hard truths.
+2. `04-IDEA-CANVAS.md` — locked idea: **QNX Foundry** (Category 4).
+3. `11-MASTER-IDEA-CLEAR.md` — full vision: all modules, ratings, submission-core rule.
+4. `12-TECH-STACK.md` — Rust + C stack. Rust QNX targets verified (Tier 3).
+5. `01-HACKATHON-RESEARCH.md` — verified rules, prizes, judging.
+6. `09-RESEARCH-CAT345-VERIFIED.md` + `10-MASTER-SOLUTION-RATED.md` — evidence and fair scores.
+7. `20-CHAT-ARCHIVE.md` — every pasted chat, checked. `13-DECISIONS-LOG.md` — decision history.
+8. `14-OPEN-QUESTIONS.md` — gates Q1–Q3. Answer these before any code.
 
-| File | Use it for |
-|---|---|
-| `01-HACKATHON-RESEARCH.md` | Full verified facts: dates, rules, categories, prizes, judging |
-| `02-3-DAY-PLAN.md` | Day-by-day plan for 12, 13, 14, 15 December |
-| `03-IDEA-PICKER.md` | Short idea list. Pick one idea fast. |
-| `04-IDEA-CANVAS.md` | One-page form to define your chosen idea |
-| `05-SUBMISSION-CHECKLIST.md` | Final checklist before you submit on Devpost |
-| `06-DEVPOST-DRAFT-TEMPLATE.md` | Copy-paste draft for the Devpost form |
-| `07-VIDEO-SCRIPT-TEMPLATE.md` | Script plan for the under-3-minute demo video |
-| `08-BRAINSTORM-NOTES.md` | Free notes space for team brainstorming |
+Templates for the end: `05` checklist, `06` Devpost draft, `07` video script, `08` notes.
+Old picker `03` and plan `02` are history. Locked docs above win if they differ.
 
-## Important warning
+## Locked idea in 30 seconds
 
-The deadline is very close.
-Do not spend day 1 on a big idea.
-Pick a small idea that runs in QEMU or on the host.
-A finished small project beats an unfinished big project.
+QNX Foundry is one Rust CLI for QNX 8.0 work:
+`doctor` → `scaffold` → `port` (star) → `migrate` → `analyze` → `qemu` → `trace` → `dashboard`, plus C `libqnxcompat` for missing pieces only.
+Submission core that must work on video: `doctor` + `port` + `qemu` + one proof port with QEMU tests passing. Rest is honest roadmap.
 
 ## First steps today
 
-1. Read `01-HACKATHON-RESEARCH.md` fully.
-2. Join the hackathon on Devpost.
-3. Get QNX Everywhere access.
-4. Run the official Quick Start and boot QNX 8.0 in QEMU.
-5. Pick one category and one idea from `03-IDEA-PICKER.md`.
-6. Fill `04-IDEA-CANVAS.md`.
-7. Follow `02-3-DAY-PLAN.md`.
+1. Answer Q1 in `14-OPEN-QUESTIONS.md`: SDP 8.0? QEMU boot? `qcc` hello-world on QNX?
+2. Answer Q2: pick 2–3 small proof libraries. Check oss.qnx.com + qnx-ports.
+3. Answer Q3: is `qnx-foundry` free on GitHub + Devpost?
+4. Only then: file-by-file code architecture. Still no code until base proof passes.
 
-## Sources
+## Official links
 
-- Official hackathon: https://qnx.devpost.com/
-- Official rules: https://qnx.devpost.com/rules
-- Official dates: https://qnx.devpost.com/details/dates
-- QNX press release: https://qnx.software/en/press-release/2026/qnx-launches-global-developer-hackathon
+- Hackathon: https://qnx.devpost.com/
+- Rules: https://qnx.devpost.com/rules
+- Dates: https://qnx.devpost.com/details/dates
 - QNX Everywhere: https://qnx.software/en/developers/get-started/qnx-everywhere
 
-Devpost is the final authority. If a blog or note differs from Devpost rules, trust Devpost.
+Devpost is final authority. If a blog or note differs from Devpost, trust Devpost.

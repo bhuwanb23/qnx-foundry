@@ -64,11 +64,11 @@ Honesty check: Video shows real QNX on screen? [ ] Must be Yes before submit. Ro
 
 ## Tech stack (see 12-TECH-STACK.md)
 
-- Host CLI: **Go 1.22+**, Cobra, Bubble Tea (dashboard, last), static binary `foundry`.
-- Fast parser: **Rust** crate `foundry-parse` (.kev/traceprinter, slog2, .build → JSON). Go fallback must exist.
-- QNX target: **C11/C++17** with `qcc` only (templates, libqnxcompat, proof port).
+- Host CLI: **Rust** (Cargo workspace, clap v4, tokio, tree-sitter + regex, serde), static binary `foundry`. Dashboard: ratatui + crossterm (last priority).
+- Rust QNX targets verified: `x86_64-pc-qnx`, `aarch64-unknown-qnx` for SDP 8.0+ (Tier 3 = may not work; roadmap only until tested).
+- QNX target: **C** with `qcc` only (libqnxcompat missing pieces, workloads, templates, proof port).
 - Build/QEMU: CMake/Meson/Autotools detect + QNX toolchain gen, `mkqnximage`, QEMU x86_64/aarch64, ssh/scp deploy/test, git format-patch, YAML rules DB.
-- Performance rules: streaming logs, bounded fix loop + timeouts, parallel `-j` builds, no orphan processes, pinned versions in doctor output.
+- Performance rules: streaming logs, bounded fix loop + timeouts, parallel `-j` builds, no orphan processes, pinned versions in doctor output. Git via git CLI first; `git2` optional.
 
 ## Judging fit
 
