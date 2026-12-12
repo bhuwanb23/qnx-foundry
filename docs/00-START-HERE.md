@@ -7,16 +7,16 @@ Time left at lock: about 3 days. Hackathon opened 2 Nov 2026 (6-week event).
 ## Read in this order
 
 1. `README.md` — docs index. What each file is. Locked state. Hard truths.
-2. `04-IDEA-CANVAS.md` — locked idea: **QNX Foundry** (Category 4).
-3. `11-MASTER-IDEA-CLEAR.md` — full vision: all modules, ratings, submission-core rule.
-4. `12-TECH-STACK.md` — Rust + C stack. Rust QNX targets verified (Tier 3).
-5. `01-HACKATHON-RESEARCH.md` — verified rules, prizes, judging.
-6. `09-RESEARCH-CAT345-VERIFIED.md` + `10-MASTER-SOLUTION-RATED.md` — evidence and fair scores.
-7. `20-CHAT-ARCHIVE.md` — every pasted chat, checked. `13-DECISIONS-LOG.md` — decision history.
-8. `14-OPEN-QUESTIONS.md` — gates Q1–Q3. Answer these before any code.
+2. `idea/04-IDEA-CANVAS.md` — locked idea: **QNX Foundry** (Category 4).
+3. `idea/11-MASTER-IDEA-CLEAR.md` — full vision: all modules, ratings, submission-core rule.
+4. `idea/12-TECH-STACK.md` — Rust + C stack. Rust QNX targets verified (Tier 3).
+5. `research/01-HACKATHON-RESEARCH.md` — verified rules, prizes, judging.
+6. `research/09-RESEARCH-CAT345-VERIFIED.md` + `research/10-MASTER-SOLUTION-RATED.md` — evidence and fair scores.
+7. `archive/20-CHAT-ARCHIVE.md` — every pasted chat, checked. `decisions/13-DECISIONS-LOG.md` — decision history.
+8. `decisions/14-OPEN-QUESTIONS.md` — gates Q1–Q3. Answer these before any code.
 
-Templates for the end: `05` checklist, `06` Devpost draft, `07` video script, `08` notes.
-Old picker `03` and plan `02` are history. Locked docs above win if they differ.
+Templates for the end: `submission/05` checklist, `submission/06` Devpost draft, `submission/07` video script, `decisions/08` notes.
+Old picker `research/03` and plan `plan/02` are history. Locked docs above win if they differ.
 
 ## Locked idea in 30 seconds
 
@@ -26,7 +26,7 @@ Submission core that must work on video: `doctor` + `port` + `qemu` + one proof 
 
 ## First steps today
 
-1. Answer Q1 in `14-OPEN-QUESTIONS.md`: SDP 8.0? QEMU boot? `qcc` hello-world on QNX?
+1. Answer Q1 in `decisions/14-OPEN-QUESTIONS.md`: SDP 8.0? QEMU boot? `qcc` hello-world on QNX?
 2. Answer Q2: pick 2–3 small proof libraries. Check oss.qnx.com + qnx-ports.
 3. Answer Q3: is `qnx-foundry` free on GitHub + Devpost?
 4. Only then: file-by-file code architecture. Still no code until base proof passes.

@@ -1,6 +1,6 @@
 # QNX Foundry — Tech Stack (Rust + C, User-Chosen 12 Dec 2026)
 
-Date: 12 Dec 2026. Idea locked from `docs/11-MASTER-IDEA-CLEAR.md`.
+Date: 12 Dec 2026. Idea locked from `idea/11-MASTER-IDEA-CLEAR.md`.
 Name: **QNX Foundry** (`qnx-foundry` — verify free on GitHub/Devpost before public repo).
 Category: **4 — Developer Tooling & Host Tools**. Licence: Apache 2.0.
 Supersedes the earlier Go-core draft in this file. Go is now only a fallback option, not the plan.
