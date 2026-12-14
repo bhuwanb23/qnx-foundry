@@ -1,14 +1,27 @@
-//! Subcommand dispatch for Phase 0.
-//!
-//! Every command is a stub in Phase 0. Each stub says which phase
-//! builds it. Stubs exit with a clear error, never a silent success.
+//! Subcommand dispatch.
+
+pub mod config;
 
 use anyhow::{bail, Result};
+use foundry_core::config::Config;
 
-use super::Commands;
+use crate::Commands;
 
-pub fn run(command: &Commands, _json: bool) -> Result<()> {
+/// Everything a command needs from the environment.
+pub struct Context {
+    /// Fully resolved configuration.
+    pub config: Config,
+    /// True when JSON output was requested.
+    pub json: bool,
+    /// True when only errors should be printed.
+    pub quiet: bool,
+    /// True when colour should be used.
+    pub color: bool,
+}
+
+pub fn run(command: &Commands, ctx: &Context) -> Result<()> {
     match command {
+        Commands::Config { action } => config::run(action, ctx),
         Commands::Doctor => stub("doctor", "Phase 2"),
         Commands::Scaffold => stub("scaffold", "Phase 3"),
         Commands::Port => stub("port", "Phase 5"),

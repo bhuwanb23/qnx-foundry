@@ -1,10 +1,31 @@
-//! Shared core for QNX Foundry.
+//! Shared core services for QNX Foundry (Phase 1).
 //!
-//! Phase 0 skeleton. Later phases add: config system, QNX compiler
-//! wrapper, QEMU process manager, SSH/SCP executor, git integration,
-//! and the report renderer. See `docs/dev-environment.md`.
+//! Six services, each usable without a real QNX environment because the
+//! outside world is injected behind a trait:
+//!
+//! - [`config`] — four-layer configuration (defaults, file, env, flags)
+//! - [`compiler`] — `qcc` wrapper, diagnostics parsing, stuck-build detection
+//! - [`qemu`] — instance state files, port choice, boot wait, clean shutdown
+//! - [`ssh`] — ephemeral SSH/SCP to a local QEMU guest
+//! - [`git`] — clone, branch, commit, patch set, PR description
+//! - [`report`] — one data model, four renderers (human, Markdown, HTML, JSON)
+//!
+//! Cross-cutting: [`logging`], [`paths`], [`proc`].
 
+pub mod buildsys;
+pub mod compiler;
 pub mod config;
+pub mod diagnostics;
+pub mod git;
+pub mod logging;
+pub mod paths;
+pub mod proc;
+pub mod qemu;
+pub mod report;
+pub mod ssh;
+
+#[doc(hidden)]
+pub mod testing;
 
 /// Crate name, used in `--version` output and reports.
 pub const CRATE_NAME: &str = "foundry-core";

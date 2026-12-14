@@ -1,12 +1,15 @@
 //! QNX Foundry command line entry point.
 //!
-//! Phase 0 skeleton: command list only. Each subcommand stub prints
-//! a "not implemented yet" notice and exits with code 2, so nobody
-//! mistakes a stub for a working feature. Feature logic lands in
-//! Phases 2-10. See `docs/plan/master_plan.md`.
+//! Phase 1 wires the shared core services and adds `foundry config`.
+//! Feature commands (doctor, port, qemu, ...) are still stubs that name
+//! the phase which builds them, so a stub can never look like a feature.
+
+use std::io::IsTerminal;
+use std::path::PathBuf;
 
 use anyhow::Result;
-use clap::{Parser, Subcommand};
+use clap::{ArgAction, Parser, Subcommand};
+use foundry_core::config::{Config, Level, OutputFormat, Overrides};
 
 mod commands;
 
@@ -14,15 +17,37 @@ mod commands;
 #[derive(Parser, Debug)]
 #[command(name = "foundry", version, about)]
 struct Cli {
-    /// Print machine-readable JSON output (where supported).
+    /// Print machine-readable JSON (sets output format to json).
     #[arg(long, global = true)]
     json: bool,
+
+    /// Print errors only.
+    #[arg(long, global = true)]
+    quiet: bool,
+
+    /// Config file to use instead of the default location.
+    #[arg(long, global = true, value_name = "PATH")]
+    config: Option<PathBuf>,
+
+    /// Increase log verbosity: -v info, -vv debug, -vvv trace.
+    #[arg(short, long, global = true, action = ArgAction::Count)]
+    verbose: u8,
+
+    /// Target architecture: x86_64 or aarch64.
+    #[arg(long, global = true, value_name = "ARCH")]
+    arch: Option<String>,
+
     #[command(subcommand)]
     command: Commands,
 }
 
 #[derive(Subcommand, Debug)]
 enum Commands {
+    /// Read, write, and check the configuration (Phase 1).
+    Config {
+        #[command(subcommand)]
+        action: commands::config::ConfigAction,
+    },
     /// Check host, SDP, QNX compiler, and QEMU setup (Phase 2).
     Doctor,
     /// Generate a new QNX project from a template (Phase 3).
@@ -41,7 +66,55 @@ enum Commands {
     Dashboard,
 }
 
-fn main() -> Result<()> {
+#[tokio::main]
+async fn main() -> Result<()> {
     let cli = Cli::parse();
-    commands::run(&cli.command, cli.json)
+
+    let mut overrides = Overrides {
+        config_path: cli.config.clone(),
+        ..Overrides::default()
+    };
+    if let Some(raw) = &cli.arch {
+        match raw.parse() {
+            Ok(arch) => overrides.arch = Some(arch),
+            Err(err) => {
+                eprintln!("foundry: {err}");
+                std::process::exit(2);
+            }
+        }
+    }
+    if cli.json {
+        overrides.format = Some(OutputFormat::Json);
+    } else if cli.quiet {
+        overrides.format = Some(OutputFormat::Quiet);
+    }
+
+    let config = match Config::load_with(&overrides) {
+        Ok(config) => config,
+        Err(err) => {
+            eprintln!("foundry: {err:#}");
+            std::process::exit(2);
+        }
+    };
+
+    let level = if cli.quiet {
+        Level::Error
+    } else {
+        config.output.log_level.more_verbose(cli.verbose)
+    };
+    foundry_core::logging::init(level, cli.json)?;
+
+    let color = config.output.color.enabled(
+        std::env::var_os("NO_COLOR").is_some(),
+        std::io::stdout().is_terminal(),
+    );
+
+    let ctx = commands::Context {
+        config,
+        json: matches!(overrides.format, Some(OutputFormat::Json)),
+        quiet: cli.quiet,
+        color,
+    };
+
+    commands::run(&cli.command, &ctx)
 }
