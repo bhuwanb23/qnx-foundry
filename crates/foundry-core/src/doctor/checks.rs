@@ -251,7 +251,7 @@ pub async fn sdp(host: &Host) -> Vec<CheckResult> {
 
     let found = sdp_version_file(host);
     out.push(match found {
-        Some((root, version)) if version.starts_with("8.0") => check(
+        Some((root, version)) if is_sdp_8(&version) => check(
             7,
             "QNX SDP version is 8.0",
             Category::Sdp,
@@ -491,19 +491,69 @@ fn read_sdp_version(root: &Path) -> Option<String> {
 }
 
 fn first_version(text: &str) -> Option<String> {
+    // An XML declaration starts with version="1.0"; that is the XML
+    // version, not the SDP version. Remove it before we scan.
+    let text = strip_xml_declaration(text);
+    if let Some(version) = marked_version(text) {
+        return Some(version);
+    }
     text.split(|c: char| c == '"' || c == '\'' || c.is_whitespace() || c == '>' || c == '<')
         .map(str::trim)
-        .find(|token| {
-            let mut parts = token.split('.');
-            let major = parts.next().unwrap_or("");
-            let minor = parts.next().unwrap_or("");
-            major.chars().all(|c| c.is_ascii_digit())
-                && !major.is_empty()
-                && minor.chars().all(|c| c.is_ascii_digit())
-                && !minor.is_empty()
-                && token.len() <= 12
-        })
+        .find(|token| is_version_token(token))
         .map(str::to_string)
+}
+
+/// Removes a leading `<?xml ... ?>` declaration, if present.
+fn strip_xml_declaration(text: &str) -> &str {
+    let trimmed = text.trim_start();
+    if trimmed.starts_with("<?xml") {
+        if let Some(end) = trimmed.find(" ?>").or_else(|| trimmed.find("? >")) {
+            return &trimmed[end + 3..];
+        }
+        if let Some(end) = trimmed.find("?>") {
+            return &trimmed[end + 2..];
+        }
+    }
+    text
+}
+
+/// Reads a version that sits next to an explicit `version` marker:
+/// `<version>8.0.1</version>`, `version="8.0.1"`, `version: 8.0.1`.
+fn marked_version(text: &str) -> Option<String> {
+    let lower = text.to_lowercase();
+    for marker in ["<version>", "version=", "version:", "version "] {
+        if let Some(pos) = lower.find(marker) {
+            let rest = &text[pos + marker.len()..];
+            let token: String = rest
+                .trim_start_matches(['"', '\'', ' ', '\t'])
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '.')
+                .collect();
+            let token = token.trim_end_matches('.');
+            if is_version_token(token) {
+                return Some(token.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// A token such as `8`, `8.0` or `8.0.1`: digit groups, short.
+fn is_version_token(token: &str) -> bool {
+    let mut parts = token.split('.');
+    let major = parts.next().unwrap_or("");
+    let minor = parts.next().unwrap_or("");
+    !major.is_empty()
+        && major.chars().all(|c| c.is_ascii_digit())
+        && !minor.is_empty()
+        && minor.chars().all(|c| c.is_ascii_digit())
+        && token.len() <= 12
+}
+
+/// Spec 2.4.2: major version 8 and minor version 0.
+fn is_sdp_8(version: &str) -> bool {
+    let mut parts = version.split('.');
+    parts.next() == Some("8") && parts.next() == Some("0")
 }
 
 /// Category 3: the QNX compiler (checks 11-15).

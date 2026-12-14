@@ -986,6 +986,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sdp_check_7_ignores_the_xml_declaration_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, host_dir, target_dir) = fake_sdp(dir.path());
+        std::fs::write(
+            root.join("version.xml"),
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<sdp><version>8.0.1</version></sdp>",
+        )
+        .unwrap();
+        std::fs::create_dir_all(&host_dir).unwrap();
+        let host = host_for_sdp(&root, &host_dir, &target_dir);
+        let checks = super::checks::sdp(&host).await;
+        let c7 = checks.iter().find(|c| c.id == 7).unwrap();
+        assert_eq!(
+            c7.status,
+            Status::Pass,
+            "the XML declaration version 1.0 is not the SDP version: {}",
+            c7.message
+        );
+        assert!(c7.message.contains("8.0.1"), "{}", c7.message);
+    }
+
+    #[tokio::test]
     async fn sdp_check_7_fails_when_no_version_file_exists() {
         let dir = tempfile::tempdir().unwrap();
         let (root, host_dir, target_dir) = fake_sdp(dir.path());
@@ -1026,6 +1048,20 @@ mod tests {
         let c9 = checks.iter().find(|c| c.id == 9).unwrap();
         assert_eq!(c9.status, Status::Fail);
         assert!(c9.message.contains("x86_64/lib/libc.so"));
+
+        // Libraries only at the arch root also count (mirrored installs).
+        for arch in ["x86_64", "aarch64le"] {
+            for lib in super::checks::QNX_LIBS {
+                let file = target_dir.join(arch).join(lib);
+                std::fs::write(&file, b"x").unwrap();
+            }
+        }
+        let checks = super::checks::sdp(&host).await;
+        assert_eq!(
+            checks.iter().find(|c| c.id == 9).unwrap().status,
+            Status::Pass,
+            "arch-root copies must pass check 9"
+        );
 
         // Empty environment: every SDP check skips, nothing panics.
         let bare = Host {
