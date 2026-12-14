@@ -2,7 +2,8 @@
 
 Date: 12 December 2026. Deadline: 15 Dec 2026, 2:00 pm ET.
 Project: **QNX Foundry** — one Rust CLI for QNX 8.0 work. Category 4. Licence Apache 2.0.
-Rule: **Docs only for now. No code, no repo, no submission yet.** User works on cats 3/4/5 only.
+State: Phase 0 (skeleton) and Phase 1 (core services) are built and pushed.
+User works on cats 3/4/5 only. Submission core is still `doctor` + `port` + `qemu`.
 
 ## Folder map
 
@@ -12,7 +13,8 @@ docs/
   00-START-HERE.md       <- entry point. Root only.
   research/              <- verified facts and fair ratings
   idea/                  <- locked idea canvas, master idea, tech stack
-  plan/                  <- day plan
+  plan/                  <- day plan, master plan, per-phase specs
+  architecture/          <- how the built code is organised
   decisions/             <- decisions log, open gates, brainstorm notes
   archive/               <- every pasted chat, checked
   submission/            <- final checklist, Devpost draft, video script
@@ -40,6 +42,7 @@ New work goes in the matching sub-folder. Do not dump files in `docs/` root.
 | 06 | `submission/06-DEVPOST-DRAFT-TEMPLATE.md` | Copy-paste submission text | Template |
 | 07 | `submission/07-VIDEO-SCRIPT-TEMPLATE.md` | <3 minute video plan | Template |
 | 08 | `decisions/08-BRAINSTORM-NOTES.md` | Free notes. Mirror of 13 for quick edits | Living |
+| 21 | `architecture/phase1-core-services.md` | Six core services, test seams, proven vs not proven | Living |
 
 ## Current locked state
 

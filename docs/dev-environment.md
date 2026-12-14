@@ -94,20 +94,27 @@ QNX community contributors.
 4. **QNX Rust target not found** — targets not installed. Run `rustup target add x86_64-pc-qnx aarch64-unknown-qnx`. Tier 3 targets may still fail to link; report honestly, do not claim support.
 5. **QEMU not found** — not in `PATH`. Install packages above and check `qemu-system-x86_64 --version`.
 
-## Dependency status (honest Phase 0 state)
+## Dependency status (honest Phase 1 state)
 
-Phase 0 uses pure-Rust crates only: `anyhow`, `serde`, `serde_json`,
-`clap` (derive). They compile with no C compiler and no native libraries.
+All crates are pure Rust, so the workspace builds with no C compiler and
+no system libraries:
 
-Planned later, each added only when its feature is built (see spec 0.5.2):
-`tokio`, `tree-sitter` + grammars (needs host C compiler), `git2`
-(needs libgit2), `ratatui`/`crossterm`, `tera`, `reqwest`, `walkdir` +
-`ignore`, `serde_yaml`, `tracing`, `indicatif`, `owo-colors`,
-`pulldown-cmark`, `dirs`, `shellexpand`; dev-deps `assert_cmd`,
-`predicates`, `tempfile`. Rationale: native deps break clean builds on
-hosts without a C toolchain (verified on the Phase 0 dev machine:
-no `gcc`, no `qcc` in PATH). The lockfile is committed; CI runs
-`cargo audit` on every push.
+- Phase 0: `anyhow`, `serde`, `serde_json`, `clap` (derive).
+- Phase 1 added: `tokio` (process, time, fs, net), `async-trait`, `toml`,
+  `dirs`, `regex`, `chrono`, `pulldown-cmark` (html), `tracing`,
+  `tracing-subscriber`; dev-dep `tempfile`.
+
+Still not added, with reasons:
+
+- `git2` (libgit2) — needs native headers. The git service uses the `git`
+  command line behind a small API, so a libgit2 backend can replace it.
+- `tree-sitter` + C/C++ grammars — needs a host C compiler. Phase 5.
+- `ratatui`/`crossterm` (Phase 10), `tera` (Phase 3), `reqwest` (only if
+  a feature needs the network).
+- `assert_cmd`/`predicates` — add with the CLI integration tests that use
+  them; the Phase 1 tests call the core API and the real binary directly.
+
+The lockfile is committed; CI runs `cargo audit` on every push.
 
 ## What CI does and does not do
 

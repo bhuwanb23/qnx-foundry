@@ -5,9 +5,10 @@
 ![Rust](https://img.shields.io/badge/rust-1.94.0%20pinned-orange.svg)
 ![QNX Global Hackathon 2026](https://img.shields.io/badge/QNX%20Global%20Hackathon-2026-8a2be2.svg)
 
-> **Status (Phase 0):** bootstrap skeleton only. The workspace builds and
-> its stub tests pass. No feature works yet. The list below is the plan,
-> not a claim. Each feature counts as done only after a QEMU-proven test.
+> **Status (Phase 1):** the shared engine is built and tested: config,
+> `qcc` wrapper, QEMU lifecycle, SSH/SCP, git, and reports. `foundry config`
+> works today. The feature commands below are still stubs. No QNX build or
+> QEMU run is claimed yet: gate Q1 (SDP 8.0 + QEMU + `qcc`) is still open.
 
 QNX Foundry is one CLI (`foundry`) plus a small C compatibility library
 (`libqnxcompat`) that removes the friction around QNX 8.0 development:
@@ -16,6 +17,14 @@ QNX 7.x code, analyzing buildfiles and logs, and running targets in QEMU.
 
 Built for the **QNX Global Hackathon 2026** (Category 4: Developer Tooling).
 Under active development; see `docs/plan/master_plan.md` for the roadmap.
+
+## Works today
+
+| Command | What it does | Phase |
+|---|---|---|
+| `foundry config init` | Write a commented `config.toml` with every default shown | 1 |
+| `foundry config show` | Print the resolved config (defaults + file + env + flags) | 1 |
+| `foundry config validate` | Check paths and ranges; exit 1 on errors | 1 |
 
 ## Planned features (coming soon)
 
