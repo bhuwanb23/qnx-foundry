@@ -1,0 +1,132 @@
+# Phase 2 — `foundry doctor`
+
+Date: 14 Dec 2026. Spec: `docs/plan/phase_2.md`.
+Code: `crates/foundry-core/src/doctor/`, `crates/foundry-cli/src/commands/doctor.rs`.
+
+`foundry doctor` answers one question: can this machine build and run QNX 8.0
+software? It runs 39 checks in 9 groups, then prints one of three verdicts.
+
+## Command
+
+```bash
+foundry doctor              # coloured checklist, details, verdict banner
+foundry doctor --json       # one JSON object on stdout, no colour
+foundry doctor --offline    # skip the two network checks
+foundry doctor --fix        # offer the automatable repairs, ask first
+foundry doctor --fix --yes  # apply without asking
+```
+
+Exit codes: `0` READY, `1` PARTIAL, `2` NOT READY. CI can gate on them.
+
+## What it checks
+
+| # | Check | Severity |
+|---|---|---|
+| 1-2 | `QNX_HOST`, `QNX_TARGET` are set | REQUIRED |
+| 3-4 | those paths are real directories | REQUIRED |
+| 5 | `$QNX_HOST/usr/bin` is in `PATH` | REQUIRED |
+| 6 | a QNX licence file exists (`QNX_LICENSE` or `~/.qnx/license`) | REQUIRED |
+| 7 | SDP version is 8.0 | REQUIRED |
+| 8 | four key QNX headers exist in the sysroot | REQUIRED |
+| 9 | `libc.so`, `libsocket.so`, `libm.so` per target arch | REQUIRED |
+| 10 | both `x86_64` and `aarch64le` targets are installed | RECOMMENDED |
+| 11-12 | `qcc` exists and `qcc --version` works | REQUIRED |
+| 13 | `qcc` compiles a C program for x86_64 | REQUIRED |
+| 14 | `qcc` compiles a C program for aarch64 | RECOMMENDED |
+| 15 | `q++` answers `--version` | RECOMMENDED |
+| 16-17 | `mkifs`; `nto*-ar` and `nto*-objdump` | RECOMMENDED |
+| 18 | `usemsg` | OPTIONAL |
+| 19 | note: `pidin` and friends are target-side tools | INFO |
+| 20-21 | Rust installed; version ≥ 1.94.0 | REQUIRED |
+| 22 | `rustup` available | RECOMMENDED |
+| 23-24 | QNX Rust targets for x86_64 and aarch64 | RECOMMENDED |
+| 25 | clippy and rustfmt components | OPTIONAL |
+| 26-27 | QEMU x86_64 and aarch64, version ≥ 7.0 | RECOMMENDED |
+| 28 | KVM access (Linux) | OPTIONAL |
+| 29 | a QNX image of at least 10 MB | OPTIONAL |
+| 30-31 | `ssh`, `scp` | RECOMMENDED |
+| 32 | git ≥ 2.40 | REQUIRED |
+| 33 | CMake ≥ 3.21 | RECOMMENDED |
+| 34 | `make` | RECOMMENDED |
+| 35 | Python ≥ 3.10 | OPTIONAL |
+| 36 | free disk space (5 GB pass, 2 GB fail) | RECOMMENDED |
+| 37 | total RAM | INFO |
+| 38 | QNX licence server reachable (TCP 443, 3s) | RECOMMENDED |
+| 39 | GitHub reachable (TCP 443, 3s) | OPTIONAL |
+
+Spec 2.2 says "32 checks" while sections 2.3-2.11 number 39. The numbering
+(1-39) is used because it is what the detail sections define.
+
+## How it runs
+
+1. Environment checks (1-6) first, in order.
+2. The seven middle groups run together with `tokio::join!`.
+3. Network checks (38-39) last, so timeouts never hold up the rest.
+4. Results are sorted by id before printing.
+
+Skip logic: when a prerequisite fails, dependants become `SKIP`, not
+`FAIL` (spec 2.12.2). With no QNX at all, 17 checks skip instead of 17
+failures.
+
+Verdict:
+
+- any REQUIRED check `FAIL` → `NOT_READY` (exit 2)
+- any REQUIRED check `WARN`, or any RECOMMENDED `FAIL`/`WARN` → `PARTIAL` (exit 1)
+- otherwise → `READY` (exit 0)
+
+A REQUIRED `WARN` (for example "version file not found, cannot confirm
+8.0") gives PARTIAL, not READY: the tool never claims a broken setup is
+fine.
+
+## JSON and CI
+
+Schema: `tool`, `version`, `timestamp`, `verdict`, `summary`
+(`total`, `passed`, `failed`, `warned`, `skipped`), `checks[]`, and
+`environment`. Each check has `id`, `name`, `category`, `severity`,
+`status`, `message`, `duration_ms`, plus `detail` and `fix` when it
+failed or warned.
+
+```bash
+# Gate a pipeline stage
+foundry doctor --json | jq -e '.verdict == "READY"'
+
+# Gate on one check
+foundry doctor --json | jq -e '.checks[] | select(.id == 13) | .status == "PASS"'
+
+# Read detected versions for build metadata
+foundry doctor --json | jq -r '.environment.qnx_sdp_version'
+```
+
+CI (`.github/workflows/ci.yml`, job `doctor`) runs the command on a runner
+with no SDP, asserts exit code 2, and validates the JSON shape. That is
+the documented "expected failure" mode.
+
+## `--fix`
+
+Automatable today: add `$QNX_HOST/usr/bin` to the shell profile (with a
+`.foundry-backup` copy), `rustup target add`, `rustup component add`.
+The plan prints first and asks unless `--yes` is given. Everything else,
+such as installing the SDP or QEMU, prints the exact command instead.
+
+## Deviations from the spec
+
+1. **One spinner, not one per check.** Checks run in parallel, so per-line
+   spinners would need a full terminal UI. A single line spinner runs on
+   stderr while checks execute and clears before the report.
+2. **Licence host is probed as `licensing.qnx.com`, then `qnx.com`.** The
+   exact host qcc contacts is not published; a 3-second TCP connect to
+   either counts as reachable.
+3. **`duration_ms` is 0 for pure filesystem checks** (they finish in under
+   a millisecond) and real for checks that run a command.
+4. **Windows `--fix` does not edit `PATH`.** There is no shell profile to
+   edit; the command says so instead of guessing.
+5. **`--offline` added.** The spec only lists network checks; a flag to
+   skip them helps air-gapped runs and tests.
+
+## Proof
+
+- `cargo test -p foundry-core doctor` — 15 tests: verdicts, skip chain,
+  JSON schema, banner, fix planning, profile backup, version parsing.
+- Manual run on this Windows host: 39 checks, 6s, verdict NOT_READY,
+  exit 2, valid JSON.
+- CI job `doctor` on Linux: exit 2 and JSON asserted on every push.

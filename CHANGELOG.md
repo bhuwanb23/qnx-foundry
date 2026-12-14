@@ -8,6 +8,18 @@ and this project uses [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `foundry doctor` (Phase 2): 39 checks in 9 groups, three verdicts with
+  exit codes 0/1/2, `--json` output for CI, `--offline`, and `--fix` for
+  the repairs that can be automated (PATH line, rustup targets and
+  components) with a backup before any profile edit. Check details name
+  what is wrong and the exact command to fix it.
+- Doctor skips dependants instead of repeating failures: a machine with no
+  QNX shows 4 failures and 17 skips, not 21 errors.
+- CI job `doctor` runs the command on Linux, asserts exit code 2, and
+  validates the JSON shape.
+
+#### Phase 1 core services
+
 - Phase 1 core services in `foundry-core`:
   - configuration with four layers (defaults, TOML file, `FOUNDRY_*`
     environment variables, command line flags), `~`/`$VAR` path expansion,

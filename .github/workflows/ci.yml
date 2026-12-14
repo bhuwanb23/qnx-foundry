@@ -82,6 +82,44 @@ jobs:
           key: test
       - run: cargo test --workspace --locked
 
+  doctor:
+    name: Doctor smoke test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.94.0"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: doctor
+      - run: cargo build --workspace --locked
+      # A GitHub runner has no QNX SDP, so NOT_READY (exit 2) is the
+      # expected result. This proves the command runs and its JSON is valid.
+      - name: Run doctor
+        run: |
+          set +e
+          ./target/debug/foundry doctor --json --offline > doctor.json
+          code=$?
+          set -e
+          echo "doctor exit code: $code"
+          test "$code" -eq 2
+      - name: Validate doctor JSON
+        run: |
+          python3 - <<'PY'
+          import json
+
+          report = json.load(open("doctor.json", encoding="utf-8"))
+          assert report["tool"] == "foundry-doctor"
+          assert report["verdict"] == "NOT_READY"
+          assert report["summary"]["total"] == 39
+          assert len(report["checks"]) == 39
+          assert report["environment"]["host_os"] == "linux"
+          ids = [check["id"] for check in report["checks"]]
+          assert ids == sorted(ids)
+          print("doctor JSON ok")
+          PY
+
   docs:
     name: Documentation build
     runs-on: ubuntu-latest

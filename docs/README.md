@@ -44,6 +44,7 @@ New work goes in the matching sub-folder. Do not dump files in `docs/` root.
 | 08 | `decisions/08-BRAINSTORM-NOTES.md` | Free notes. Mirror of 13 for quick edits | Living |
 | 21 | `architecture/phase1-core-services.md` | Six core services, test seams, proven vs not proven | Living |
 | 22 | `architecture/phase1-audit.md` | Spec vs code vs proof, line by line (1.1–1.8) | Living |
+| 23 | `architecture/phase2-doctor.md` | All 39 checks, verdicts, JSON/CI use, `--fix` | Living |
 
 ## Current locked state
 
