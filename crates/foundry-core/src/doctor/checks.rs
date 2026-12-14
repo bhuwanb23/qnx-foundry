@@ -216,7 +216,7 @@ fn license_check(host: &Host) -> CheckResult {
                 .pass(path.display().to_string());
         }
     }
-    let mut candidates = vec![host.home.join(".qnx").join("license")];
+    let mut candidates = vec![host.home.join(".qnx").join("license").join("licenses")];
     if let Some(value) = host.var("QNX_LICENSE") {
         candidates.push(PathBuf::from(value));
     }
@@ -238,9 +238,10 @@ fn has_license_file(path: &Path) -> bool {
     let Ok(entries) = std::fs::read_dir(path) else {
         return false;
     };
+    // One level only. A symlink loop must not hang doctor.
     entries.flatten().any(|entry| {
         let path = entry.path();
-        path.is_file() || has_license_file(&path)
+        path.is_file() && path.extension().map(|e| e == "lic").unwrap_or(false)
     })
 }
 

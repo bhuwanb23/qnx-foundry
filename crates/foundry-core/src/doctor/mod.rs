@@ -532,6 +532,9 @@ fn paint(text: &str, code: &str, enabled: bool) -> String {
 /// Ids whose failure makes another check meaningless.
 fn dependencies(id: u32) -> &'static [u32] {
     match id {
+        3 => &[1],
+        4 => &[2],
+        5 => &[1, 3],
         7 | 11 | 16 | 17 | 18 => &[1, 3],
         8..=10 => &[2, 4],
         12 => &[11],
@@ -766,6 +769,136 @@ mod tests {
         let text = report.render(false, false);
         assert!(!text.contains("What to fix"));
         assert!(text.contains("ENVIRONMENT READY"));
+    }
+
+    #[tokio::test]
+    async fn env_checks_1_to_6_pass_on_a_good_machine() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let host_dir = root.join("host").join("x86_64");
+        let bin = host_dir.join("usr").join("bin");
+        let target_dir = root.join("target");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&target_dir).unwrap();
+        let lic_dir = root
+            .join("home")
+            .join(".qnx")
+            .join("license")
+            .join("licenses");
+        std::fs::create_dir_all(&lic_dir).unwrap();
+        std::fs::write(lic_dir.join("qnx.lic"), b"x").unwrap();
+
+        let mut env = BTreeMap::new();
+        env.insert("QNX_HOST".into(), host_dir.display().to_string());
+        env.insert("QNX_TARGET".into(), target_dir.display().to_string());
+
+        let host = Host {
+            os: Os::current(),
+            arch: "x86_64".into(),
+            home: root.join("home"),
+            env,
+            path_dirs: vec![bin],
+            runner: Arc::new(crate::proc::SystemRunner),
+            image: None,
+            network: false,
+        };
+        let checks = super::checks::environment(&host).await;
+        assert_eq!(checks.len(), 6);
+        for c in &checks {
+            assert_eq!(
+                c.status,
+                Status::Pass,
+                "#{} {}: {}",
+                c.id,
+                c.name,
+                c.message
+            );
+            assert_eq!(
+                c.severity,
+                Severity::Required,
+                "check #{} must be REQUIRED",
+                c.id
+            );
+            assert_eq!(c.category, Category::Environment);
+        }
+    }
+
+    #[tokio::test]
+    async fn env_checks_fail_fast_when_vars_are_unset() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Host {
+            os: Os::current(),
+            arch: "x86_64".into(),
+            home: dir.path().to_path_buf(),
+            env: BTreeMap::new(),
+            path_dirs: Vec::new(),
+            runner: Arc::new(crate::proc::SystemRunner),
+            image: None,
+            network: false,
+        };
+        let checks = super::checks::environment(&host).await;
+        let by_id = |id: u32| checks.iter().find(|c| c.id == id).unwrap();
+        assert_eq!(by_id(1).status, Status::Fail);
+        assert!(by_id(1)
+            .fix
+            .as_deref()
+            .unwrap_or("")
+            .contains("qnxsdp-env.sh"));
+        assert_eq!(by_id(2).status, Status::Fail);
+        assert_eq!(
+            by_id(3).status,
+            Status::Skip,
+            "check 3 must skip when QNX_HOST is unset"
+        );
+        assert_eq!(by_id(4).status, Status::Skip);
+        assert_eq!(by_id(5).status, Status::Skip);
+        assert_eq!(by_id(6).status, Status::Fail);
+    }
+
+    #[tokio::test]
+    async fn env_checks_catch_stale_paths_and_missing_path_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("nope");
+        let mut env = BTreeMap::new();
+        env.insert("QNX_HOST".into(), missing.display().to_string());
+        env.insert("QNX_TARGET".into(), dir.path().display().to_string());
+        let host = Host {
+            os: Os::current(),
+            arch: "x86_64".into(),
+            home: dir.path().to_path_buf(),
+            env,
+            path_dirs: Vec::new(),
+            runner: Arc::new(crate::proc::SystemRunner),
+            image: None,
+            network: false,
+        };
+        let checks = super::checks::environment(&host).await;
+        let by_id = |id: u32| checks.iter().find(|c| c.id == id).unwrap();
+        assert_eq!(by_id(1).status, Status::Pass, "var is set");
+        assert_eq!(by_id(3).status, Status::Fail, "stale path must fail");
+        assert_eq!(by_id(5).status, Status::Fail, "bin not in PATH must fail");
+    }
+
+    #[tokio::test]
+    async fn env_checks_accept_qnx_license_var() {
+        let dir = tempfile::tempdir().unwrap();
+        let lic = dir.path().join("my.lic");
+        std::fs::write(&lic, b"x").unwrap();
+        let mut env = BTreeMap::new();
+        env.insert("QNX_LICENSE".into(), lic.display().to_string());
+        let host = Host {
+            os: Os::current(),
+            arch: "x86_64".into(),
+            home: dir.path().to_path_buf(),
+            env,
+            path_dirs: Vec::new(),
+            runner: Arc::new(crate::proc::SystemRunner),
+            image: None,
+            network: false,
+        };
+        let checks = super::checks::environment(&host).await;
+        let c6 = checks.iter().find(|c| c.id == 6).unwrap();
+        assert_eq!(c6.status, Status::Pass);
     }
 
     #[tokio::test]
