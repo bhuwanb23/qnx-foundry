@@ -38,10 +38,12 @@ Exit codes: `0` READY, `1` PARTIAL, `2` NOT READY. CI can gate on them.
 | 17 | `ntox86_64-ar`, `-objdump`, `ntoaarch64le-ar`, `-objdump` all exist | RECOMMENDED |
 | 18 | `usemsg` | OPTIONAL |
 | 19 | note: `pidin` and other QNX runtime utilities are target-side tools — they run on QNX, not on the host | INFO |
-| 20-21 | Rust installed; version ≥ 1.94.0 | REQUIRED |
-| 22 | `rustup` available | RECOMMENDED |
-| 23-24 | QNX Rust targets for x86_64 and aarch64 | RECOMMENDED |
-| 25 | clippy and rustfmt components | OPTIONAL |
+| 20 | `rustc --version` and `cargo --version` both exit 0 | REQUIRED |
+| 21 | Rust version ≥ 1.94.0 (minimum pinned in toolchain file) | REQUIRED |
+| 22 | `rustup --version` exits 0 | RECOMMENDED |
+| 23 | `x86_64-pc-nto-qnx800` in `rustup target list --installed` | RECOMMENDED |
+| 24 | `aarch64-unknown-nto-qnx800` in `rustup target list --installed` | RECOMMENDED |
+| 25 | clippy and rustfmt in `rustup component list --installed` (one combined line) | OPTIONAL |
 | 26-27 | QEMU x86_64 and aarch64, version ≥ 7.0 | RECOMMENDED |
 | 28 | KVM access (Linux) | OPTIONAL |
 | 29 | a QNX image of at least 10 MB | OPTIONAL |
@@ -126,9 +128,9 @@ such as installing the SDP or QEMU, prints the exact command instead.
 
 ## Proof
 
-- `cargo test -p foundry-core doctor` — 33 tests: verdicts, skip chain,
+- `cargo test -p foundry-core doctor` — 36 tests: verdicts, skip chain,
   JSON schema, banner, fix planning, profile backup, version parsing,
-  plus dedicated suites for checks 1-6, 7-10, and 11-15.
+  plus dedicated suites for checks 1-6, 7-10, 11-15, 16-19, and 20-25.
 - Manual run on this Windows host: 39 checks, 6s, verdict NOT_READY,
   exit 2, valid JSON.
 - CI job `doctor` on Linux: exit 2 and JSON asserted on every push.

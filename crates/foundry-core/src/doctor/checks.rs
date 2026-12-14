@@ -957,25 +957,61 @@ pub async fn rust(host: &Host) -> Vec<CheckResult> {
     let rustc = host.find("rustc");
     let cargo = host.find("cargo");
     let rustc_started = std::time::Instant::now();
-    let rustc_version = match &rustc {
-        Some(path) => host.version_output(path, &["--version"]).await.ok(),
+    // Spec 2.7.2: both rustc --version and cargo --version must exit 0.
+    // version_output hides exit codes, so use command_output here.
+    let rustc_out = match &rustc {
+        Some(path) => host.command_output(path, &["--version"]).await.ok(),
         None => None,
     };
+    let cargo_out = match &cargo {
+        Some(path) => host.command_output(path, &["--version"]).await.ok(),
+        None => None,
+    };
+    let rustc_ok = rustc_out.as_ref().is_some_and(|o| o.success());
+    let cargo_ok = cargo_out.as_ref().is_some_and(|o| o.success());
+    let rustc_text: Option<String> = rustc_out.and_then(|o| {
+        let text = if o.stdout.trim().is_empty() {
+            o.stderr
+        } else {
+            o.stdout
+        };
+        text.lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .map(str::to_string)
+    });
+    let rustc_version: Option<String> = if rustc_ok { rustc_text.clone() } else { None };
 
     let name = "Rust is installed";
-    let result = match (&rustc, &cargo, &rustc_version) {
-        (Some(_), Some(_), Some(text)) => {
-            let shown = super::host::parse_version(text)
+    let result = match (&rustc, &cargo) {
+        (Some(_), Some(_)) if rustc_ok && cargo_ok => {
+            let shown = rustc_text
+                .as_deref()
+                .and_then(super::host::parse_version)
                 .map(version_text)
-                .unwrap_or_else(|| text.clone());
+                .unwrap_or_else(|| rustc_text.clone().unwrap_or_default());
             check(20, name, Category::Rust, Severity::Required)
                 .pass(format!("rustc {shown}"))
                 .with_value(&shown)
         }
+        (Some(_), Some(_)) => {
+            let bad = if !rustc_ok && !cargo_ok {
+                "rustc and cargo"
+            } else if !rustc_ok {
+                "rustc"
+            } else {
+                "cargo"
+            };
+            check(20, name, Category::Rust, Severity::Required).fail(
+                format!("{bad} --version did not exit 0"),
+                "QNX Foundry is a Rust program, so both are needed.",
+                "Install Rust: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh",
+            )
+        }
         _ => check(20, name, Category::Rust, Severity::Required).fail(
-            "rustc or cargo is missing",
-            "QNX Foundry is a Rust program, so both are needed.",
-            "Install Rust: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh",
+            "Rust is not installed",
+            "QNX Foundry is a Rust program, so rustc and cargo are needed.",
+            "Install it via rustup: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh",
         ),
     };
     out.push(result.took(rustc_started));
@@ -992,12 +1028,12 @@ pub async fn rust(host: &Host) -> Vec<CheckResult> {
             }
             Some(found) => check(21, name, Category::Rust, Severity::Required).fail(
                 format!(
-                    "Rust {} is older than {}",
+                    "Rust {} is older than the minimum required version {}",
                     version_text(found),
                     version_text(MIN_RUST)
                 ),
                 "The workspace does not build with an older compiler.",
-                "Run rustup update stable.",
+                "Run rustup update stable to upgrade.",
             ),
             None => check(21, name, Category::Rust, Severity::Required).warn(
                 "Could not parse the rustc version",

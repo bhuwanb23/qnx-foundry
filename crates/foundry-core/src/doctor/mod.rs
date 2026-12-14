@@ -1474,6 +1474,145 @@ mod tests {
         assert_eq!(by_id(&checks2, 19).status, Status::Info);
     }
 
+    struct FakeRustRunner {
+        rustc_exit: i32,
+        cargo_exit: i32,
+        rustc_stdout: String,
+        rustup_exit: i32,
+        targets: String,
+        components: String,
+    }
+
+    #[async_trait::async_trait]
+    impl Runner for FakeRustRunner {
+        async fn run(&self, spec: &CommandSpec) -> anyhow::Result<ProcessOutput> {
+            let program = spec.program.to_string_lossy().to_lowercase();
+            let args: Vec<&str> = spec.args.iter().map(|a| a.as_str()).collect();
+            let (exit, stdout, stderr) = if program.contains("rustc") {
+                (self.rustc_exit, self.rustc_stdout.clone(), String::new())
+            } else if program.contains("cargo") {
+                (self.cargo_exit, "cargo 1.94.0".to_string(), String::new())
+            } else if program.contains("rustup") {
+                if args.contains(&"target") {
+                    (self.rustup_exit, self.targets.clone(), String::new())
+                } else if args.contains(&"component") {
+                    (self.rustup_exit, self.components.clone(), String::new())
+                } else {
+                    (self.rustup_exit, "rustup 1.28".to_string(), String::new())
+                }
+            } else {
+                (0, String::new(), String::new())
+            };
+            Ok(ProcessOutput {
+                exit_code: Some(exit),
+                stdout,
+                stderr,
+                ..Default::default()
+            })
+        }
+    }
+
+    fn rust_host(root: &std::path::Path, tools: &[&str], runner: FakeRustRunner) -> Host {
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for tool in tools {
+            write_tool(&bin, tool);
+        }
+        Host {
+            os: Os::current(),
+            arch: "x86_64".into(),
+            home: root.join("home"),
+            env: BTreeMap::new(),
+            path_dirs: vec![bin],
+            runner: Arc::new(runner),
+            image: None,
+            network: false,
+        }
+    }
+
+    fn good_rust_runner() -> FakeRustRunner {
+        FakeRustRunner {
+            rustc_exit: 0,
+            cargo_exit: 0,
+            rustc_stdout: "rustc 1.94.0 (hash 2026-01-01)".into(),
+            rustup_exit: 0,
+            targets: "x86_64-pc-nto-qnx800\naarch64-unknown-nto-qnx800\n".into(),
+            components: "clippy-x86_64\nrustfmt-x86_64\n".into(),
+        }
+    }
+
+    const ALL_RUST_TOOLS: [&str; 3] = ["rustc", "cargo", "rustup"];
+
+    #[tokio::test]
+    async fn rust_checks_20_to_25_pass_on_good_machine() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = rust_host(dir.path(), &ALL_RUST_TOOLS, good_rust_runner());
+        let checks = super::checks::rust(&host).await;
+        assert_eq!(checks.len(), 6);
+        for id in 20..=25 {
+            assert_eq!(
+                by_id(&checks, id).status,
+                Status::Pass,
+                "#{id}: {}",
+                by_id(&checks, id).message
+            );
+            assert_eq!(by_id(&checks, id).category, Category::Rust);
+        }
+        assert_eq!(by_id(&checks, 20).value.as_deref(), Some("1.94.0"));
+        assert_eq!(by_id(&checks, 20).severity, Severity::Required);
+        assert_eq!(by_id(&checks, 21).severity, Severity::Required);
+        assert_eq!(by_id(&checks, 22).severity, Severity::Recommended);
+        assert_eq!(by_id(&checks, 25).severity, Severity::Optional);
+    }
+
+    #[tokio::test]
+    async fn rust_checks_20_and_21_fail_on_bad_exit_and_old_version() {
+        // cargo --version exits 1: check 20 FAILs, names cargo.
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = good_rust_runner();
+        r.cargo_exit = 1;
+        let host = rust_host(dir.path(), &ALL_RUST_TOOLS, r);
+        let checks = super::checks::rust(&host).await;
+        assert_eq!(by_id(&checks, 20).status, Status::Fail);
+        assert!(by_id(&checks, 20).message.contains("cargo"));
+
+        // rustc older than the minimum: check 21 FAILs with spec wording.
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut r2 = good_rust_runner();
+        r2.rustc_stdout = "rustc 1.70.0".into();
+        let host2 = rust_host(dir2.path(), &ALL_RUST_TOOLS, r2);
+        let checks2 = super::checks::rust(&host2).await;
+        assert_eq!(by_id(&checks2, 20).status, Status::Pass);
+        assert_eq!(by_id(&checks2, 21).status, Status::Fail);
+        assert!(by_id(&checks2, 21).message.contains("older than"));
+    }
+
+    #[tokio::test]
+    async fn rust_check_23_to_25_warn_paths() {
+        // Target missing: checks 23/24 WARN with the rustup add fix.
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = good_rust_runner();
+        r.targets = "x86_64-unknown-linux-gnu\n".into();
+        let host = rust_host(dir.path(), &ALL_RUST_TOOLS, r);
+        let checks = super::checks::rust(&host).await;
+        assert_eq!(by_id(&checks, 23).status, Status::Warn);
+        assert_eq!(by_id(&checks, 24).status, Status::Warn);
+        assert!(by_id(&checks, 23)
+            .fix
+            .as_deref()
+            .unwrap_or("")
+            .contains("rustup target add x86_64-pc-nto-qnx800"));
+
+        // Components missing one tool: check 25 WARNs and names it.
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut r2 = good_rust_runner();
+        r2.components = "rustfmt-x86_64\n".into();
+        let host2 = rust_host(dir2.path(), &ALL_RUST_TOOLS, r2);
+        let checks2 = super::checks::rust(&host2).await;
+        assert_eq!(by_id(&checks2, 25).status, Status::Warn);
+        assert!(by_id(&checks2, 25).message.contains("clippy"));
+    }
+
     #[tokio::test]
     async fn empty_environment_is_not_ready_and_never_panics() {
         let dir = tempfile::tempdir().unwrap();
