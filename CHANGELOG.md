@@ -25,8 +25,20 @@ and this project uses [Semantic Versioning](https://semver.org/).
     Make, direct `qcc`).
 - `foundry config init|show|validate`, plus global `--json`, `--quiet`,
   `--config`, `-v`, and `--arch` flags.
-- 130 unit tests (125 in `foundry-core`) that need no QNX environment:
+- 141 unit tests (139 in `foundry-core`) that need no QNX environment:
   fake process runner, fake VM backend, temporary git repositories.
+- Phase 1 audit fixes after reading `docs/plan/phase_1.md` again:
+  - `Runner::run_streaming` and `Toolchain::build_streaming` send output
+    lines to a sink while the compiler runs (spec 1.2.3 step 3);
+  - `Toolchain::from_config` checks `qnx.host_dir`, `qnx.target_dir` and
+    `host_dir/usr/bin/qcc` with a message that names the expected path;
+  - QEMU stop asks the guest to shut down first (`GuestControl`,
+    `QemuManager::with_guest`) and waits 5s after the forced kill;
+  - git clone checks the URL, builds a `workspaces/<repo>-<stamp>` path,
+    and detects the default branch instead of assuming `main`;
+  - `Report::render_human_verbose` expands every location on `--verbose`.
+- `docs/architecture/phase1-audit.md`: every 1.1–1.8 item with its proof,
+  the three blocked lines, and the six deviations with reasons.
 
 #### Phase 0 bootstrap
 

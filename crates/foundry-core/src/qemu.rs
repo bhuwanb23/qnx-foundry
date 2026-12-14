@@ -282,6 +282,16 @@ pub trait HealthProbe: Send + Sync {
     async fn probe(&self, ssh_port: u16) -> bool;
 }
 
+/// Asks the guest operating system to shut down.
+///
+/// The real implementation is [`crate::ssh::SshExecutor`]. Without one, [`QemuManager::stop`]
+/// falls back to a signal, which is less clean for the disk image.
+#[async_trait]
+pub trait GuestControl: Send + Sync {
+    /// Runs the guest shutdown command. An error means the guest did not answer.
+    async fn shutdown_guest(&self) -> Result<()>;
+}
+
 /// Real backend: detached QEMU process, signals via `kill`/`taskkill`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SystemBackend;
@@ -401,6 +411,7 @@ pub struct QemuManager {
     backend: Arc<dyn VmBackend>,
     probe: Arc<dyn HealthProbe>,
     policy: WaitPolicy,
+    guest: Option<Arc<dyn GuestControl>>,
 }
 
 impl QemuManager {
@@ -418,7 +429,15 @@ impl QemuManager {
             backend,
             probe,
             policy,
+            guest: None,
         }
+    }
+
+    /// Adds a guest connection so [`Self::stop`] can shut the guest down
+    /// cleanly before it sends signals (spec 1.3.5).
+    pub fn with_guest(mut self, guest: Arc<dyn GuestControl>) -> Self {
+        self.guest = Some(guest);
+        self
     }
 
     /// Store used by this manager.
@@ -543,21 +562,57 @@ impl QemuManager {
             return Ok(StopOutcome::AlreadyStopped);
         }
 
+        // Graceful path: ask the guest OS to shut down, then wait for the
+        // QEMU process to exit on its own. A clean exit keeps the disk image
+        // consistent.
+        let mut guest_asked = false;
+        if state.status == InstanceStatus::Ready {
+            if let Some(guest) = &self.guest {
+                match guest.shutdown_guest().await {
+                    Ok(()) => guest_asked = true,
+                    Err(err) => tracing::debug!(
+                        error = %err,
+                        "guest shutdown command failed; using signals"
+                    ),
+                }
+            }
+        }
+        if guest_asked && self.wait_for_exit(state.pid, self.policy.stop_grace).await {
+            self.store.delete(name)?;
+            return Ok(StopOutcome::Stopped);
+        }
+
+        // Forced path: SIGTERM, wait 5s, then SIGKILL.
         self.backend.terminate(state.pid, false).await?;
+        if self.wait_for_exit(state.pid, Duration::from_secs(5)).await {
+            self.store.delete(name)?;
+            return Ok(StopOutcome::Stopped);
+        }
+        self.backend.terminate(state.pid, true).await?;
+        if !self.wait_for_exit(state.pid, Duration::from_secs(5)).await {
+            tracing::warn!(
+                pid = state.pid,
+                "QEMU did not exit after a forced kill; the state file was removed"
+            );
+        }
+        self.store.delete(name)?;
+        Ok(StopOutcome::Stopped)
+    }
+
+    /// Waits until the process is gone, returning true when it exited.
+    async fn wait_for_exit(&self, pid: u32, limit: Duration) -> bool {
         let step = Duration::from_millis(250);
         let mut waited = Duration::ZERO;
-        while waited < self.policy.stop_grace {
-            if !self.backend.is_running(state.pid) {
-                self.store.delete(name)?;
-                return Ok(StopOutcome::Stopped);
+        loop {
+            if !self.backend.is_running(pid) {
+                return true;
+            }
+            if waited >= limit {
+                return false;
             }
             tokio::time::sleep(step).await;
             waited += step;
         }
-
-        self.backend.terminate(state.pid, true).await?;
-        self.store.delete(name)?;
-        Ok(StopOutcome::Stopped)
     }
 
     /// Reads one instance and whether its process is alive.
@@ -631,6 +686,29 @@ mod tests {
                 true
             }
         }
+    }
+
+    /// Guest double: optionally removes the QEMU pid, as a clean poweroff would.
+    struct FakeGuest {
+        backend: Arc<FakeBackend>,
+        exits_cleanly: bool,
+        calls: Mutex<u32>,
+    }
+
+    #[async_trait]
+    impl GuestControl for FakeGuest {
+        async fn shutdown_guest(&self) -> Result<()> {
+            *self.calls.lock().unwrap() += 1;
+            if self.exits_cleanly {
+                self.backend.running.lock().unwrap().clear();
+            }
+            Ok(())
+        }
+    }
+
+    fn with_guest(mut h: Harness, guest: Arc<dyn GuestControl>) -> Harness {
+        h.manager = h.manager.with_guest(guest);
+        h
     }
 
     fn fast_policy() -> WaitPolicy {
@@ -862,6 +940,48 @@ mod tests {
         let outcome = h.manager.stop("default").await.unwrap();
         assert_eq!(outcome, StopOutcome::Stopped);
         assert!(h.manager.store().load("default").unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn stop_asks_a_ready_guest_to_shut_down_first() {
+        let h = harness(true, 0);
+        h.manager.boot("default", None).await.unwrap();
+        let guest = Arc::new(FakeGuest {
+            backend: h.backend.clone(),
+            exits_cleanly: true,
+            calls: Mutex::new(0),
+        });
+        let h = with_guest(h, guest.clone());
+
+        let outcome = h.manager.stop("default").await.unwrap();
+        assert_eq!(outcome, StopOutcome::Stopped);
+        assert_eq!(*guest.calls.lock().unwrap(), 1, "guest was not asked");
+        assert!(
+            h.backend.terminated.lock().unwrap().is_empty(),
+            "signals were used even though the guest exited cleanly"
+        );
+        assert!(h.manager.store().load("default").unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn stop_falls_back_to_signals_when_the_guest_stays_up() {
+        let h = harness(true, 0);
+        h.manager.boot("default", None).await.unwrap();
+        let guest = Arc::new(FakeGuest {
+            backend: h.backend.clone(),
+            exits_cleanly: false,
+            calls: Mutex::new(0),
+        });
+        let h = with_guest(h, guest.clone());
+
+        let outcome = h.manager.stop("default").await.unwrap();
+        assert_eq!(outcome, StopOutcome::Stopped);
+        assert_eq!(*guest.calls.lock().unwrap(), 1);
+        assert_eq!(
+            h.backend.terminated.lock().unwrap().as_slice(),
+            &[(4242, false)],
+            "expected one SIGTERM before the process went away"
+        );
     }
 
     #[tokio::test]

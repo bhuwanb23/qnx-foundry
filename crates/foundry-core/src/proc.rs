@@ -138,11 +138,26 @@ impl ProcessOutput {
     }
 }
 
+/// Receives output lines while a process still runs.
+pub type LineSink<'a> = &'a mut (dyn FnMut(&str) + Send);
+
 /// Runs child processes. The single seam for all external programs.
 #[async_trait]
 pub trait Runner: Send + Sync {
     /// Runs `spec` to completion or until its timeout.
     async fn run(&self, spec: &CommandSpec) -> Result<ProcessOutput>;
+
+    /// Runs `spec` and passes each output line to `sink` as it arrives.
+    ///
+    /// The default implementation cannot stream, so it sends the captured
+    /// output to the sink at the end. That keeps test doubles simple.
+    async fn run_streaming(&self, spec: &CommandSpec, sink: LineSink<'_>) -> Result<ProcessOutput> {
+        let output = self.run(spec).await?;
+        for line in output.stdout.lines().chain(output.stderr.lines()) {
+            sink(line);
+        }
+        Ok(output)
+    }
 }
 
 /// Real runner: starts the program and captures stdout and stderr.
@@ -167,29 +182,52 @@ where
     buf
 }
 
+/// Reads whole lines, sends each one to `tx`, and returns the full text.
+async fn read_lines<R>(pipe: Option<R>, tx: tokio::sync::mpsc::UnboundedSender<String>) -> String
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncBufReadExt;
+
+    let mut all = String::new();
+    let Some(pipe) = pipe else {
+        return all;
+    };
+    let mut lines = tokio::io::BufReader::new(pipe).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        all.push_str(&line);
+        all.push('\n');
+        let _ = tx.send(line);
+    }
+    all
+}
+
+fn spawn_child(spec: &CommandSpec) -> Result<tokio::process::Child> {
+    let mut cmd = tokio::process::Command::new(&spec.program);
+    cmd.args(&spec.args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    if let Some(cwd) = &spec.cwd {
+        cmd.current_dir(cwd);
+    }
+    for (key, value) in &spec.env {
+        cmd.env(key, value);
+    }
+    cmd.spawn().with_context(|| {
+        format!(
+            "could not start {} (check the path or install the package)",
+            spec.program.display()
+        )
+    })
+}
+
 #[async_trait]
 impl Runner for SystemRunner {
     async fn run(&self, spec: &CommandSpec) -> Result<ProcessOutput> {
-        let mut cmd = tokio::process::Command::new(&spec.program);
-        cmd.args(&spec.args)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
-        if let Some(cwd) = &spec.cwd {
-            cmd.current_dir(cwd);
-        }
-        for (key, value) in &spec.env {
-            cmd.env(key, value);
-        }
-
         let started = Instant::now();
-        let mut child = cmd.spawn().with_context(|| {
-            format!(
-                "could not start {} (check the path or install the package)",
-                spec.program.display()
-            )
-        })?;
+        let mut child = spawn_child(spec)?;
 
         let stdout_task = tokio::spawn(read_pipe(child.stdout.take()));
         let stderr_task = tokio::spawn(read_pipe(child.stderr.take()));
@@ -206,6 +244,48 @@ impl Runner for SystemRunner {
 
         let stdout = String::from_utf8_lossy(&stdout_task.await.unwrap_or_default()).into_owned();
         let stderr = String::from_utf8_lossy(&stderr_task.await.unwrap_or_default()).into_owned();
+
+        Ok(ProcessOutput {
+            exit_code,
+            stdout,
+            stderr,
+            duration_ms: started.elapsed().as_millis() as u64,
+            timed_out,
+        })
+    }
+
+    async fn run_streaming(&self, spec: &CommandSpec, sink: LineSink<'_>) -> Result<ProcessOutput> {
+        let started = Instant::now();
+        let mut child = spawn_child(spec)?;
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let stdout_task = tokio::spawn(read_lines(child.stdout.take(), tx.clone()));
+        let stderr_task = tokio::spawn(read_lines(child.stderr.take(), tx.clone()));
+        drop(tx);
+
+        let deadline = Instant::now() + Duration::from_secs(spec.timeout_secs);
+        let mut lines_open = true;
+        let (exit_code, timed_out) = loop {
+            tokio::select! {
+                line = rx.recv(), if lines_open => match line {
+                    Some(line) => sink(&line),
+                    None => lines_open = false,
+                },
+                status = child.wait() => {
+                    let code = status.ok().and_then(|s| s.code());
+                    break (code, false);
+                }
+                _ = tokio::time::sleep_until(deadline.into()) => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    break (None, true);
+                }
+            }
+        };
+
+        // The line readers return the full text as String.
+        let stdout = stdout_task.await.unwrap_or_default();
+        let stderr = stderr_task.await.unwrap_or_default();
 
         Ok(ProcessOutput {
             exit_code,
@@ -235,6 +315,22 @@ mod tests {
         assert!(out.success(), "stderr: {}", out.stderr);
         assert!(out.stdout.contains("hello"));
         assert_eq!(out.exit_code, Some(0));
+    }
+
+    #[tokio::test]
+    async fn streaming_sees_lines_before_exit() {
+        let mut seen = Vec::new();
+        let mut sink = |line: &str| seen.push(line.to_string());
+        let out = SystemRunner::new()
+            .run_streaming(&shell("echo one && echo two 1>&2"), &mut sink)
+            .await
+            .unwrap();
+        assert!(out.success(), "stderr: {}", out.stderr);
+        let trimmed: Vec<&str> = seen.iter().map(|l| l.trim()).collect();
+        assert!(trimmed.contains(&"one"), "lines: {seen:?}");
+        assert!(trimmed.contains(&"two"), "lines: {seen:?}");
+        assert!(out.stdout.contains("one"));
+        assert!(out.stderr.contains("two"));
     }
 
     #[tokio::test]

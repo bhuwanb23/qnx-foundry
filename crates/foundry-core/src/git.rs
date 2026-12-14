@@ -115,7 +115,16 @@ impl Git {
     }
 
     /// Clones `url` into `dest`.
+    ///
+    /// The URL is checked first, so a mistyped path fails with a clear
+    /// message instead of a git error.
     pub fn clone(&self, url: &str, dest: &Path, shallow: bool) -> Result<()> {
+        if !is_git_url(url) && !Path::new(url).is_dir() {
+            bail!(
+                "'{url}' is not a git remote URL; use https://host/owner/repo, git@host:owner/repo, \
+                 or a path to a local repository"
+            );
+        }
         if dest.exists() {
             bail!("clone destination already exists: {}", dest.display());
         }
@@ -139,6 +148,27 @@ impl Git {
     /// Name of the checked-out branch.
     pub fn current_branch(&self, repo: &Path) -> Result<String> {
         self.run_in(repo, &["rev-parse", "--abbrev-ref", "HEAD"])
+    }
+
+    /// Default branch of the cloned repository.
+    ///
+    /// Asks `origin/HEAD` first, then falls back to the checked-out branch,
+    /// then to `main`. Never assumes `main` when the repository says more.
+    pub fn default_branch(&self, repo: &Path) -> Result<String> {
+        if let Ok(text) = self.run_in(
+            repo,
+            &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+        ) {
+            if let Some(name) = text.strip_prefix("origin/") {
+                return Ok(name.to_string());
+            }
+        }
+        if let Ok(text) = self.current_branch(repo) {
+            if text != "HEAD" && !text.is_empty() {
+                return Ok(text);
+            }
+        }
+        Ok("main".to_string())
     }
 
     /// Creates and checks out `name` from the current HEAD.
@@ -277,6 +307,61 @@ pub fn migrate_branch_name(date: &str) -> String {
     format!("qnx-migrate/{date}")
 }
 
+/// True when `url` can be handed to `git clone`.
+///
+/// Accepts `https://`, `http://`, `ssh://`, `git://` and `file://` URLs, plus
+/// the scp-like `git@host:owner/repo` form.
+pub fn is_git_url(url: &str) -> bool {
+    let url = url.trim();
+    if url.is_empty() || url.chars().any(char::is_whitespace) {
+        return false;
+    }
+    for scheme in ["https://", "http://", "ssh://", "git://", "file://"] {
+        if let Some(rest) = url.strip_prefix(scheme) {
+            return !rest.trim_matches('/').is_empty();
+        }
+    }
+    // scp-like: something@host:path
+    match url.split_once(':') {
+        Some((authority, path)) => {
+            authority.contains('@')
+                && !authority.starts_with('/')
+                && !path.trim().is_empty()
+                && !path.starts_with("//")
+        }
+        None => false,
+    }
+}
+
+/// Repository name taken from a remote URL, for example `spdlog`.
+pub fn repo_name(url: &str) -> String {
+    let trimmed = url.trim().trim_end_matches('/');
+    let tail = trimmed.rsplit(['/', ':']).next().unwrap_or("repository");
+    let name = tail.strip_suffix(".git").unwrap_or(tail);
+    if name.is_empty() {
+        "repository".to_string()
+    } else {
+        name.to_string()
+    }
+}
+
+/// Clone destination: `<base>/workspaces/<repo>-<stamp>`.
+///
+/// The stamp keeps runs apart; reused workspaces are the caller's choice.
+pub fn workspace_path(base: &Path, url: &str, stamp: &str) -> PathBuf {
+    let safe: String = repo_name(url)
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    base.join("workspaces").join(format!("{safe}-{stamp}"))
+}
+
 /// Commit message for one auto-fix iteration.
 pub fn commit_message(iteration: u32, fixes: &[AppliedFix]) -> String {
     let subject = format!("fix(qnx): port to QNX 8.0 - iteration {iteration}");
@@ -378,6 +463,84 @@ mod tests {
     fn branch_names_follow_the_convention() {
         assert_eq!(port_branch_name("2026-12-14"), "qnx-port/2026-12-14");
         assert_eq!(migrate_branch_name("2026-12-14"), "qnx-migrate/2026-12-14");
+    }
+
+    #[test]
+    fn git_urls_are_checked_before_cloning() {
+        assert!(is_git_url("https://github.com/gabime/spdlog.git"));
+        assert!(is_git_url("http://git.example.org/x.git"));
+        assert!(is_git_url("ssh://git@host/owner/repo"));
+        assert!(is_git_url("git@github.com:gabime/spdlog.git"));
+        assert!(is_git_url("file:///tmp/repo"));
+
+        assert!(!is_git_url(""));
+        assert!(!is_git_url("spdlog"));
+        assert!(!is_git_url("not a url"));
+        assert!(!is_git_url("https://"));
+        assert!(!is_git_url("C:\\repos\\spdlog"));
+    }
+
+    #[test]
+    fn workspace_path_uses_repo_name_and_stamp() {
+        let base = Path::new("/data/qnx-foundry");
+        let path = workspace_path(
+            base,
+            "https://github.com/gabime/spdlog.git",
+            "2026-12-14T10-00-00",
+        );
+        assert_eq!(
+            path,
+            Path::new("/data/qnx-foundry/workspaces/spdlog-2026-12-14T10-00-00")
+        );
+        let scp = workspace_path(base, "git@github.com:owner/my.repo.git", "s1");
+        assert_eq!(scp, Path::new("/data/qnx-foundry/workspaces/my-repo-s1"));
+    }
+
+    #[test]
+    fn repo_name_strips_git_suffix_and_slashes() {
+        assert_eq!(repo_name("https://github.com/a/b/c.git"), "c");
+        assert_eq!(repo_name("git@host:owner/repo"), "repo");
+        assert_eq!(repo_name("https://github.com/a/b/"), "b");
+    }
+
+    #[test]
+    fn clone_refuses_a_non_git_url() {
+        let git = Git::discover().unwrap();
+        let err = git
+            .clone("spdlog", Path::new("target-tmp-clone"), true)
+            .unwrap_err();
+        assert!(err.to_string().contains("not a git remote URL"));
+    }
+
+    /// Real network check for the DoD line "clones a public GitHub reproduction".
+    ///
+    /// `#[ignore]` keeps CI offline-safe; run it by hand with
+    /// `cargo test -p foundry-core clone_public -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs network access to github.com"]
+    fn clone_public_github_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::discover().unwrap();
+        let dest = workspace_path(
+            dir.path(),
+            "https://github.com/octocat/Hello-World.git",
+            "dod",
+        );
+        git.clone("https://github.com/octocat/Hello-World.git", &dest, true)
+            .unwrap();
+
+        let state = git.inspect(&dest).unwrap();
+        assert!(state.is_repo);
+        assert_eq!(git.default_branch(&dest).unwrap(), "master");
+        assert!(dest.join("README").is_file());
+        println!("cloned into {}", dest.display());
+    }
+
+    #[test]
+    fn default_branch_falls_back_to_the_checked_out_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = init_repo(dir.path());
+        assert_eq!(git.default_branch(dir.path()).unwrap(), "main");
     }
 
     #[test]

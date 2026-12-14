@@ -143,6 +143,28 @@ impl SshExecutor {
         self
     }
 
+    /// Asks the guest to power off. Tries `shutdown`, then `slay procnto`.
+    ///
+    /// This is the graceful path of spec 1.3.5: it runs before any signal so
+    /// the disk image stays consistent.
+    pub async fn shutdown_guest(&self) -> Result<()> {
+        let shutdown = self.run("shutdown").await?;
+        if shutdown.success() {
+            return Ok(());
+        }
+        tracing::debug!(
+            exit = shutdown
+                .exit_code
+                .map(|c| c.to_string())
+                .unwrap_or_default(),
+            "guest 'shutdown' failed; trying 'slay procnto'"
+        );
+        self.run_checked("slay procnto")
+            .await
+            .map(|_| ())
+            .with_context(|| "could not shut the guest down with 'shutdown' or 'slay procnto'")
+    }
+
     /// Builds the `ssh` command for a remote command string.
     pub fn ssh_command(&self, remote_command: &str) -> CommandSpec {
         let mut spec = CommandSpec::new("ssh");
@@ -251,6 +273,8 @@ impl SshExecutor {
 
     /// True when the guest answers SSH.
     pub async fn health(&self) -> Result<bool> {
+        // `true` from PATH rather than /bin/true: QNX path layout differs by
+        // version and PATH always resolves.
         let result = self.run("true").await?;
         Ok(result.success())
     }
@@ -360,6 +384,13 @@ impl SshExecutor {
     /// Port this executor talks to.
     pub fn port(&self) -> u16 {
         self.port
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::qemu::GuestControl for SshExecutor {
+    async fn shutdown_guest(&self) -> Result<()> {
+        SshExecutor::shutdown_guest(self).await
     }
 }
 

@@ -410,6 +410,14 @@ impl Report {
 
     /// Terminal text. `color` adds ANSI escapes.
     pub fn render_human(&self, color: bool) -> String {
+        self.render_human_verbose(color, false)
+    }
+
+    /// Terminal text; `verbose` expands every location in each group.
+    ///
+    /// Without it a group shows at most five locations and a count, which
+    /// keeps long reports readable (spec 1.6.6).
+    pub fn render_human_verbose(&self, color: bool, verbose: bool) -> String {
         let summary = self.summary();
         let verdict = self.verdict();
         let mut out = String::new();
@@ -454,13 +462,14 @@ impl Report {
                 out.push_str(&paint(&head, group.severity.ansi(), color));
                 out.push('\n');
                 out.push_str(&format!("    {}\n", group.message));
-                for location in group.locations.iter().take(5) {
+                let shown = if verbose { group.locations.len() } else { 5 };
+                for location in group.locations.iter().take(shown) {
                     out.push_str(&format!("      - {location}\n"));
                 }
-                if group.locations.len() > 5 {
+                if group.locations.len() > shown {
                     out.push_str(&format!(
-                        "      ... and {} more (see the Markdown report)\n",
-                        group.locations.len() - 5
+                        "      ... and {} more (use --verbose or see the Markdown report)\n",
+                        group.locations.len() - shown
                     ));
                 }
                 if let Some(suggestion) = &group.suggestion {
@@ -735,6 +744,14 @@ mod tests {
         assert_eq!(value["result"]["summary"]["critical"], 2);
         assert_eq!(value["result"]["findings"].as_array().unwrap().len(), 3);
         assert_eq!(value["result"]["metadata"]["qnx_sdp"], "8.0");
+        // Schema keys every CI consumer can rely on.
+        for key in ["tool", "version", "timestamp"] {
+            assert!(value.get(key).is_some(), "missing top-level '{key}'");
+        }
+        for key in ["verdict", "summary", "findings", "metadata"] {
+            assert!(value["result"].get(key).is_some(), "missing result.{key}");
+        }
+        assert!(value["result"]["verdict"].is_string());
     }
 
     #[test]
@@ -751,6 +768,31 @@ mod tests {
     fn human_output_can_colour() {
         let text = sample().render_human(true);
         assert!(text.contains("\x1b["));
+    }
+
+    #[test]
+    fn verbose_human_output_expands_every_location() {
+        let mut report = Report::new("port", "demo");
+        for i in 0..7 {
+            report.push(
+                Finding::new(
+                    "qnx-header-epoll",
+                    Severity::Warning,
+                    "headers",
+                    "epoll is missing",
+                )
+                .at(format!("src/f{i}.c"), Some(1)),
+            );
+        }
+
+        let short = report.render_human(false);
+        assert!(short.contains("... and 2 more"), "short: {short}");
+
+        let long = report.render_human_verbose(false, true);
+        for i in 0..7 {
+            assert!(long.contains(&format!("src/f{i}.c")), "missing f{i}");
+        }
+        assert!(!long.contains("... and"));
     }
 
     #[test]

@@ -43,6 +43,7 @@ New work goes in the matching sub-folder. Do not dump files in `docs/` root.
 | 07 | `submission/07-VIDEO-SCRIPT-TEMPLATE.md` | <3 minute video plan | Template |
 | 08 | `decisions/08-BRAINSTORM-NOTES.md` | Free notes. Mirror of 13 for quick edits | Living |
 | 21 | `architecture/phase1-core-services.md` | Six core services, test seams, proven vs not proven | Living |
+| 22 | `architecture/phase1-audit.md` | Spec vs code vs proof, line by line (1.1–1.8) | Living |
 
 ## Current locked state
 

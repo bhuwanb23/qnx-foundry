@@ -13,7 +13,7 @@ use anyhow::{bail, Context, Result};
 
 use crate::config::{Arch, Config};
 use crate::diagnostics::{self, Diagnostic};
-use crate::proc::{CommandSpec, Runner};
+use crate::proc::{CommandSpec, LineSink, ProcessOutput, Runner};
 
 /// Libraries that exist inside QNX libc and must not be linked explicitly.
 pub const REDUNDANT_LIBS: [&str; 4] = ["-lpthread", "-lrt", "-ldl", "-lutil"];
@@ -32,14 +32,38 @@ impl Toolchain {
     ///
     /// Looks in `qnx.host_dir/usr/bin/qcc` first, then on `PATH`.
     pub fn from_config(config: &Config) -> Result<Self> {
-        let found = config
-            .qnx
-            .host_dir
-            .as_ref()
-            .map(|host| host.join("usr").join("bin").join("qcc"))
-            .filter(|path| path.is_file())
-            .or_else(|| crate::paths::find_in_path("qcc"));
-        let Some(qcc) = found else {
+        if let Some(host) = &config.qnx.host_dir {
+            if !host.is_dir() {
+                bail!(
+                    "qnx.host_dir is not a directory: {}; source the SDP environment script \
+                     or fix the setting",
+                    host.display()
+                );
+            }
+            let qcc = host.join("usr").join("bin").join("qcc");
+            if !qcc.is_file() {
+                bail!(
+                    "qcc is missing from {} (expected {}); check that this is a QNX SDP 8.0 \
+                     host tree",
+                    host.display(),
+                    qcc.display()
+                );
+            }
+            if let Some(target) = &config.qnx.target_dir {
+                if !target.is_dir() {
+                    bail!(
+                        "qnx.target_dir is not a directory: {}; check the setting or unset it",
+                        target.display()
+                    );
+                }
+            }
+            return Ok(Self {
+                qcc,
+                arch: config.qnx.arch,
+            });
+        }
+
+        let Some(qcc) = crate::paths::find_in_path("qcc") else {
             bail!(
                 "qcc not found. Source the QNX SDP 8.0 environment script (it sets QNX_HOST), \
                  or set qnx.host_dir in the config. See docs/dev-environment.md."
@@ -154,17 +178,21 @@ impl Toolchain {
     /// Runs a build command and parses its output.
     pub async fn build(&self, runner: &dyn Runner, spec: &CommandSpec) -> Result<BuildResult> {
         let output = runner.run(spec).await?;
-        let combined = format!("{}\n{}", output.stdout, output.stderr);
-        let diagnostics = diagnostics::parse(&combined);
-        Ok(BuildResult {
-            ok: output.success(),
-            exit_code: output.exit_code,
-            stdout: output.stdout,
-            stderr: output.stderr,
-            duration_ms: output.duration_ms,
-            timed_out: output.timed_out,
-            diagnostics,
-        })
+        Ok(BuildResult::from_output(output))
+    }
+
+    /// Runs a build and forwards each output line to `sink` while it runs.
+    ///
+    /// Use this in verbose mode so the user sees compile progress instead of
+    /// a frozen cursor (spec 1.2.3 step 3).
+    pub async fn build_streaming(
+        &self,
+        runner: &dyn Runner,
+        spec: &CommandSpec,
+        sink: LineSink<'_>,
+    ) -> Result<BuildResult> {
+        let output = runner.run_streaming(spec, sink).await?;
+        Ok(BuildResult::from_output(output))
     }
 }
 
@@ -188,6 +216,21 @@ pub struct BuildResult {
 }
 
 impl BuildResult {
+    /// Parses a finished process result into a build result.
+    pub fn from_output(output: ProcessOutput) -> Self {
+        let combined = format!("{}\n{}", output.stdout, output.stderr);
+        let diagnostics = diagnostics::parse(&combined);
+        Self {
+            ok: output.success(),
+            exit_code: output.exit_code,
+            stdout: output.stdout,
+            stderr: output.stderr,
+            duration_ms: output.duration_ms,
+            timed_out: output.timed_out,
+            diagnostics,
+        }
+    }
+
     /// Error messages only, as stable keys for comparison.
     pub fn error_keys(&self) -> Vec<String> {
         self.diagnostics
@@ -466,12 +509,31 @@ mod tests {
     }
 
     #[test]
-    fn missing_qcc_is_a_clear_error() {
+    fn missing_host_dir_is_a_clear_error() {
         let mut config = Config::default();
         config.qnx.host_dir = Some(PathBuf::from("/no/such/sdp"));
-        if crate::paths::find_in_path("qcc").is_none() {
-            let err = Toolchain::from_config(&config).unwrap_err();
-            assert!(err.to_string().contains("qcc not found"));
+        let err = Toolchain::from_config(&config).unwrap_err();
+        assert!(err.to_string().contains("qnx.host_dir is not a directory"));
+    }
+
+    #[test]
+    fn host_dir_without_qcc_names_the_expected_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.qnx.host_dir = Some(dir.path().to_path_buf());
+        let err = Toolchain::from_config(&config).unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("qcc is missing"), "{text}");
+        assert!(text.contains("usr"), "{text}");
+    }
+
+    #[test]
+    fn missing_qcc_on_path_is_a_clear_error() {
+        // Only meaningful when this host has no qcc (the usual case).
+        if crate::paths::find_in_path("qcc").is_some() {
+            return;
         }
+        let err = Toolchain::from_config(&Config::default()).unwrap_err();
+        assert!(err.to_string().contains("qcc not found"));
     }
 }
