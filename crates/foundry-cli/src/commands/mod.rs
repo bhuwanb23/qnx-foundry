@@ -1,6 +1,7 @@
 //! Subcommand dispatch.
 
 pub mod config;
+pub mod doctor;
 
 use anyhow::{bail, Result};
 use foundry_core::config::Config;
@@ -19,10 +20,11 @@ pub struct Context {
     pub color: bool,
 }
 
-pub fn run(command: &Commands, ctx: &Context) -> Result<()> {
+/// Runs a command and returns its exit code.
+pub async fn run(command: &Commands, ctx: &Context) -> Result<i32> {
     match command {
-        Commands::Config { action } => config::run(action, ctx),
-        Commands::Doctor => stub("doctor", "Phase 2"),
+        Commands::Config { action } => config::run(action, ctx).map(|()| 0),
+        Commands::Doctor(args) => doctor::run(args, ctx).await,
         Commands::Scaffold => stub("scaffold", "Phase 3"),
         Commands::Port => stub("port", "Phase 5"),
         Commands::Migrate => stub("migrate", "Phase 6"),
@@ -33,7 +35,7 @@ pub fn run(command: &Commands, ctx: &Context) -> Result<()> {
     }
 }
 
-fn stub(name: &str, phase: &str) -> Result<()> {
+fn stub(name: &str, phase: &str) -> Result<i32> {
     bail!("foundry {name} is not implemented yet; it is built in {phase}. See docs/plan/master_plan.md");
 }
 
@@ -43,7 +45,8 @@ mod tests {
 
     #[test]
     fn stubs_report_not_implemented() {
-        let err = stub("doctor", "Phase 2").unwrap_err();
+        let err = stub("port", "Phase 5").unwrap_err();
         assert!(err.to_string().contains("not implemented yet"));
+        assert!(err.to_string().contains("Phase 5"));
     }
 }

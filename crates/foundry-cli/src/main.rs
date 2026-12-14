@@ -49,7 +49,7 @@ enum Commands {
         action: commands::config::ConfigAction,
     },
     /// Check host, SDP, QNX compiler, and QEMU setup (Phase 2).
-    Doctor,
+    Doctor(commands::doctor::DoctorArgs),
     /// Generate a new QNX project from a template (Phase 3).
     Scaffold,
     /// Port a Linux C/C++ project to QNX 8.0 (Phase 5, star feature).
@@ -116,5 +116,9 @@ async fn main() -> Result<()> {
         color,
     };
 
-    commands::run(&cli.command, &ctx)
+    let code = commands::run(&cli.command, &ctx).await?;
+    if code != 0 {
+        std::process::exit(code);
+    }
+    Ok(())
 }

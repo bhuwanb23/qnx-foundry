@@ -1,0 +1,798 @@
+//! `foundry doctor` — environment health checker (Phase 2).
+//!
+//! 39 checks in 9 categories, run in parallel where safe, then one of three
+//! verdicts. Every check explains what is wrong and how to fix it, and the
+//! whole report is available as JSON for CI.
+//!
+//! Checks never modify the machine. Only `--fix` does, and it asks first.
+
+pub mod checks;
+pub mod fix;
+pub mod host;
+
+use std::path::Path;
+
+use serde::Serialize;
+
+pub use host::{Host, Os};
+
+/// How much a failed check matters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum Severity {
+    /// Without it, QNX Foundry cannot work.
+    Required,
+    /// Most features work; some are limited.
+    Recommended,
+    /// Nice to have.
+    Optional,
+}
+
+impl Severity {
+    /// Upper-case label used in JSON.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Severity::Required => "REQUIRED",
+            Severity::Recommended => "RECOMMENDED",
+            Severity::Optional => "OPTIONAL",
+        }
+    }
+}
+
+/// Outcome of one check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum Status {
+    /// Works.
+    Pass,
+    /// Broken.
+    Fail,
+    /// Present but not right, or cannot be confirmed.
+    Warn,
+    /// A prerequisite failed, so this was not run.
+    Skip,
+    /// A note, never a failure.
+    Info,
+}
+
+impl Status {
+    /// Icon used in the terminal.
+    pub fn icon(self) -> &'static str {
+        match self {
+            Status::Pass => "✅",
+            Status::Fail => "❌",
+            Status::Warn => "⚠️",
+            Status::Skip => "⏭️",
+            Status::Info => "ℹ️",
+        }
+    }
+
+    /// ANSI colour code for the terminal.
+    fn color(self) -> &'static str {
+        match self {
+            Status::Pass => "\x1b[32m",
+            Status::Fail => "\x1b[31m",
+            Status::Warn => "\x1b[33m",
+            Status::Skip => "\x1b[90m",
+            Status::Info => "\x1b[34m",
+        }
+    }
+
+    fn is_bad(self) -> bool {
+        matches!(self, Status::Fail | Status::Warn)
+    }
+}
+
+/// The nine check groups, in display order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum Category {
+    /// Checks 1-6.
+    Environment,
+    /// Checks 7-10.
+    Sdp,
+    /// Checks 11-15.
+    Compiler,
+    /// Checks 16-19.
+    Utilities,
+    /// Checks 20-25.
+    Rust,
+    /// Checks 26-29.
+    Qemu,
+    /// Checks 30-35.
+    HostTools,
+    /// Checks 36-37.
+    Resources,
+    /// Checks 38-39.
+    Network,
+}
+
+impl Category {
+    /// Stable label used in JSON and headings.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Category::Environment => "Environment Variables",
+            Category::Sdp => "QNX SDP 8.0 Installation",
+            Category::Compiler => "QNX Compiler (qcc)",
+            Category::Utilities => "QNX Build Utilities",
+            Category::Rust => "Rust Toolchain & QNX Targets",
+            Category::Qemu => "QEMU Installation",
+            Category::HostTools => "Host System Tools",
+            Category::Resources => "System Resources",
+            Category::Network => "Network Connectivity",
+        }
+    }
+}
+
+/// One check result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CheckResult {
+    /// 1-39, fixed by the spec.
+    pub id: u32,
+    /// Short name shown in the checklist.
+    pub name: String,
+    /// Group the check belongs to.
+    pub category: Category,
+    /// How much a failure matters.
+    pub severity: Severity,
+    /// Outcome.
+    pub status: Status,
+    /// One-line result.
+    pub message: String,
+    /// Full explanation, only on FAIL/WARN.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// How to fix it, only on FAIL/WARN.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fix: Option<String>,
+    /// How long the check took.
+    pub duration_ms: u64,
+    /// Detected version, used in the environment block.
+    #[serde(skip)]
+    pub value: Option<String>,
+}
+
+impl CheckResult {
+    /// Starts a result with an empty status; use a builder method next.
+    pub fn new(id: u32, name: impl Into<String>, category: Category, severity: Severity) -> Self {
+        Self {
+            id,
+            name: name.into(),
+            category,
+            severity,
+            status: Status::Info,
+            message: String::new(),
+            detail: None,
+            fix: None,
+            duration_ms: 0,
+            value: None,
+        }
+    }
+
+    /// Marks the check as passed.
+    pub fn pass(mut self, message: impl Into<String>) -> Self {
+        self.status = Status::Pass;
+        self.message = message.into();
+        self
+    }
+
+    /// Marks the check as failed, with an explanation and a fix.
+    pub fn fail(
+        mut self,
+        message: impl Into<String>,
+        detail: impl Into<String>,
+        fix: impl Into<String>,
+    ) -> Self {
+        self.status = Status::Fail;
+        self.message = message.into();
+        self.detail = non_empty(detail.into());
+        self.fix = non_empty(fix.into());
+        self
+    }
+
+    /// Marks a warning (or "cannot confirm").
+    pub fn warn(
+        mut self,
+        message: impl Into<String>,
+        detail: impl Into<String>,
+        fix: impl Into<String>,
+    ) -> Self {
+        self.status = Status::Warn;
+        self.message = message.into();
+        self.detail = non_empty(detail.into());
+        self.fix = non_empty(fix.into());
+        self
+    }
+
+    /// Marks the check as skipped.
+    pub fn skip(mut self, reason: impl Into<String>) -> Self {
+        self.status = Status::Skip;
+        self.message = format!("Skipped — {}", reason.into());
+        self
+    }
+
+    /// Marks an informational note.
+    pub fn info(mut self, message: impl Into<String>) -> Self {
+        self.status = Status::Info;
+        self.message = message.into();
+        self
+    }
+
+    /// Attaches a detected version for the environment block.
+    pub fn with_value(mut self, value: impl Into<String>) -> Self {
+        self.value = Some(value.into());
+        self
+    }
+
+    /// Stamps how long the check took.
+    ///
+    /// Pure filesystem checks finish in well under a millisecond, so their
+    /// `duration_ms` stays 0; command-backed checks report real numbers.
+    pub fn took(mut self, start: std::time::Instant) -> Self {
+        self.duration_ms = start.elapsed().as_millis() as u64;
+        self
+    }
+}
+
+fn non_empty(text: String) -> Option<String> {
+    if text.trim().is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+/// Overall result of the run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum Verdict {
+    /// All required and recommended checks pass.
+    Ready,
+    /// Required checks pass, but something recommended is missing.
+    Partial,
+    /// At least one required check fails.
+    NotReady,
+}
+
+impl Verdict {
+    /// Exit code convention from spec 2.14.4.
+    pub fn exit_code(self) -> i32 {
+        match self {
+            Verdict::Ready => 0,
+            Verdict::Partial => 1,
+            Verdict::NotReady => 2,
+        }
+    }
+
+    /// Stable label used in JSON.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Verdict::Ready => "READY",
+            Verdict::Partial => "PARTIAL",
+            Verdict::NotReady => "NOT_READY",
+        }
+    }
+}
+
+/// Counts by status.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct Summary {
+    /// Number of checks in the report.
+    pub total: usize,
+    /// Passed.
+    pub passed: usize,
+    /// Failed.
+    pub failed: usize,
+    /// Warned.
+    pub warned: usize,
+    /// Skipped.
+    pub skipped: usize,
+}
+
+/// Detected versions, printed as the environment block.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Environment {
+    /// Host OS family.
+    pub host_os: String,
+    /// Host CPU.
+    pub host_arch: String,
+    /// SDP version, when check 7 read it.
+    pub qnx_sdp_version: Option<String>,
+    /// qcc version, from check 12.
+    pub qcc_version: Option<String>,
+    /// rustc version, from check 20.
+    pub rust_version: Option<String>,
+    /// QEMU x86_64 version, from check 26.
+    pub qemu_x86_version: Option<String>,
+    /// QEMU aarch64 version, from check 27.
+    pub qemu_aarch64_version: Option<String>,
+}
+
+/// Everything one doctor run produced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DoctorReport {
+    /// All 39 checks, in id order.
+    pub checks: Vec<CheckResult>,
+    /// Detected versions.
+    pub environment: Environment,
+}
+
+impl DoctorReport {
+    /// Builds a report and fixes the skip chain.
+    pub fn new(mut checks: Vec<CheckResult>, environment: Environment) -> Self {
+        enforce_skips(&mut checks);
+        Self {
+            checks,
+            environment,
+        }
+    }
+
+    /// Counts by status.
+    pub fn summary(&self) -> Summary {
+        let mut out = Summary {
+            total: self.checks.len(),
+            ..Default::default()
+        };
+        for check in &self.checks {
+            match check.status {
+                Status::Pass => out.passed += 1,
+                Status::Fail => out.failed += 1,
+                Status::Warn => out.warned += 1,
+                Status::Skip => out.skipped += 1,
+                Status::Info => {}
+            }
+        }
+        out
+    }
+
+    /// Applies the verdict rules.
+    pub fn verdict(&self) -> Verdict {
+        let required_broken = self
+            .checks
+            .iter()
+            .any(|c| c.severity == Severity::Required && c.status == Status::Fail);
+        if required_broken {
+            return Verdict::NotReady;
+        }
+        let required_unknown = self
+            .checks
+            .iter()
+            .any(|c| c.severity == Severity::Required && c.status == Status::Warn);
+        let other = self.checks.iter().any(|c| {
+            c.severity != Severity::Required && matches!(c.status, Status::Fail | Status::Warn)
+        });
+        if required_unknown || other {
+            Verdict::Partial
+        } else {
+            Verdict::Ready
+        }
+    }
+
+    /// Checks that need a detail block, in checklist order.
+    pub fn problems(&self) -> Vec<&CheckResult> {
+        self.checks.iter().filter(|c| c.status.is_bad()).collect()
+    }
+
+    /// JSON document with the schema from spec 2.13.2.
+    pub fn to_json(&self, version: &str, timestamp: &str) -> String {
+        let summary = self.summary();
+        let value = serde_json::json!({
+            "tool": "foundry-doctor",
+            "version": version,
+            "timestamp": timestamp,
+            "verdict": self.verdict().as_str(),
+            "summary": {
+                "total": summary.total,
+                "passed": summary.passed,
+                "failed": summary.failed,
+                "warned": summary.warned,
+                "skipped": summary.skipped,
+            },
+            "checks": self.checks,
+            "environment": self.environment,
+        });
+        serde_json::to_string_pretty(&value).expect("doctor report serialises")
+    }
+
+    /// Terminal checklist, detail section, and verdict banner.
+    pub fn render(&self, color: bool, verbose: bool) -> String {
+        let mut out = String::new();
+        out.push_str(&format!(
+            "foundry doctor — {} checks\n\n",
+            self.checks.len()
+        ));
+
+        let mut current: Option<Category> = None;
+        for check in &self.checks {
+            if current != Some(check.category) {
+                if current.is_some() {
+                    out.push('\n');
+                }
+                out.push_str(&format!("{}\n", check.category.as_str()));
+                current = Some(check.category);
+            }
+            let icon = check.status.icon();
+            let line = format!("  {icon} {}", check.name);
+            out.push_str(&paint(&line, check.status.color(), color));
+            out.push_str(&format!("  {}\n", check.message));
+            if verbose && check.status == Status::Pass {
+                if let Some(detail) = &check.detail {
+                    out.push_str(&format!("      {detail}\n"));
+                }
+            }
+        }
+
+        let problems = self.problems();
+        if !problems.is_empty() {
+            out.push_str("\n──────────────────────────────────────────────────────\n");
+            out.push_str("What to fix\n\n");
+            for check in problems {
+                out.push_str(&paint(
+                    &format!(
+                        "{} (#{} {})\n",
+                        check.name,
+                        check.id,
+                        check.severity.as_str()
+                    ),
+                    "\x1b[1m",
+                    color,
+                ));
+                if let Some(detail) = &check.detail {
+                    out.push_str(&format!("  {detail}\n"));
+                }
+                if let Some(fix) = &check.fix {
+                    out.push_str(&format!("  Fix: {fix}\n"));
+                }
+                out.push('\n');
+            }
+        }
+
+        out.push_str(&self.banner(color));
+        out
+    }
+
+    /// The three-line verdict banner (spec 2.14).
+    pub fn banner(&self, color: bool) -> String {
+        let verdict = self.verdict();
+        let (icon, title, line2, line3, code) = match verdict {
+            Verdict::Ready => (
+                "✅",
+                "QNX FOUNDRY — ENVIRONMENT READY",
+                "All systems go. You can use all foundry",
+                "features with this machine.",
+                "\x1b[1;32m",
+            ),
+            Verdict::Partial => (
+                "⚠️ ",
+                "QNX FOUNDRY — ENVIRONMENT PARTIAL",
+                "Core features work. Some features are limited.",
+                "See above for what to fix.",
+                "\x1b[1;33m",
+            ),
+            Verdict::NotReady => (
+                "❌",
+                "QNX FOUNDRY — ENVIRONMENT NOT READY",
+                "Critical issues found. Foundry will not work",
+                "correctly until these are resolved.",
+                "\x1b[1;31m",
+            ),
+        };
+
+        let width = 56;
+        let mut out = String::new();
+        out.push_str(&paint(&format!("╔{}╗\n", "═".repeat(width)), code, color));
+        for text in [
+            format!("{icon} {title}"),
+            line2.to_string(),
+            line3.to_string(),
+        ] {
+            // Emoji take two columns, so pad by measured width, not chars.
+            let padding = (width - 2).saturating_sub(text_width(&text));
+            out.push_str(&paint(
+                &format!("║ {text}{} ║\n", " ".repeat(padding)),
+                code,
+                color,
+            ));
+        }
+        out.push_str(&paint(&format!("╚{}╝\n", "═".repeat(width)), code, color));
+
+        out.push_str(&format!(
+            "\n{} passed · {} failed · {} warned · {} skipped\n",
+            self.summary().passed,
+            self.summary().failed,
+            self.summary().warned,
+            self.summary().skipped
+        ));
+        if verdict == Verdict::Partial {
+            out.push_str("Run `foundry doctor --fix` to see the exact fix commands.\n");
+        }
+        out
+    }
+}
+
+/// Rough terminal width: emoji and symbols count as two columns.
+fn text_width(text: &str) -> usize {
+    text.chars()
+        .map(|c| match c {
+            '\u{FE0F}' => 0,
+            '\u{2705}' | '\u{274C}' | '\u{26A0}' | '\u{23ED}' | '\u{2139}' => 2,
+            c if (c as u32) >= 0x1F300 => 2,
+            _ => 1,
+        })
+        .sum()
+}
+
+fn paint(text: &str, code: &str, enabled: bool) -> String {
+    if enabled {
+        format!("{code}{text}\x1b[0m")
+    } else {
+        text.to_string()
+    }
+}
+
+/// Ids whose failure makes another check meaningless.
+fn dependencies(id: u32) -> &'static [u32] {
+    match id {
+        7 | 11 | 16 | 17 | 18 => &[1, 3],
+        8..=10 => &[2, 4],
+        12 => &[11],
+        13 | 14 => &[11, 12],
+        15 => &[11],
+        21 => &[20],
+        23..=25 => &[22],
+        _ => &[],
+    }
+}
+
+/// Turns checks with a failed prerequisite into SKIP, so one root cause
+/// does not produce fifteen failures (spec 2.12.2).
+fn enforce_skips(checks: &mut [CheckResult]) {
+    for index in 0..checks.len() {
+        let deps = dependencies(checks[index].id);
+        if deps.is_empty() {
+            continue;
+        }
+        let blocker = deps.iter().find_map(|dep| {
+            checks
+                .iter()
+                .find(|c| c.id == *dep && matches!(c.status, Status::Fail | Status::Skip))
+                .map(|c| format!("#{} {}", c.id, c.name))
+        });
+        if let Some(blocker) = blocker {
+            let check = &mut checks[index];
+            check.status = Status::Skip;
+            check.detail = None;
+            check.fix = None;
+            check.message = format!("Skipped — requires {blocker} to pass first");
+        }
+    }
+}
+
+/// Runs all checks on `host`.
+///
+/// Environment checks run first and in order. The seven middle groups run
+/// together. Network checks run last because they can wait on timeouts.
+pub async fn diagnose(host: &Host, image: Option<&Path>) -> DoctorReport {
+    let mut all = checks::environment(host).await;
+
+    let (mut sdp, mut compiler, mut utilities, mut rust_tool, mut qemu_checks, mut tools, mut res) = tokio::join!(
+        checks::sdp(host),
+        checks::compiler(host),
+        checks::utilities(host),
+        checks::rust(host),
+        checks::qemu(host, image),
+        checks::host_tools(host),
+        checks::resources(host),
+    );
+
+    all.append(&mut sdp);
+    all.append(&mut compiler);
+    all.append(&mut utilities);
+    all.append(&mut rust_tool);
+    all.append(&mut qemu_checks);
+    all.append(&mut tools);
+    all.append(&mut res);
+
+    let mut network = checks::network(host).await;
+    all.append(&mut network);
+    all.sort_by_key(|check| check.id);
+
+    let environment = Environment {
+        host_os: host.os.as_str().to_string(),
+        host_arch: host.arch.clone(),
+        qnx_sdp_version: value_of(&all, 7),
+        qcc_version: value_of(&all, 12),
+        rust_version: value_of(&all, 20),
+        qemu_x86_version: value_of(&all, 26),
+        qemu_aarch64_version: value_of(&all, 27),
+    };
+
+    DoctorReport::new(all, environment)
+}
+
+fn value_of(checks: &[CheckResult], id: u32) -> Option<String> {
+    checks
+        .iter()
+        .find(|check| check.id == id)
+        .and_then(|check| check.value.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    fn sample_checks() -> Vec<CheckResult> {
+        vec![
+            CheckResult::new(
+                1,
+                "QNX_HOST is set",
+                Category::Environment,
+                Severity::Required,
+            )
+            .pass("QNX_HOST=/opt/qnx800/host"),
+            CheckResult::new(
+                11,
+                "qcc binary exists",
+                Category::Compiler,
+                Severity::Required,
+            )
+            .fail("qcc not found", "no compiler", "install SDP"),
+            CheckResult::new(
+                12,
+                "qcc --version works",
+                Category::Compiler,
+                Severity::Required,
+            )
+            .pass("unreachable in real life"),
+            CheckResult::new(
+                16,
+                "mkifs is available",
+                Category::Utilities,
+                Severity::Recommended,
+            )
+            .warn("mkifs not found", "linter only", "install SDP"),
+            CheckResult::new(19, "note", Category::Utilities, Severity::Optional)
+                .info("target-side only"),
+        ]
+    }
+
+    #[test]
+    fn verdict_is_not_ready_when_a_required_check_fails() {
+        let report = DoctorReport::new(sample_checks(), Environment::default());
+        assert_eq!(report.verdict(), Verdict::NotReady);
+        assert_eq!(report.verdict().exit_code(), 2);
+    }
+
+    #[test]
+    fn failed_prerequisite_skips_dependents() {
+        let report = DoctorReport::new(sample_checks(), Environment::default());
+        let version = report.checks.iter().find(|c| c.id == 12).unwrap();
+        assert_eq!(version.status, Status::Skip);
+        assert!(version.message.contains("#11"), "{}", version.message);
+    }
+
+    #[test]
+    fn partial_when_only_recommended_checks_fail() {
+        let checks = vec![
+            CheckResult::new(1, "required", Category::Environment, Severity::Required).pass("ok"),
+            CheckResult::new(
+                16,
+                "optional tool",
+                Category::Utilities,
+                Severity::Recommended,
+            )
+            .warn("missing", "some features", "install"),
+        ];
+        let report = DoctorReport::new(checks, Environment::default());
+        assert_eq!(report.verdict(), Verdict::Partial);
+        assert_eq!(report.verdict().exit_code(), 1);
+    }
+
+    #[test]
+    fn ready_when_everything_passes() {
+        let checks = vec![
+            CheckResult::new(1, "required", Category::Environment, Severity::Required).pass("ok"),
+            CheckResult::new(19, "note", Category::Utilities, Severity::Optional).info("hello"),
+        ];
+        let report = DoctorReport::new(checks, Environment::default());
+        assert_eq!(report.verdict(), Verdict::Ready);
+        assert_eq!(report.verdict().exit_code(), 0);
+        assert!(report.problems().is_empty());
+    }
+
+    #[test]
+    fn json_matches_the_documented_schema() {
+        let report = DoctorReport::new(sample_checks(), Environment::default());
+        let json = report.to_json("0.1.0", "2026-12-14T10:00:00Z");
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["tool"], "foundry-doctor");
+        assert_eq!(value["version"], "0.1.0");
+        assert_eq!(value["verdict"], "NOT_READY");
+        assert_eq!(value["summary"]["total"], 5);
+        assert_eq!(value["summary"]["failed"], 1);
+        assert_eq!(value["summary"]["warned"], 1);
+        assert_eq!(value["summary"]["skipped"], 1);
+        let first = &value["checks"][0];
+        for key in [
+            "id",
+            "name",
+            "category",
+            "severity",
+            "status",
+            "message",
+            "duration_ms",
+        ] {
+            assert!(first.get(key).is_some(), "missing {key}");
+        }
+        assert_eq!(first["severity"], "REQUIRED");
+        for key in [
+            "host_os",
+            "host_arch",
+            "qnx_sdp_version",
+            "qcc_version",
+            "rust_version",
+            "qemu_x86_version",
+            "qemu_aarch64_version",
+        ] {
+            assert!(
+                value["environment"].get(key).is_some(),
+                "missing env {}",
+                key
+            );
+        }
+    }
+
+    #[test]
+    fn human_output_shows_details_only_for_problems() {
+        let report = DoctorReport::new(sample_checks(), Environment::default());
+        let text = report.render(false, false);
+        assert!(text.contains("What to fix"));
+        assert!(text.contains("install SDP"));
+        assert!(text.contains("NOT READY"));
+        assert!(text.contains("✅"));
+        assert!(text.contains("❌"));
+    }
+
+    #[test]
+    fn clean_report_has_no_detail_section() {
+        let checks =
+            vec![
+                CheckResult::new(1, "required", Category::Environment, Severity::Required)
+                    .pass("ok")
+                    .with_value("8.0"),
+            ];
+        let report = DoctorReport::new(checks, Environment::default());
+        let text = report.render(false, false);
+        assert!(!text.contains("What to fix"));
+        assert!(text.contains("ENVIRONMENT READY"));
+    }
+
+    #[tokio::test]
+    async fn empty_environment_is_not_ready_and_never_panics() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Host {
+            os: Os::current(),
+            arch: "x86_64".into(),
+            home: dir.path().to_path_buf(),
+            env: BTreeMap::new(),
+            path_dirs: Vec::new(),
+            runner: Arc::new(crate::proc::SystemRunner),
+            image: None,
+            network: false,
+        };
+        let report = diagnose(&host, None).await;
+        assert_eq!(report.verdict(), Verdict::NotReady);
+        let host_check = report.checks.iter().find(|c| c.id == 1).unwrap();
+        assert_eq!(host_check.status, Status::Fail);
+        let qcc = report.checks.iter().find(|c| c.id == 11).unwrap();
+        assert_eq!(qcc.status, Status::Skip, "qcc should skip without QNX_HOST");
+        // Network checks are skipped in offline mode.
+        assert!(report
+            .checks
+            .iter()
+            .filter(|c| c.id >= 38)
+            .all(|c| c.status == Status::Skip));
+        assert_eq!(report.checks.len(), 39);
+    }
+}

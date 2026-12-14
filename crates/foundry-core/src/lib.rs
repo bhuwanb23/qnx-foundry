@@ -16,6 +16,7 @@ pub mod buildsys;
 pub mod compiler;
 pub mod config;
 pub mod diagnostics;
+pub mod doctor;
 pub mod git;
 pub mod logging;
 pub mod paths;
