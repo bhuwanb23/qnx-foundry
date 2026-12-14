@@ -34,9 +34,10 @@ Exit codes: `0` READY, `1` PARTIAL, `2` NOT READY. CI can gate on them.
 | 13 | `qcc` compiles a C program for x86_64 | REQUIRED |
 | 14 | `qcc` compiles a C program for aarch64le | RECOMMENDED |
 | 15 | `q++` at `$QNX_HOST/usr/bin/q++` exits 0 on `--version` | RECOMMENDED |
-| 16-17 | `mkifs`; `nto*-ar` and `nto*-objdump` | RECOMMENDED |
+| 16 | `mkifs`: file exists and answers `--help` or `--version` | RECOMMENDED |
+| 17 | `ntox86_64-ar`, `-objdump`, `ntoaarch64le-ar`, `-objdump` all exist | RECOMMENDED |
 | 18 | `usemsg` | OPTIONAL |
-| 19 | note: `pidin` and friends are target-side tools | INFO |
+| 19 | note: `pidin` and other QNX runtime utilities are target-side tools — they run on QNX, not on the host | INFO |
 | 20-21 | Rust installed; version ≥ 1.94.0 | REQUIRED |
 | 22 | `rustup` available | RECOMMENDED |
 | 23-24 | QNX Rust targets for x86_64 and aarch64 | RECOMMENDED |
@@ -125,7 +126,7 @@ such as installing the SDP or QEMU, prints the exact command instead.
 
 ## Proof
 
-- `cargo test -p foundry-core doctor` — 30 tests: verdicts, skip chain,
+- `cargo test -p foundry-core doctor` — 33 tests: verdicts, skip chain,
   JSON schema, banner, fix planning, profile backup, version parsing,
   plus dedicated suites for checks 1-6, 7-10, and 11-15.
 - Manual run on this Windows host: 39 checks, 6s, verdict NOT_READY,

@@ -868,15 +868,40 @@ fn temp_workspace(tag: &str) -> std::io::Result<PathBuf> {
 pub async fn utilities(host: &Host) -> Vec<CheckResult> {
     let mut out = Vec::new();
     let name = "mkifs is available";
-    out.push(match qnx_tool(host, "mkifs") {
-        Some(path) => check(16, name, Category::Utilities, Severity::Recommended)
-            .pass(path.display().to_string()),
+    let mkifs_started = std::time::Instant::now();
+    let mkifs_result = match qnx_tool(host, "mkifs") {
+        Some(path) => {
+            // Spec 2.6.2: mkifs must answer --help or --version without crashing.
+            let help = host.command_output(&path, &["--help"]).await.ok();
+            let help_ok = help.as_ref().is_some_and(|out| out.success());
+            if help_ok {
+                check(16, name, Category::Utilities, Severity::Recommended)
+                    .pass(path.display().to_string())
+            } else {
+                let version = host.command_output(&path, &["--version"]).await.ok();
+                let version_ok = version.as_ref().is_some_and(|out| out.success());
+                if version_ok {
+                    check(16, name, Category::Utilities, Severity::Recommended)
+                        .pass(path.display().to_string())
+                } else {
+                    check(16, name, Category::Utilities, Severity::Recommended).fail(
+                        format!(
+                            "mkifs at {} did not answer --help or --version",
+                            path.display()
+                        ),
+                        "The buildfile linter and image analysis features require mkifs. It should be installed as part of QNX SDP 8.0.",
+                        "Reinstall SDP 8.0, then source its environment script.",
+                    )
+                }
+            }
+        }
         None => check(16, name, Category::Utilities, Severity::Recommended).fail(
-            "mkifs not found",
-            "The buildfile linter and image analysis use mkifs concepts.",
-            "It ships with SDP 8.0; check that $QNX_HOST/usr/bin is in PATH.",
+            "mkifs not found. The buildfile linter and image analysis features require mkifs",
+            "It should be installed as part of QNX SDP 8.0.",
+            "Install SDP 8.0, then check that $QNX_HOST/usr/bin is in PATH.",
         ),
-    });
+    };
+    out.push(mkifs_result.took(mkifs_started));
 
     let tools = ["ar", "objdump"];
     let mut missing = Vec::new();
@@ -893,10 +918,12 @@ pub async fn utilities(host: &Host) -> Vec<CheckResult> {
         check(17, name, Category::Utilities, Severity::Recommended)
             .pass("ntox86_64 and ntoaarch64le ar/objdump")
     } else {
-        check(17, name, Category::Utilities, Severity::Recommended).warn(
-            format!("Missing: {}", missing.join(", ")),
-            "Static library builds need the QNX archiver.",
-            "These ship with SDP 8.0; check that $QNX_HOST/usr/bin is in PATH.",
+        // Spec 2.6.3: fail, and name the missing tools. Severity stays
+        // RECOMMENDED, so the verdict only drops to PARTIAL.
+        check(17, name, Category::Utilities, Severity::Recommended).fail(
+            format!("QNX binutils not found: {}", missing.join(", ")),
+            "Static library builds require the QNX archiver.",
+            "These tools should be in $QNX_HOST/usr/bin/. Reinstall SDP 8.0 if they are missing.",
         )
     });
 
@@ -918,7 +945,7 @@ pub async fn utilities(host: &Host) -> Vec<CheckResult> {
             Category::Utilities,
             Severity::Optional,
         )
-        .info("pidin and other QNX runtime utilities run on QNX, not on the host"),
+        .info("pidin and other QNX runtime utilities are target-side tools — they run on QNX, not on the host"),
     );
 
     out

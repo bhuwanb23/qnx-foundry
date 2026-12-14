@@ -1321,6 +1321,159 @@ mod tests {
         assert!(by_id(&checks2, 15).message.contains("exit 1"));
     }
 
+    struct FakeMkifsRunner {
+        help_exit: i32,
+        version_exit: i32,
+    }
+
+    #[async_trait::async_trait]
+    impl Runner for FakeMkifsRunner {
+        async fn run(&self, spec: &CommandSpec) -> anyhow::Result<ProcessOutput> {
+            let program = spec.program.to_string_lossy().to_lowercase();
+            if program.contains("mkifs") {
+                let bad_help = spec.args.iter().any(|a| a == "--help");
+                let exit = if bad_help {
+                    self.help_exit
+                } else {
+                    self.version_exit
+                };
+                return Ok(ProcessOutput {
+                    exit_code: Some(exit),
+                    stdout: "mkifs 8.0".into(),
+                    ..Default::default()
+                });
+            }
+            Ok(ProcessOutput {
+                exit_code: Some(0),
+                ..Default::default()
+            })
+        }
+    }
+
+    fn utilities_host(root: &std::path::Path, tools: &[&str], runner: FakeMkifsRunner) -> Host {
+        let host_dir = root.join("host");
+        let bin = host_dir.join("usr").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for tool in tools {
+            write_tool(&bin, tool);
+        }
+        let mut env = BTreeMap::new();
+        env.insert("QNX_HOST".into(), host_dir.display().to_string());
+        Host {
+            os: Os::current(),
+            arch: "x86_64".into(),
+            home: root.join("home"),
+            env,
+            path_dirs: vec![bin],
+            runner: Arc::new(runner),
+            image: None,
+            network: false,
+        }
+    }
+
+    fn good_mkifs_runner() -> FakeMkifsRunner {
+        FakeMkifsRunner {
+            help_exit: 0,
+            version_exit: 0,
+        }
+    }
+
+    const ALL_UTILITY_TOOLS: [&str; 6] = [
+        "mkifs",
+        "ntox86_64-ar",
+        "ntox86_64-objdump",
+        "ntoaarch64le-ar",
+        "ntoaarch64le-objdump",
+        "usemsg",
+    ];
+
+    #[tokio::test]
+    async fn utilities_checks_16_to_19_pass_on_good_machine() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = utilities_host(dir.path(), &ALL_UTILITY_TOOLS, good_mkifs_runner());
+        let checks = super::checks::utilities(&host).await;
+        assert_eq!(checks.len(), 4);
+        assert_eq!(by_id(&checks, 16).status, Status::Pass);
+        assert_eq!(by_id(&checks, 17).status, Status::Pass);
+        assert_eq!(by_id(&checks, 18).status, Status::Pass);
+        assert_eq!(by_id(&checks, 19).status, Status::Info);
+        for c in &checks {
+            assert_eq!(c.category, Category::Utilities);
+        }
+        assert_eq!(by_id(&checks, 16).severity, Severity::Recommended);
+        assert_eq!(by_id(&checks, 17).severity, Severity::Recommended);
+        assert_eq!(by_id(&checks, 18).severity, Severity::Optional);
+        assert!(by_id(&checks, 19).message.contains("target-side"));
+        assert!(by_id(&checks, 19).message.contains("pidin"));
+    }
+
+    #[tokio::test]
+    async fn mkifs_check_16_fails_when_missing_or_no_probe_works() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools: Vec<&str> = ALL_UTILITY_TOOLS
+            .into_iter()
+            .filter(|t| *t != "mkifs")
+            .collect();
+        let host = utilities_host(dir.path(), &tools, good_mkifs_runner());
+        let checks = super::checks::utilities(&host).await;
+        assert_eq!(by_id(&checks, 16).status, Status::Fail);
+        assert!(by_id(&checks, 16).message.contains("mkifs"));
+        assert!(by_id(&checks, 16)
+            .detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("SDP 8.0"));
+        let dir2 = tempfile::tempdir().unwrap();
+        let bad = FakeMkifsRunner {
+            help_exit: 1,
+            version_exit: 1,
+        };
+        let host2 = utilities_host(dir2.path(), &ALL_UTILITY_TOOLS, bad);
+        let checks2 = super::checks::utilities(&host2).await;
+        assert_eq!(by_id(&checks2, 16).status, Status::Fail);
+        assert!(by_id(&checks2, 16).message.contains("--help"));
+    }
+
+    #[tokio::test]
+    async fn utilities_checks_17_and_18_fail_and_warn() {
+        // Check 17: partial binutils (both objdump tools missing) must
+        // FAIL and name the missing tools.
+        let dir = tempfile::tempdir().unwrap();
+        let tools: Vec<&str> = ALL_UTILITY_TOOLS
+            .into_iter()
+            .filter(|t| !t.contains("objdump"))
+            .collect();
+        let host = utilities_host(dir.path(), &tools, good_mkifs_runner());
+        let checks = super::checks::utilities(&host).await;
+        let c17 = by_id(&checks, 17);
+        assert_eq!(c17.status, Status::Fail);
+        assert!(c17.message.contains("ntox86_64-objdump"), "{}", c17.message);
+        assert!(
+            c17.message.contains("ntoaarch64le-objdump"),
+            "{}",
+            c17.message
+        );
+        assert!(c17.detail.as_deref().unwrap_or("").contains("archiver"));
+        assert!(c17
+            .fix
+            .as_deref()
+            .unwrap_or("")
+            .contains("$QNX_HOST/usr/bin"));
+
+        // Check 18: missing usemsg on an otherwise good host is a WARN.
+        // Check 19 stays an informational note, never a failure.
+        let dir2 = tempfile::tempdir().unwrap();
+        let tools2: Vec<&str> = ALL_UTILITY_TOOLS
+            .into_iter()
+            .filter(|t| *t != "usemsg")
+            .collect();
+        let host2 = utilities_host(dir2.path(), &tools2, good_mkifs_runner());
+        let checks2 = super::checks::utilities(&host2).await;
+        assert_eq!(by_id(&checks2, 18).status, Status::Warn);
+        assert!(by_id(&checks2, 18).message.contains("usemsg"));
+        assert_eq!(by_id(&checks2, 19).status, Status::Info);
+    }
+
     #[tokio::test]
     async fn empty_environment_is_not_ready_and_never_panics() {
         let dir = tempfile::tempdir().unwrap();
