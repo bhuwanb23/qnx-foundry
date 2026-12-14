@@ -901,6 +901,168 @@ mod tests {
         assert_eq!(c6.status, Status::Pass);
     }
 
+    /// Builds a fake SDP tree a good machine would have.
+    /// Returns `(root, host, target)` paths.
+    fn fake_sdp(
+        root: &std::path::Path,
+    ) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+        let host = root.join("linux").join("x86_64");
+        let target = root.join("target").join("qnx");
+        for header in super::checks::QNX_HEADERS {
+            let file = target.join("usr").join("include").join(header);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, b"x").unwrap();
+        }
+        for arch in ["x86_64", "aarch64le"] {
+            for lib in super::checks::QNX_LIBS {
+                let file = target.join(arch).join("lib").join(lib);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(&file, b"x").unwrap();
+            }
+        }
+        (root.to_path_buf(), host, target)
+    }
+
+    fn host_for_sdp(
+        root: &std::path::Path,
+        host_dir: &std::path::Path,
+        target_dir: &std::path::Path,
+    ) -> Host {
+        let mut env = BTreeMap::new();
+        env.insert("QNX_HOST".into(), host_dir.display().to_string());
+        env.insert("QNX_TARGET".into(), target_dir.display().to_string());
+        Host {
+            os: Os::current(),
+            arch: "x86_64".into(),
+            home: root.join("home"),
+            env,
+            path_dirs: Vec::new(),
+            runner: Arc::new(crate::proc::SystemRunner),
+            image: None,
+            network: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn sdp_checks_7_to_10_pass_on_a_good_machine() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, host_dir, target_dir) = fake_sdp(dir.path());
+        std::fs::write(
+            root.join("version.xml"),
+            "<sdp><version>8.0.1</version></sdp>",
+        )
+        .unwrap();
+        std::fs::create_dir_all(&host_dir).unwrap();
+        let host = host_for_sdp(&root, &host_dir, &target_dir);
+        let checks = super::checks::sdp(&host).await;
+        assert_eq!(checks.len(), 4);
+        for c in &checks {
+            assert_eq!(
+                c.status,
+                Status::Pass,
+                "#{} {}: {}",
+                c.id,
+                c.name,
+                c.message
+            );
+            assert_eq!(c.category, Category::Sdp);
+        }
+        assert_eq!(checks[0].severity, Severity::Required);
+        assert_eq!(checks[3].severity, Severity::Recommended);
+    }
+
+    #[tokio::test]
+    async fn sdp_check_7_fails_on_wrong_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, host_dir, target_dir) = fake_sdp(dir.path());
+        std::fs::write(root.join("version.xml"), "<version>7.1.0</version>").unwrap();
+        std::fs::create_dir_all(&host_dir).unwrap();
+        let host = host_for_sdp(&root, &host_dir, &target_dir);
+        let checks = super::checks::sdp(&host).await;
+        let c7 = checks.iter().find(|c| c.id == 7).unwrap();
+        assert_eq!(c7.status, Status::Fail);
+        assert!(c7.message.contains("7.1.0"));
+        assert!(c7.fix.as_deref().unwrap_or("").contains("SDP 8.0"));
+    }
+
+    #[tokio::test]
+    async fn sdp_check_7_fails_when_no_version_file_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, host_dir, target_dir) = fake_sdp(dir.path());
+        std::fs::create_dir_all(&host_dir).unwrap();
+        let host = host_for_sdp(&root, &host_dir, &target_dir);
+        let checks = super::checks::sdp(&host).await;
+        let c7 = checks.iter().find(|c| c.id == 7).unwrap();
+        assert_eq!(
+            c7.status,
+            Status::Fail,
+            "a missing version file must fail a REQUIRED check, not warn"
+        );
+    }
+
+    #[tokio::test]
+    async fn sdp_check_9_uses_lib_subdir_and_skips_on_empty_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, host_dir, target_dir) = fake_sdp(dir.path());
+        std::fs::create_dir_all(&host_dir).unwrap();
+
+        // Libraries at the arch root also count (mirrored installs).
+        let host = host_for_sdp(&root, &host_dir, &target_dir);
+        let checks = super::checks::sdp(&host).await;
+        assert_eq!(
+            checks.iter().find(|c| c.id == 9).unwrap().status,
+            Status::Pass
+        );
+
+        // Remove the lib/ copies: with my root-mirror fallback they still
+        // pass, so delete every copy to force the failure.
+        for arch in ["x86_64", "aarch64le"] {
+            for lib in super::checks::QNX_LIBS {
+                let _ = std::fs::remove_file(target_dir.join(arch).join("lib").join(lib));
+                let _ = std::fs::remove_file(target_dir.join(arch).join(lib));
+            }
+        }
+        let checks = super::checks::sdp(&host).await;
+        let c9 = checks.iter().find(|c| c.id == 9).unwrap();
+        assert_eq!(c9.status, Status::Fail);
+        assert!(c9.message.contains("x86_64/lib/libc.so"));
+
+        // Empty environment: every SDP check skips, nothing panics.
+        let bare = Host {
+            os: Os::current(),
+            arch: "x86_64".into(),
+            home: dir.path().to_path_buf(),
+            env: BTreeMap::new(),
+            path_dirs: Vec::new(),
+            runner: Arc::new(crate::proc::SystemRunner),
+            image: None,
+            network: false,
+        };
+        let checks = super::checks::sdp(&bare).await;
+        for c in &checks {
+            assert_eq!(
+                c.status,
+                Status::Skip,
+                "#{} must skip without env vars",
+                c.id
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn sdp_check_10_warns_when_one_arch_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, host_dir, target_dir) = fake_sdp(dir.path());
+        std::fs::create_dir_all(&host_dir).unwrap();
+        std::fs::remove_dir_all(target_dir.join("aarch64le")).unwrap();
+        let host = host_for_sdp(&root, &host_dir, &target_dir);
+        let checks = super::checks::sdp(&host).await;
+        let c10 = checks.iter().find(|c| c.id == 10).unwrap();
+        assert_eq!(c10.status, Status::Warn);
+        assert!(c10.message.contains("x86_64"));
+        assert!(c10.fix.as_deref().unwrap_or("").contains("aarch64le"));
+    }
+
     #[tokio::test]
     async fn empty_environment_is_not_ready_and_never_panics() {
         let dir = tempfile::tempdir().unwrap();

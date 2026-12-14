@@ -25,10 +25,10 @@ Exit codes: `0` READY, `1` PARTIAL, `2` NOT READY. CI can gate on them.
 | 1-2 | `QNX_HOST`, `QNX_TARGET` are set | REQUIRED |
 | 3-4 | those paths are real directories | REQUIRED |
 | 5 | `$QNX_HOST/usr/bin` is in `PATH` | REQUIRED |
-| 6 | a QNX licence file exists (`QNX_LICENSE` or `~/.qnx/license`) | REQUIRED |
+| 6 | a QNX licence file exists (`QNX_LICENSE` or `~/.qnx/license/licenses`) | REQUIRED |
 | 7 | SDP version is 8.0 | REQUIRED |
 | 8 | four key QNX headers exist in the sysroot | REQUIRED |
-| 9 | `libc.so`, `libsocket.so`, `libm.so` per target arch | REQUIRED |
+| 9 | `libc.so`, `libsocket.so`, `libm.so` under `$QNX_TARGET/<arch>/lib/` per target arch | REQUIRED |
 | 10 | both `x86_64` and `aarch64le` targets are installed | RECOMMENDED |
 | 11-12 | `qcc` exists and `qcc --version` works | REQUIRED |
 | 13 | `qcc` compiles a C program for x86_64 | REQUIRED |
@@ -74,9 +74,9 @@ Verdict:
 - any REQUIRED check `WARN`, or any RECOMMENDED `FAIL`/`WARN` → `PARTIAL` (exit 1)
 - otherwise → `READY` (exit 0)
 
-A REQUIRED `WARN` (for example "version file not found, cannot confirm
-8.0") gives PARTIAL, not READY: the tool never claims a broken setup is
-fine.
+A REQUIRED `FAIL` gives NOT_READY (for example "no SDP version file
+found"); a REQUIRED `WARN` gives PARTIAL, not READY: the tool never
+claims a broken setup is fine.
 
 ## JSON and CI
 
@@ -125,8 +125,9 @@ such as installing the SDP or QEMU, prints the exact command instead.
 
 ## Proof
 
-- `cargo test -p foundry-core doctor` — 15 tests: verdicts, skip chain,
-  JSON schema, banner, fix planning, profile backup, version parsing.
+- `cargo test -p foundry-core doctor` — 23 tests: verdicts, skip chain,
+  JSON schema, banner, fix planning, profile backup, version parsing,
+  plus dedicated suites for checks 1-6 and 7-10.
 - Manual run on this Windows host: 39 checks, 6s, verdict NOT_READY,
   exit 2, valid JSON.
 - CI job `doctor` on Linux: exit 2 and JSON asserted on every push.

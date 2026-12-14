@@ -249,14 +249,9 @@ fn has_license_file(path: &Path) -> bool {
 pub async fn sdp(host: &Host) -> Vec<CheckResult> {
     let mut out = Vec::new();
 
-    let root = host.qnx_host().and_then(|host| {
-        host.parent()
-            .and_then(|p| p.parent())
-            .map(Path::to_path_buf)
-    });
-    let version = root.as_deref().and_then(read_sdp_version);
-    out.push(match (root.as_deref(), version.clone()) {
-        (Some(root), Some(version)) if version.starts_with("8.0") => check(
+    let found = sdp_version_file(host);
+    out.push(match found {
+        Some((root, version)) if version.starts_with("8.0") => check(
             7,
             "QNX SDP version is 8.0",
             Category::Sdp,
@@ -264,7 +259,7 @@ pub async fn sdp(host: &Host) -> Vec<CheckResult> {
         )
         .pass(format!("SDP {version} at {}", root.display()))
         .with_value(&version),
-        (Some(root), Some(version)) => check(
+        Some((root, version)) => check(
             7,
             "QNX SDP version is 8.0",
             Category::Sdp,
@@ -275,24 +270,18 @@ pub async fn sdp(host: &Host) -> Vec<CheckResult> {
             "QNX Foundry requires SDP 8.0: earlier versions have different headers, libraries and binary formats.",
             "Install SDP 8.0 from the QNX developer portal and source its environment script.",
         ),
-        (Some(root), None) => check(
-            7,
-            "QNX SDP version is 8.0",
-            Category::Sdp,
-            Severity::Required,
-        )
-        .warn(
-            format!("No version file found under {}", root.display()),
-            "The SDP installer writes a version file; without it the version cannot be confirmed.",
-            "Check the qcc version instead: qcc --version",
-        ),
-        (None, _) => check(
-            7,
-            "QNX SDP version is 8.0",
-            Category::Sdp,
-            Severity::Required,
-        )
-        .skip("requires QNX_HOST to point to a directory"),
+        None => {
+            let name = "QNX SDP version is 8.0";
+            match host.qnx_host() {
+                Some(_) => check(7, name, Category::Sdp, Severity::Required).fail(
+                    "No SDP version file found",
+                    "The SDP installer writes version.xml or version.info in the SDP root. Without it the version cannot be confirmed as 8.0, and 7.x and 6.x are not supported.",
+                    "Reinstall QNX SDP 8.0, then source its qnxsdp-env.sh in a new shell.",
+                ),
+                None => check(7, name, Category::Sdp, Severity::Required)
+                    .skip("requires QNX_HOST to be set"),
+            }
+        }
     });
 
     out.push(match host.qnx_target() {
@@ -352,8 +341,8 @@ pub async fn sdp(host: &Host) -> Vec<CheckResult> {
                 let mut missing = Vec::new();
                 for (arch, dir) in &arches {
                     for lib in QNX_LIBS {
-                        if !dir.join(lib).is_file() {
-                            missing.push(format!("{arch}/{lib}"));
+                        if !lib_file_exists(dir, lib) {
+                            missing.push(format!("{arch}/lib/{lib}"));
                         }
                     }
                 }
@@ -430,6 +419,12 @@ pub async fn sdp(host: &Host) -> Vec<CheckResult> {
     out
 }
 
+/// A library lives at `$QNX_TARGET/<arch>/lib/<name>` (spec 2.4.4).
+/// Some installs also mirror it at the `<arch>` root, so accept both.
+fn lib_file_exists(arch_dir: &Path, lib: &str) -> bool {
+    arch_dir.join("lib").join(lib).is_file() || arch_dir.join(lib).is_file()
+}
+
 fn arch_dirs(target: &Path) -> Vec<(String, PathBuf)> {
     ["x86_64", "aarch64le"]
         .iter()
@@ -447,6 +442,39 @@ fn header_exists(target: &Path, header: &str) -> bool {
         target.join("aarch64le").join("usr/include"),
     ];
     candidates.iter().any(|dir| dir.join(header).is_file())
+}
+
+/// Finds the SDP version file. The spec puts it in the SDP root, two
+/// levels above `QNX_HOST` (and symmetrically above `QNX_TARGET`).
+/// Some Windows installs place it one level up, or in the host or
+/// target root itself, so every candidate root is probed; the first
+/// directory that holds a version file wins.
+fn sdp_version_file(host: &Host) -> Option<(PathBuf, String)> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut push = |path: Option<PathBuf>| {
+        if let Some(p) = path {
+            if !roots.contains(&p) {
+                roots.push(p);
+            }
+        }
+    };
+    for base in [host.qnx_host(), host.qnx_target()] {
+        if let Some(base) = &base {
+            push(
+                base.parent()
+                    .and_then(|p| p.parent())
+                    .map(Path::to_path_buf),
+            );
+            push(base.parent().map(Path::to_path_buf));
+            push(Some(base.clone()));
+        }
+    }
+    for root in roots {
+        if let Some(version) = read_sdp_version(&root) {
+            return Some((root, version));
+        }
+    }
+    None
 }
 
 /// Reads the first `version*` file in the SDP root.
