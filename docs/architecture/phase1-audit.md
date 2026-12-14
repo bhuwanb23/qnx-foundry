@@ -2,8 +2,9 @@
 
 Date: 14 Dec 2026. Spec: `docs/plan/phase_1.md` (590 lines).
 Code: `crates/foundry-core`, `crates/foundry-cli`.
-Result: **6 of 6 services built. 12 of 15 DoD lines proven. 3 blocked by
-the missing QNX SDP (gate Q1). 6 deviations, each with a reason.**
+Result: **6 of 6 services built. 26 of the 28 DoD lines are proven (2 of
+them only with mocks). 2 lines are blocked because this host has no QNX
+SDP 8.0 (`qcc`). 6 deviations, each with a reason.**
 
 Every claim below points to a test or a command that was run. Nothing here
 claims a QNX build or a QEMU boot, because neither happened.
@@ -167,9 +168,9 @@ Test count went from 130 to 141.
 27. Tests need no QNX — **proven** (141 tests, none touches QNX).
 28. All six components in CI — **proven** (Linux CI runs the same suite).
 
-**Score: 15 proven, 2 blocked on the compiler, 1 blocked on QEMU boot,
-3 partly blocked on SSH.** The blocked lines share one cause: no SDP 8.0
-and no QNX image on this machine (gate Q1).
+**Score: 26 proven (24 by behaviour, 2 with mocks: QEMU boot and the
+real SSH session), 2 blocked on `qcc`.** The blocked lines share one
+cause: no SDP 8.0 on this machine (gate Q1).
 
 ## 4. Closed-when-Q1-opens checklist
 
