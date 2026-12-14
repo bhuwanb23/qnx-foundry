@@ -625,6 +625,8 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
+    use crate::proc::{CommandSpec, ProcessOutput, Runner};
+
     fn sample_checks() -> Vec<CheckResult> {
         vec![
             CheckResult::new(
@@ -1097,6 +1099,226 @@ mod tests {
         assert_eq!(c10.status, Status::Warn);
         assert!(c10.message.contains("x86_64"));
         assert!(c10.fix.as_deref().unwrap_or("").contains("aarch64le"));
+    }
+
+    /// A fake `qcc`/`q++` runner. `--version` answers are scripted;
+    /// a compile call writes the `-o` file when `compile_ok` is set.
+    struct FakeQccRunner {
+        qcc_exit: i32,
+        qcc_stdout: String,
+        qpp_exit: i32,
+        compile_ok: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl Runner for FakeQccRunner {
+        async fn run(&self, spec: &CommandSpec) -> anyhow::Result<ProcessOutput> {
+            let program = spec.program.to_string_lossy().to_lowercase();
+            let is_qpp = program.contains("q++");
+            if spec.args.iter().any(|a| a == "--version") {
+                let (exit, stdout) = if is_qpp {
+                    (self.qpp_exit, "q++ 8.0.0".to_string())
+                } else {
+                    (self.qcc_exit, self.qcc_stdout.clone())
+                };
+                return Ok(ProcessOutput {
+                    exit_code: Some(exit),
+                    stdout,
+                    ..Default::default()
+                });
+            }
+            // Compile call: qcc -V... -o <binary> <source>
+            if self.compile_ok {
+                if let Some(pos) = spec.args.iter().position(|a| a == "-o") {
+                    if let Some(out) = spec.args.get(pos + 1) {
+                        std::fs::write(out, b"fake binary")?;
+                    }
+                }
+                Ok(ProcessOutput {
+                    exit_code: Some(0),
+                    duration_ms: 1,
+                    ..Default::default()
+                })
+            } else {
+                Ok(ProcessOutput {
+                    exit_code: Some(1),
+                    stderr: "boom: licence check failed".into(),
+                    ..Default::default()
+                })
+            }
+        }
+    }
+
+    fn tool_name(name: &str) -> String {
+        if cfg!(windows) {
+            format!("{name}.exe")
+        } else {
+            name.to_string()
+        }
+    }
+
+    fn write_tool(dir: &std::path::Path, name: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        let file = dir.join(tool_name(name));
+        std::fs::write(&file, b"fake tool").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&file).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&file, perms).unwrap();
+        }
+    }
+
+    /// Host with `QNX_HOST=<root>/host`, fake qcc/q++ in `usr/bin`,
+    /// and the given runner. `path_extra` adds PATH dirs (tests put a
+    /// stray q++ there to prove check 15 ignores PATH).
+    fn compiler_host(
+        root: &std::path::Path,
+        with_qcc: bool,
+        with_qpp: bool,
+        path_extra: Vec<std::path::PathBuf>,
+        runner: FakeQccRunner,
+    ) -> Host {
+        let host_dir = root.join("host");
+        let bin = host_dir.join("usr").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        if with_qcc {
+            write_tool(&bin, "qcc");
+        }
+        if with_qpp {
+            write_tool(&bin, "q++");
+        }
+        let mut env = BTreeMap::new();
+        env.insert("QNX_HOST".into(), host_dir.display().to_string());
+        let mut path_dirs = vec![bin];
+        path_dirs.extend(path_extra);
+        Host {
+            os: Os::current(),
+            arch: "x86_64".into(),
+            home: root.join("home"),
+            env,
+            path_dirs,
+            runner: Arc::new(runner),
+            image: None,
+            network: false,
+        }
+    }
+
+    fn good_runner() -> FakeQccRunner {
+        FakeQccRunner {
+            qcc_exit: 0,
+            qcc_stdout: "QCC 8.0.0".into(),
+            qpp_exit: 0,
+            compile_ok: true,
+        }
+    }
+
+    fn by_id(checks: &[CheckResult], id: u32) -> &CheckResult {
+        checks.iter().find(|c| c.id == id).unwrap()
+    }
+
+    #[tokio::test]
+    async fn compiler_checks_11_to_15_pass_on_a_good_machine() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = compiler_host(dir.path(), true, true, Vec::new(), good_runner());
+        let checks = super::checks::compiler(&host).await;
+        assert_eq!(checks.len(), 5);
+        for c in &checks {
+            assert_eq!(
+                c.status,
+                Status::Pass,
+                "#{} {}: {}",
+                c.id,
+                c.name,
+                c.message
+            );
+            assert_eq!(c.category, Category::Compiler);
+        }
+        assert!(by_id(&checks, 12).message.contains("8.0.0"));
+        assert_eq!(by_id(&checks, 12).value.as_deref(), Some("8.0.0"));
+        assert_eq!(by_id(&checks, 11).severity, Severity::Required);
+        assert_eq!(by_id(&checks, 13).severity, Severity::Required);
+        assert_eq!(by_id(&checks, 14).severity, Severity::Recommended);
+        assert_eq!(by_id(&checks, 15).severity, Severity::Recommended);
+    }
+
+    #[tokio::test]
+    async fn compiler_check_12_fails_on_bad_exit_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut runner = good_runner();
+        runner.qcc_exit = 1;
+        let host = compiler_host(dir.path(), true, true, Vec::new(), runner);
+        let checks = super::checks::compiler(&host).await;
+        assert_eq!(by_id(&checks, 12).status, Status::Fail);
+        assert!(
+            by_id(&checks, 12).message.contains("exit 1"),
+            "{}",
+            by_id(&checks, 12).message
+        );
+        assert_eq!(by_id(&checks, 13).status, Status::Skip);
+        assert_eq!(by_id(&checks, 14).status, Status::Skip);
+    }
+
+    #[tokio::test]
+    async fn compiler_check_12_fails_on_unparseable_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut runner = good_runner();
+        runner.qcc_stdout = "no numbers here".into();
+        let host = compiler_host(dir.path(), true, true, Vec::new(), runner);
+        let checks = super::checks::compiler(&host).await;
+        assert_eq!(by_id(&checks, 12).status, Status::Fail);
+        assert_eq!(by_id(&checks, 13).status, Status::Skip);
+        assert_eq!(by_id(&checks, 14).status, Status::Skip);
+    }
+
+    #[tokio::test]
+    async fn compiler_check_13_fails_when_qcc_cannot_compile() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut runner = good_runner();
+        runner.compile_ok = false;
+        let host = compiler_host(dir.path(), true, true, Vec::new(), runner);
+        let checks = super::checks::compiler(&host).await;
+        assert_eq!(by_id(&checks, 12).status, Status::Pass);
+        assert_eq!(by_id(&checks, 13).status, Status::Fail);
+        assert!(by_id(&checks, 13)
+            .detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("boom"));
+    }
+
+    #[tokio::test]
+    async fn compiler_missing_qcc_fails_11_and_skips_12_to_14() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = compiler_host(dir.path(), false, false, Vec::new(), good_runner());
+        let checks = super::checks::compiler(&host).await;
+        assert_eq!(by_id(&checks, 11).status, Status::Fail);
+        assert!(by_id(&checks, 11).message.contains("$QNX_HOST/usr/bin/qcc"));
+        assert_eq!(by_id(&checks, 12).status, Status::Skip);
+        assert_eq!(by_id(&checks, 13).status, Status::Skip);
+        assert_eq!(by_id(&checks, 14).status, Status::Skip);
+        assert_eq!(by_id(&checks, 15).status, Status::Fail);
+    }
+
+    #[tokio::test]
+    async fn compiler_check_15_needs_qpp_in_qnx_host_and_good_exit() {
+        // q++ only on PATH (not in $QNX_HOST/usr/bin) must not pass.
+        let dir = tempfile::tempdir().unwrap();
+        let stray = dir.path().join("stray-bin");
+        write_tool(&stray, "q++");
+        let host = compiler_host(dir.path(), true, false, vec![stray], good_runner());
+        let checks = super::checks::compiler(&host).await;
+        assert_eq!(by_id(&checks, 15).status, Status::Fail);
+
+        // q++ in place but --version exits 1: warn, not pass.
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut runner = good_runner();
+        runner.qpp_exit = 1;
+        let host2 = compiler_host(dir2.path(), true, true, Vec::new(), runner);
+        let checks2 = super::checks::compiler(&host2).await;
+        assert_eq!(by_id(&checks2, 15).status, Status::Warn);
+        assert!(by_id(&checks2, 15).message.contains("exit 1"));
     }
 
     #[tokio::test]

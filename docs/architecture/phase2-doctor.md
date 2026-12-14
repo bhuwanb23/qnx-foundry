@@ -32,8 +32,8 @@ Exit codes: `0` READY, `1` PARTIAL, `2` NOT READY. CI can gate on them.
 | 10 | both `x86_64` and `aarch64le` targets are installed | RECOMMENDED |
 | 11-12 | `qcc` exists and `qcc --version` works | REQUIRED |
 | 13 | `qcc` compiles a C program for x86_64 | REQUIRED |
-| 14 | `qcc` compiles a C program for aarch64 | RECOMMENDED |
-| 15 | `q++` answers `--version` | RECOMMENDED |
+| 14 | `qcc` compiles a C program for aarch64le | RECOMMENDED |
+| 15 | `q++` at `$QNX_HOST/usr/bin/q++` exits 0 on `--version` | RECOMMENDED |
 | 16-17 | `mkifs`; `nto*-ar` and `nto*-objdump` | RECOMMENDED |
 | 18 | `usemsg` | OPTIONAL |
 | 19 | note: `pidin` and friends are target-side tools | INFO |
@@ -125,9 +125,9 @@ such as installing the SDP or QEMU, prints the exact command instead.
 
 ## Proof
 
-- `cargo test -p foundry-core doctor` — 23 tests: verdicts, skip chain,
+- `cargo test -p foundry-core doctor` — 30 tests: verdicts, skip chain,
   JSON schema, banner, fix planning, profile backup, version parsing,
-  plus dedicated suites for checks 1-6 and 7-10.
+  plus dedicated suites for checks 1-6, 7-10, and 11-15.
 - Manual run on this Windows host: 39 checks, 6s, verdict NOT_READY,
   exit 2, valid JSON.
 - CI job `doctor` on Linux: exit 2 and JSON asserted on every push.

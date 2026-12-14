@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 
 use crate::config::Config;
-use crate::proc::{CommandSpec, Runner, SystemRunner};
+use crate::proc::{CommandSpec, ProcessOutput, Runner, SystemRunner};
 
 /// Operating system family, as far as the checks care.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,10 +153,7 @@ impl Host {
 
     /// Runs a version command and returns its first non-empty line.
     pub async fn version_output(&self, program: &Path, args: &[&str]) -> Result<String> {
-        let spec = CommandSpec::new(program)
-            .args(args.iter().copied())
-            .timeout_secs(5);
-        let output = self.runner.run(&spec).await?;
+        let output = self.command_output(program, args).await?;
         let text = if output.stdout.trim().is_empty() {
             output.stderr
         } else {
@@ -166,7 +163,18 @@ impl Host {
             .map(str::trim)
             .find(|line| !line.is_empty())
             .map(str::to_string)
-            .with_context(|| format!("{} printed nothing", spec.display()))
+            .with_context(|| format!("{} printed nothing", program.display()))
+    }
+
+    /// Runs one command with a 5-second timeout and returns all output.
+    ///
+    /// Unlike [`version_output`](Self::version_output), the caller sees
+    /// the exit code, so checks 12 and 15 can fail a bad exit code.
+    pub async fn command_output(&self, program: &Path, args: &[&str]) -> Result<ProcessOutput> {
+        let spec = CommandSpec::new(program)
+            .args(args.iter().copied())
+            .timeout_secs(5);
+        self.runner.run(&spec).await
     }
 
     /// Free bytes on the volume that holds `home`.

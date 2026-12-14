@@ -30,6 +30,11 @@ fn qcc_path(host: &Host) -> Option<PathBuf> {
         .map(|root| root.join("usr").join("bin").join(executable("qcc")))
 }
 
+fn qpp_path(host: &Host) -> Option<PathBuf> {
+    host.qnx_host()
+        .map(|root| root.join("usr").join("bin").join(executable("q++")))
+}
+
 fn qnx_tool(host: &Host, tool: &str) -> Option<PathBuf> {
     let named = executable(tool);
     let local = host
@@ -591,23 +596,59 @@ pub async fn compiler(host: &Host) -> Vec<CheckResult> {
     });
 
     let version_started = std::time::Instant::now();
-    let version = match &found {
-        Some(qcc) => host.version_output(qcc, &["--version"]).await.ok(),
+    let version_output = match &found {
+        Some(qcc) => host.command_output(qcc, &["--version"]).await.ok(),
         None => None,
     };
-    let result = match (&found, &version) {
-        (Some(_), Some(text)) => {
-            let parsed = super::host::parse_version(text);
-            let shown = parsed.map(version_text).unwrap_or_else(|| text.clone());
-            check(
+    // Check 12 passes only on exit code 0 and a readable version
+    // number (spec 2.5.3). Checks 13 and 14 may run only then.
+    let qcc_version: Option<String> = version_output.as_ref().and_then(|out| {
+        if !out.success() {
+            return None;
+        }
+        let text = prefer_stdout(out.stdout.clone(), out.stderr.clone());
+        super::host::parse_version(&text).map(version_text)
+    });
+    let result = match (&found, &version_output) {
+        (Some(_), Some(out)) if out.success() => match qcc_version.clone() {
+            Some(shown) => check(
                 12,
                 "qcc --version works",
                 Category::Compiler,
                 Severity::Required,
             )
             .pass(format!("qcc {shown}"))
-            .with_value(&shown)
-        }
+            .with_value(&shown),
+            None => check(
+                12,
+                "qcc --version works",
+                Category::Compiler,
+                Severity::Required,
+            )
+            .fail(
+                "qcc --version printed no readable version number",
+                format!(
+                    "The output was: {}",
+                    summarize(&prefer_stdout(out.stdout.clone(), out.stderr.clone()))
+                ),
+                "Run qcc --version by hand. If it fails, reinstall SDP 8.0.",
+            ),
+        },
+        (Some(qcc), Some(out)) => check(
+            12,
+            "qcc --version works",
+            Category::Compiler,
+            Severity::Required,
+        )
+        .fail(
+            format!(
+                "qcc --version failed (exit {}) - {}",
+                out.exit_label(),
+                qcc.display()
+            ),
+            "A broken qcc usually means a corrupted SDP or a missing shared library. This may indicate a corrupted SDP installation or a missing shared library dependency.",
+            "Run qcc --version by hand and reinstall SDP 8.0 if it fails.",
+        ),
         (Some(qcc), None) => check(
             12,
             "qcc --version works",
@@ -629,7 +670,7 @@ pub async fn compiler(host: &Host) -> Vec<CheckResult> {
     };
     out.push(result.took(version_started));
 
-    out.push(match (&found, &version) {
+    out.push(match (&found, &qcc_version) {
         (Some(qcc), Some(_)) => {
             compile_check(host, qcc, "x86_64", "-Vgcc_ntox86_64", 13, true).await
         }
@@ -642,9 +683,9 @@ pub async fn compiler(host: &Host) -> Vec<CheckResult> {
         .skip("requires a working qcc"),
     });
 
-    out.push(match (&found, &version) {
+    out.push(match (&found, &qcc_version) {
         (Some(qcc), Some(_)) => {
-            compile_check(host, qcc, "aarch64", "-Vgcc_ntoaarch64le", 14, false).await
+            compile_check(host, qcc, "aarch64le", "-Vgcc_ntoaarch64le", 14, false).await
         }
         _ => check(
             14,
@@ -655,21 +696,32 @@ pub async fn compiler(host: &Host) -> Vec<CheckResult> {
         .skip("requires a working qcc"),
     });
 
-    let qpp = qnx_tool(host, "q++");
+    // Spec 2.5.6: q++ at $QNX_HOST/usr/bin/q++ only, exit code 0.
+    let qpp_expected = qpp_path(host);
+    let qpp = qpp_expected
+        .as_ref()
+        .filter(|path| host.is_executable(path))
+        .cloned();
     let qpp_started = std::time::Instant::now();
     let result = match qpp {
         Some(path) => {
-            let ok = host.version_output(&path, &["--version"]).await.is_ok();
+            let out = host.command_output(&path, &["--version"]).await.ok();
             let name = "q++ (C++ compiler) is available";
-            if ok {
-                check(15, name, Category::Compiler, Severity::Recommended)
-                    .pass(path.display().to_string())
-            } else {
-                check(15, name, Category::Compiler, Severity::Recommended).warn(
+            match out {
+                Some(out) if out.success() => {
+                    check(15, name, Category::Compiler, Severity::Recommended)
+                        .pass(path.display().to_string())
+                }
+                Some(out) => check(15, name, Category::Compiler, Severity::Recommended).warn(
+                    format!("q++ --version failed (exit {})", out.exit_label()),
+                    "C++ projects cannot be ported without a working q++.",
+                    "Reinstall SDP 8.0 with the C++ component.",
+                ),
+                None => check(15, name, Category::Compiler, Severity::Recommended).warn(
                     format!("{} did not answer --version", path.display()),
                     "C++ projects cannot be ported without a working q++.",
                     "Reinstall SDP 8.0 with the C++ component.",
-                )
+                ),
             }
         }
         None => check(
@@ -679,7 +731,12 @@ pub async fn compiler(host: &Host) -> Vec<CheckResult> {
             Severity::Recommended,
         )
         .fail(
-            "q++ not found",
+            format!(
+                "q++ not found at $QNX_HOST/usr/bin/q++ ({})",
+                qpp_expected
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "QNX_HOST is not set".into())
+            ),
             "Most Linux projects to port are C++; without q++ the porter cannot handle them.",
             "Install SDP 8.0 with the C++ component, then source the environment script.",
         ),
