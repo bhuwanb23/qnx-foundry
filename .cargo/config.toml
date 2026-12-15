@@ -1,9 +1,10 @@
 # Keep downloaded crates in this project folder, not on the C: drive.
-# The folder is git-ignored (see .gitignore: /.cargo-home/).
-# Note: setting CARGO_HOME here also keeps the cargo registry cache
-# and the git checkouts in this folder.
-# Rustup toolchains stay in the user profile; do not move them here,
-# or rustup would need a fresh full download of the toolchain.
-
-[env]
-CARGO_HOME = { value = ".cargo-home", relative = true }
+# Cargo does NOT allow CARGO_HOME inside [env] (cargo fetch errors on it),
+# so use the wrappers in the project root instead:
+#   cargo-local.cmd ...    (cmd / double-click)
+#   .\cargo-local.ps1 ...  (PowerShell)
+# Git Bash:  export CARGO_HOME="$PWD/.cargo-home"  then run cargo.
+# The wrappers set CARGO_HOME=%~dp0.cargo-home and pass all args through.
+# /.cargo-home/ is git-ignored (see .gitignore).
+# Rustup toolchains stay in the user profile on C: by design; do not move
+# them here, or rustup would need a fresh full download of the toolchain.

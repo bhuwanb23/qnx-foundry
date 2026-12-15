@@ -1,0 +1,19 @@
+# Build output (CMake, Make, qcc)
+build/
+*.o
+*.a
+*.so
+*.dbg
+
+# Compiled binaries (rebuilt from source)
+{{ binary_name }}
+
+# QEMU state (created by scripts/qemu-boot.sh)
+.qemu.pid
+qemu.log
+
+# Editor/OS noise
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

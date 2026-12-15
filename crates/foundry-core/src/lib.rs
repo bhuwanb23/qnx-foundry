@@ -23,6 +23,8 @@ pub mod paths;
 pub mod proc;
 pub mod qemu;
 pub mod report;
+pub mod scaffold;
+pub mod sdp;
 pub mod ssh;
 
 #[doc(hidden)]

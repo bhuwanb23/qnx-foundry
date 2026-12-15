@@ -145,6 +145,19 @@ impl Git {
         Ok(())
     }
 
+    /// Reads one git config value, for example `user.name`.
+    ///
+    /// Returns `None` when the key is unset or git fails. The extra
+    /// args let callers pick a scope, for example `--global`.
+    pub fn config_get(&self, cwd: &Path, key: &str, extra: &[&str]) -> Option<String> {
+        let mut args: Vec<&str> = vec!["config"];
+        args.extend(extra.iter().copied());
+        args.push(key);
+        let out = self.run_in(cwd, &args).ok()?;
+        let value = out.trim();
+        (!value.is_empty()).then(|| value.to_string())
+    }
+
     /// Name of the checked-out branch.
     pub fn current_branch(&self, repo: &Path) -> Result<String> {
         self.run_in(repo, &["rev-parse", "--abbrev-ref", "HEAD"])

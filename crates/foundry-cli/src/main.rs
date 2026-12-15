@@ -51,7 +51,7 @@ enum Commands {
     /// Check host, SDP, QNX compiler, and QEMU setup (Phase 2).
     Doctor(commands::doctor::DoctorArgs),
     /// Generate a new QNX project from a template (Phase 3).
-    Scaffold,
+    Scaffold(Box<commands::scaffold::ScaffoldArgs>),
     /// Port a Linux C/C++ project to QNX 8.0 (Phase 5, star feature).
     Port,
     /// Scan a QNX 7.x codebase for 8.0 migration issues (Phase 6).

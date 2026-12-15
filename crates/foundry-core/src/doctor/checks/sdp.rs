@@ -12,9 +12,10 @@ use std::path::{Path, PathBuf};
 pub async fn sdp(host: &Host) -> Vec<CheckResult> {
     let mut out = Vec::new();
 
-    let found = sdp_version_file(host);
+    let found =
+        crate::sdp::find_sdp_version(host.qnx_host().as_deref(), host.qnx_target().as_deref());
     out.push(match found {
-        Some((root, version)) if is_sdp_8(&version) => check(
+        Some((root, version)) if crate::sdp::is_sdp_8(&version) => check(
             7,
             "QNX SDP version is 8.0",
             Category::Sdp,
@@ -205,116 +206,4 @@ fn header_exists(target: &Path, header: &str) -> bool {
         target.join("aarch64le").join("usr/include"),
     ];
     candidates.iter().any(|dir| dir.join(header).is_file())
-}
-
-/// Finds the SDP version file. The spec puts it in the SDP root, two
-/// levels above `QNX_HOST` (and symmetrically above `QNX_TARGET`).
-/// Some Windows installs place it one level up, or in the host or
-/// target root itself, so every candidate root is probed; the first
-/// directory that holds a version file wins.
-fn sdp_version_file(host: &Host) -> Option<(PathBuf, String)> {
-    let mut roots: Vec<PathBuf> = Vec::new();
-    let mut push = |path: Option<PathBuf>| {
-        if let Some(p) = path {
-            if !roots.contains(&p) {
-                roots.push(p);
-            }
-        }
-    };
-    for base in [host.qnx_host(), host.qnx_target()] {
-        if let Some(base) = &base {
-            push(
-                base.parent()
-                    .and_then(|p| p.parent())
-                    .map(Path::to_path_buf),
-            );
-            push(base.parent().map(Path::to_path_buf));
-            push(Some(base.clone()));
-        }
-    }
-    for root in roots {
-        if let Some(version) = read_sdp_version(&root) {
-            return Some((root, version));
-        }
-    }
-    None
-}
-
-/// Reads the first `version*` file in the SDP root.
-fn read_sdp_version(root: &Path) -> Option<String> {
-    let names = ["version.xml", "version.info", "version.txt", ".version"];
-    for name in names {
-        if let Ok(text) = std::fs::read_to_string(root.join(name)) {
-            if let Some(version) = first_version(&text) {
-                return Some(version);
-            }
-        }
-    }
-    None
-}
-
-fn first_version(text: &str) -> Option<String> {
-    // An XML declaration starts with version="1.0"; that is the XML
-    // version, not the SDP version. Remove it before we scan.
-    let text = strip_xml_declaration(text);
-    if let Some(version) = marked_version(text) {
-        return Some(version);
-    }
-    text.split(|c: char| c == '"' || c == '\'' || c.is_whitespace() || c == '>' || c == '<')
-        .map(str::trim)
-        .find(|token| is_version_token(token))
-        .map(str::to_string)
-}
-
-/// Removes a leading `<?xml ... ?>` declaration, if present.
-fn strip_xml_declaration(text: &str) -> &str {
-    let trimmed = text.trim_start();
-    if trimmed.starts_with("<?xml") {
-        if let Some(end) = trimmed.find(" ?>").or_else(|| trimmed.find("? >")) {
-            return &trimmed[end + 3..];
-        }
-        if let Some(end) = trimmed.find("?>") {
-            return &trimmed[end + 2..];
-        }
-    }
-    text
-}
-
-/// Reads a version that sits next to an explicit `version` marker:
-/// `<version>8.0.1</version>`, `version="8.0.1"`, `version: 8.0.1`.
-fn marked_version(text: &str) -> Option<String> {
-    let lower = text.to_lowercase();
-    for marker in ["<version>", "version=", "version:", "version "] {
-        if let Some(pos) = lower.find(marker) {
-            let rest = &text[pos + marker.len()..];
-            let token: String = rest
-                .trim_start_matches(['"', '\'', ' ', '\t'])
-                .chars()
-                .take_while(|c| c.is_ascii_digit() || *c == '.')
-                .collect();
-            let token = token.trim_end_matches('.');
-            if is_version_token(token) {
-                return Some(token.to_string());
-            }
-        }
-    }
-    None
-}
-
-/// A token such as `8`, `8.0` or `8.0.1`: digit groups, short.
-fn is_version_token(token: &str) -> bool {
-    let mut parts = token.split('.');
-    let major = parts.next().unwrap_or("");
-    let minor = parts.next().unwrap_or("");
-    !major.is_empty()
-        && major.chars().all(|c| c.is_ascii_digit())
-        && !minor.is_empty()
-        && minor.chars().all(|c| c.is_ascii_digit())
-        && token.len() <= 12
-}
-
-/// Spec 2.4.2: major version 8 and minor version 0.
-fn is_sdp_8(version: &str) -> bool {
-    let mut parts = version.split('.');
-    parts.next() == Some("8") && parts.next() == Some("0")
 }

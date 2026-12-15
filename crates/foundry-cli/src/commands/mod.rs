@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod doctor;
+pub mod scaffold;
 
 use anyhow::{bail, Result};
 use foundry_core::config::Config;
@@ -25,7 +26,7 @@ pub async fn run(command: &Commands, ctx: &Context) -> Result<i32> {
     match command {
         Commands::Config { action } => config::run(action, ctx).map(|()| 0),
         Commands::Doctor(args) => doctor::run(args, ctx).await,
-        Commands::Scaffold => stub("scaffold", "Phase 3"),
+        Commands::Scaffold(args) => scaffold::run(args, ctx),
         Commands::Port => stub("port", "Phase 5"),
         Commands::Migrate => stub("migrate", "Phase 6"),
         Commands::Analyze => stub("analyze", "Phase 7"),
