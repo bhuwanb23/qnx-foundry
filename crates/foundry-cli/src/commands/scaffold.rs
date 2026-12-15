@@ -15,8 +15,9 @@ use foundry_core::doctor::Host;
 use foundry_core::git::Git;
 use foundry_core::proc::{CommandSpec, ProcessOutput, Runner, SystemRunner};
 use foundry_core::scaffold::{
-    engine, environment_problems, template_list, validate_project_name, BuildSystem, Detection,
-    ScaffoldArch, ScaffoldContext, ScaffoldOptions, TemplateKind,
+    engine, environment_problems, template_list, to_binary_name, to_camel, to_snake, to_upper,
+    validate_project_name, BuildSystem, Detection, ScaffoldArch, ScaffoldContext, ScaffoldOptions,
+    TemplateKind,
 };
 
 use super::Context as CmdContext;
@@ -113,6 +114,9 @@ pub struct ScaffoldArgs {
 struct Plan {
     opts: ScaffoldOptions,
     root: PathBuf,
+    /// True when the interactive wizard (spec 3.10) chose the missing
+    /// template or name. The summary confirm runs only then.
+    wizard: bool,
 }
 
 pub fn run(args: &ScaffoldArgs, ctx: &CmdContext) -> Result<i32> {
@@ -153,6 +157,12 @@ pub fn run(args: &ScaffoldArgs, ctx: &CmdContext) -> Result<i32> {
         .map(|f| (f.rel.to_string_lossy().replace('\\', "/"), f.label.clone()))
         .collect();
     // Step 4 + 5d: write; clean up any partial tree on failure.
+    // Interactive wizard (spec 3.10 step 5): show the full summary
+    // and confirm before any file is written. Rendering above is
+    // in-memory only, so nothing exists on disk yet.
+    if plan.wizard {
+        prompt_summary_confirm(&plan, &sctx, &labels)?;
+    }
     if overwrite_existing {
         let _ = std::fs::remove_dir_all(&plan.root);
     }
@@ -175,6 +185,9 @@ pub fn run(args: &ScaffoldArgs, ctx: &CmdContext) -> Result<i32> {
 /// `ScaffoldContext::build`; this fn only gathers flag values).
 fn resolve(args: &ScaffoldArgs, ctx: &CmdContext) -> Result<Plan> {
     let interactive = is_interactive(ctx);
+    // Spec 3.10.1: missing template or name in a terminal starts the
+    // wizard. Flags the user already gave always win.
+    let wizard = interactive && (args.template.is_none() || args.project_name.is_none());
     let kind = match &args.template {
         Some(raw) => TemplateKind::from_str(raw).context("invalid template name")?,
         None if interactive => prompt_template()?,
@@ -185,7 +198,7 @@ fn resolve(args: &ScaffoldArgs, ctx: &CmdContext) -> Result<Plan> {
     };
     let name = match &args.project_name {
         Some(raw) => raw.clone(),
-        None if interactive => prompt_name()?,
+        None if interactive => prompt_project_name()?,
         None => bail!("missing project name; usage: foundry scaffold <template> <project-name>"),
     };
 
@@ -231,12 +244,16 @@ fn resolve(args: &ScaffoldArgs, ctx: &CmdContext) -> Result<Plan> {
     opts.source_url = args.source_url.clone();
     opts.upstream_build_system = args.upstream_build_system.clone();
 
+    if wizard {
+        wizard_answers(&mut opts, args)?;
+    }
+
     let base = args
         .output
         .clone()
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     let root = base.join(&name);
-    Ok(Plan { opts, root })
+    Ok(Plan { opts, root, wizard })
 }
 
 impl Plan {
@@ -496,6 +513,287 @@ fn prompt_name() -> Result<String> {
     Ok(name)
 }
 
+/// Spec 3.10.2 step 2: prompt for the name, validate at once, and
+/// show the derived names so the user can check them. Repeats until
+/// the name passes or the user aborts with an empty line.
+fn prompt_project_name() -> Result<String> {
+    loop {
+        print!("Project name: ");
+        std::io::stdout().flush()?;
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        let name = line.trim().to_string();
+        if name.is_empty() {
+            bail!("aborted; project name must not be empty");
+        }
+        match validate_project_name(&name) {
+            Ok(()) => {
+                println!("  Uppercase:  {}", to_upper(&name));
+                println!("  Snake case: {}", to_snake(&name));
+                println!("  Camel case: {}", to_camel(&name));
+                println!("  Binary name: {}", to_binary_name(&name));
+                return Ok(name);
+            }
+            Err(e) => println!("  {e:#}"),
+        }
+    }
+}
+
+/// Reads one line of interactive input, trimmed.
+fn read_line_trimmed() -> Result<String> {
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    Ok(line.trim().to_string())
+}
+
+/// Parses a yes/no answer. Empty input takes `default_yes`. Only
+/// `y`/`yes` and `n`/`no` (any case) are true/false; anything else is
+/// `None` so the caller can ask again.
+fn parse_yes_no(answer: &str, default_yes: bool) -> Option<bool> {
+    match answer.trim().to_ascii_lowercase().as_str() {
+        "" => Some(default_yes),
+        "y" | "yes" => Some(true),
+        "n" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+/// Asks a yes/no question until the answer parses. `[,Y/n]` style
+///: the capital letter is the default an empty answer takes.
+fn prompt_yes_no(question: &str, default_yes: bool) -> Result<bool> {
+    let hint = if default_yes { "[Y/n]" } else { "[y/N]" };
+    loop {
+        print!("{question} {hint}: ");
+        std::io::stdout().flush()?;
+        let answer = read_line_trimmed()?;
+        match parse_yes_no(&answer, default_yes) {
+            Some(v) => return Ok(v),
+            None => println!("  Please answer y or n."),
+        }
+    }
+}
+
+/// Asks for a text value. An empty answer gives `default` (or an
+/// empty string when `default` is empty). No loop: validation of
+/// the value happens later, in `ScaffoldContext::build`.
+fn prompt_text(question: &str, default: &str) -> Result<String> {
+    if default.is_empty() {
+        print!("{question}: ");
+    } else {
+        print!("{question} [{default}]: ");
+    }
+    std::io::stdout().flush()?;
+    let answer = read_line_trimmed()?;
+    if answer.is_empty() {
+        Ok(default.to_string())
+    } else {
+        Ok(answer)
+    }
+}
+
+/// Spec 3.10.2 step 3: target architecture menu (1 = x86_64, the
+/// default; 2 = aarch64; 3 = both). An answer that is not a number
+/// 1-3 re-asks; an empty answer takes the default.
+fn prompt_arch() -> Result<ScaffoldArch> {
+    println!("Target architecture:");
+    println!("  1. x86_64 (most common for development and QEMU)");
+    println!("  2. aarch64 (ARM, common for embedded targets)");
+    println!("  3. both");
+    loop {
+        print!("Enter a number (1-3) [default: 1]: ");
+        std::io::stdout().flush()?;
+        let answer = read_line_trimmed()?;
+        match answer.as_str() {
+            "" | "1" => return Ok(ScaffoldArch::X86_64),
+            "2" => return Ok(ScaffoldArch::Aarch64),
+            "3" => return Ok(ScaffoldArch::Both),
+            _ => println!("  Please enter a number from 1 to 3."),
+        }
+    }
+}
+
+/// Port upstream build systems offered by the wizard (spec 3.10
+/// step 4). Order is the menu order; the last entry means "not known
+/// yet" and stores no value.
+const UPSTREAM_MENU: &[&str] = &["cmake", "autotools", "meson", "make", "unknown"];
+
+/// Parses a port upstream build-system answer. `None` = ask again.
+fn parse_upstream(answer: &str) -> Option<Option<String>> {
+    match answer.trim().to_ascii_lowercase().as_str() {
+        "" | "1" | "cmake" => Some(Some("cmake".to_string())),
+        "2" | "autotools" => Some(Some("autotools".to_string())),
+        "3" | "meson" => Some(Some("meson".to_string())),
+        "4" | "make" => Some(Some("make".to_string())),
+        "5" | "unknown" => Some(None),
+        _ => None,
+    }
+}
+
+fn prompt_upstream_build_system() -> Result<Option<String>> {
+    println!("Upstream build system:");
+    for (i, name) in UPSTREAM_MENU.iter().enumerate() {
+        if *name == "unknown" {
+            println!("  {}. unknown (not known yet)", i + 1);
+        } else {
+            println!("  {}. {name}", i + 1);
+        }
+    }
+    loop {
+        print!("Enter a number (1-5) [default: 1]: ");
+        std::io::stdout().flush()?;
+        let answer = read_line_trimmed()?;
+        match parse_upstream(&answer) {
+            Some(v) => return Ok(v),
+            None => println!("  Please enter a number from 1 to 5."),
+        }
+    }
+}
+
+/// Spec 3.10.2 step 4: the template-specific questions. Each runs
+/// only when its flag was not given. Architecture (step 3) runs
+/// first, and only when neither `--arch` nor the global arch flag
+/// gave a value.
+fn wizard_answers(opts: &mut ScaffoldOptions, args: &ScaffoldArgs) -> Result<()> {
+    if opts.arch.is_none() {
+        opts.arch = Some(prompt_arch()?);
+    }
+    let name = opts.project_name.clone();
+    match opts.kind {
+        TemplateKind::Resmgr => {
+            if args.device_path.is_none() {
+                let default = format!("/dev/{name}");
+                opts.device_path = Some(prompt_text("Device path", &default)?);
+            }
+            if !args.with_attr {
+                opts.with_attr = prompt_yes_no("Include the attribute store", false)?;
+            }
+            if !args.with_notify {
+                opts.with_notify = prompt_yes_no("Include ionotify support", false)?;
+            }
+        }
+        TemplateKind::Service => {
+            if args.channel_name.is_none() {
+                opts.channel_name = Some(prompt_text("Channel name", &name)?);
+            }
+            if !args.without_pulse && !args.with_pulse {
+                opts.with_pulse = prompt_yes_no("Include pulse handling", true)?;
+            }
+            if !args.with_timer {
+                opts.with_timer = prompt_yes_no("Include periodic timer boilerplate", false)?;
+            }
+        }
+        TemplateKind::App => {
+            if !args.without_slogger2 && !args.with_slogger2 {
+                opts.with_slogger2 = prompt_yes_no("Include slogger2 logging setup", true)?;
+            }
+            if !args.with_signals {
+                opts.with_signals = prompt_yes_no("Include signal handling boilerplate", false)?;
+            }
+            if !args.with_args {
+                opts.with_args = prompt_yes_no("Include argument parsing boilerplate", false)?;
+            }
+        }
+        TemplateKind::Port => {
+            if args.source_url.is_none() {
+                let url = prompt_text(
+                    "Upstream repository URL (optional, press Enter to skip)",
+                    "",
+                )?;
+                if !url.is_empty() {
+                    opts.source_url = Some(url);
+                }
+            }
+            if args.upstream_build_system.is_none() {
+                opts.upstream_build_system = prompt_upstream_build_system()?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Spec 3.10.2 step 5: prints the summary from the built context
+/// (resolved defaults included) and the rendered file list, then
+/// asks `Proceed? [Y/n]:`. Any answer other than yes/empty bails
+/// before anything is written.
+fn prompt_summary_confirm(
+    plan: &Plan,
+    sctx: &ScaffoldContext,
+    labels: &[(String, String)],
+) -> Result<()> {
+    println!("Ready to generate:");
+    println!();
+    println!("  Template:      {}", plan.opts.kind);
+    println!("  Project name:  {}", plan.opts.project_name);
+    match plan.opts.kind {
+        TemplateKind::Resmgr => {
+            println!("  Device path:   {}", sctx.device_path);
+            println!(
+                "  Attribute store: {}",
+                if sctx.with_attr { "yes" } else { "no" }
+            );
+            println!(
+                "  ionotify:      {}",
+                if sctx.with_notify { "yes" } else { "no" }
+            );
+        }
+        TemplateKind::Service => {
+            println!("  Channel name:  {}", sctx.channel_name);
+            println!(
+                "  Pulse handling: {}",
+                if sctx.with_pulse { "yes" } else { "no" }
+            );
+            println!(
+                "  Periodic timer: {}",
+                if sctx.with_timer { "yes" } else { "no" }
+            );
+        }
+        TemplateKind::App => {
+            println!(
+                "  slogger2 logging: {}",
+                if sctx.with_slogger2 { "yes" } else { "no" }
+            );
+            println!(
+                "  Signal handling:  {}",
+                if sctx.with_signals { "yes" } else { "no" }
+            );
+            println!(
+                "  Argument parsing: {}",
+                if sctx.with_args { "yes" } else { "no" }
+            );
+        }
+        TemplateKind::Port => {
+            if !sctx.source_url.is_empty() {
+                println!("  Source URL:    {}", sctx.source_url);
+            }
+            println!(
+                "  Upstream build system: {}",
+                if sctx.upstream_build_system.is_empty() {
+                    "unknown"
+                } else {
+                    &sctx.upstream_build_system
+                }
+            );
+        }
+    }
+    println!("  Architecture:  {}", sctx.target_arch);
+    println!("  Build system:  {}", sctx.build_system);
+    println!("  Output:        {}", plan.root.display());
+    println!();
+    println!("  Files to be created:");
+    for (rel, label) in labels {
+        println!("  - {rel} ({label})");
+    }
+    println!();
+    print!("Proceed? [Y/n]: ");
+    std::io::stdout().flush()?;
+    let answer = read_line_trimmed()?;
+    match parse_yes_no(&answer, true) {
+        Some(true) => Ok(()),
+        Some(false) => bail!("aborted; nothing was generated"),
+        None => bail!("aborted; please answer y or n ({answer:?}); nothing was generated"),
+    }
+}
+
 // --- Spec 3.8.1 step 1 and step 2 helpers ---
 
 fn is_interactive(ctx: &CmdContext) -> bool {
@@ -606,4 +904,33 @@ fn check_environment(ctx: &CmdContext, interactive: bool) -> Result<Vec<String>>
         }
     }
     Ok(problems)
+}
+
+#[cfg(test)]
+mod wizard_tests {
+    use super::*;
+
+    #[test]
+    fn yes_no_parse_accepts_words_and_empty_default() {
+        assert_eq!(parse_yes_no("", true), Some(true));
+        assert_eq!(parse_yes_no("", false), Some(false));
+        assert_eq!(parse_yes_no("Y", false), Some(true));
+        assert_eq!(parse_yes_no("n", true), Some(false));
+        assert_eq!(parse_yes_no(" YES ", false), Some(true));
+        assert_eq!(parse_yes_no("No", true), Some(false));
+        assert_eq!(parse_yes_no("maybe", true), None);
+        assert_eq!(parse_yes_no("1", true), None);
+    }
+
+    #[test]
+    fn upstream_parse_maps_menu_and_unknown() {
+        assert_eq!(parse_upstream(""), Some(Some("cmake".to_string())));
+        assert_eq!(parse_upstream("2"), Some(Some("autotools".to_string())));
+        assert_eq!(parse_upstream("meson"), Some(Some("meson".to_string())));
+        assert_eq!(parse_upstream("4"), Some(Some("make".to_string())));
+        assert_eq!(parse_upstream("5"), Some(None));
+        assert_eq!(parse_upstream("ninja"), None);
+        assert_eq!(parse_upstream("9"), None);
+        assert_eq!(UPSTREAM_MENU.len(), 5);
+    }
 }
