@@ -95,6 +95,7 @@ Verdict:
 
 - any REQUIRED check `FAIL` → `NOT_READY` (exit 2)
 - any REQUIRED check `WARN`, or any RECOMMENDED `FAIL`/`WARN` → `PARTIAL` (exit 1)
+- an OPTIONAL `FAIL`/`WARN` never changes the verdict (spec 2.14)
 - otherwise → `READY` (exit 0)
 
 A REQUIRED `FAIL` gives NOT_READY (for example "no SDP version file
@@ -166,9 +167,10 @@ such as installing the SDP or QEMU, prints the exact command instead.
 
 ## Proof
 
-- `cargo test -p foundry-core doctor` — 47 tests: verdicts, skip chain,
+- `cargo test -p foundry-core doctor` — 49 tests: verdicts, skip chain,
   JSON schema, banner, fix planning, profile backup, version parsing,
-  spec 2.12 skip map and line colours, plus dedicated suites for checks
+  spec 2.12 skip map and line colours, spec 2.14 banner box, OPTIONAL
+  verdict rule, plus dedicated suites for checks
   1-6, 7-10, 11-15, 16-19, 20-25, 26-29, 30-35, 36-37, and 38-39.
 - Manual run on this Windows host: 39 checks, 6s, verdict NOT_READY,
   exit 2, valid JSON.

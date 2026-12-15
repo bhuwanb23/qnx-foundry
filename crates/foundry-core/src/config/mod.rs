@@ -728,12 +728,10 @@ impl Config {
 
         // FOUNDRY_OUTPUT is the spec name (2.13.1); FOUNDRY_OUTPUT_FORMAT
         // is the older name. Both set the same format.
-        if let Some(raw) = env_get(env, "FOUNDRY_OUTPUT")
-            .or_else(|| env_get(env, "FOUNDRY_OUTPUT_FORMAT"))
+        if let Some(raw) =
+            env_get(env, "FOUNDRY_OUTPUT").or_else(|| env_get(env, "FOUNDRY_OUTPUT_FORMAT"))
         {
-            self.output.format = raw
-                .parse()
-                .with_context(|| "FOUNDRY_OUTPUT")?;
+            self.output.format = raw.parse().with_context(|| "FOUNDRY_OUTPUT")?;
             applied.push("output.format".into());
         }
         if let Some(raw) = env_get(env, "FOUNDRY_OUTPUT_COLOR") {

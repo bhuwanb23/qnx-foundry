@@ -352,10 +352,12 @@ impl DoctorReport {
             .checks
             .iter()
             .any(|c| c.severity == Severity::Required && c.status == Status::Warn);
-        let other = self.checks.iter().any(|c| {
-            c.severity != Severity::Required && matches!(c.status, Status::Fail | Status::Warn)
+        // Spec 2.14: only a RECOMMENDED fail/warn makes the verdict PARTIAL.
+        // An OPTIONAL fail or warn never changes the verdict.
+        let recommended_broken = self.checks.iter().any(|c| {
+            c.severity == Severity::Recommended && matches!(c.status, Status::Fail | Status::Warn)
         });
-        if required_unknown || other {
+        if required_unknown || recommended_broken {
             Verdict::Partial
         } else {
             Verdict::Ready
@@ -474,7 +476,8 @@ impl DoctorReport {
             ),
         };
 
-        let width = 56;
+        // Spec box is 52 chars wide: corner + 50 + corner.
+        let width = 50;
         let mut out = String::new();
         out.push_str(&paint(&format!("╔{}╗\n", "═".repeat(width)), code, color));
         for text in [
@@ -772,6 +775,104 @@ mod tests {
         let report = DoctorReport::new(checks, Environment::default());
         assert_eq!(report.verdict(), Verdict::Partial);
         assert_eq!(report.verdict().exit_code(), 1);
+    }
+
+    #[test]
+    fn optional_failure_does_not_change_verdict() {
+        // Spec 2.14: READY when all REQUIRED and RECOMMENDED checks pass.
+        // An OPTIONAL fail or warn must not make the verdict PARTIAL.
+        let checks =
+            vec![
+                CheckResult::new(1, "required", Category::Environment, Severity::Required)
+                    .pass("ok"),
+                CheckResult::new(16, "optional tool", Category::Utilities, Severity::Optional)
+                    .warn("missing", "some features", "install"),
+                CheckResult::new(19, "optional note", Category::Utilities, Severity::Optional)
+                    .fail("missing", "nice to have", "install"),
+            ];
+        let report = DoctorReport::new(checks, Environment::default());
+        assert_eq!(report.verdict(), Verdict::Ready);
+        assert_eq!(report.verdict().exit_code(), 0);
+    }
+
+    #[test]
+    fn banner_matches_spec_2_14_for_every_verdict() {
+        // Each banner line is 52 terminal columns wide (spec box).
+        type Case = (
+            Vec<CheckResult>,
+            Verdict,
+            &'static str,
+            &'static str,
+            &'static str,
+            &'static str,
+            Option<&'static str>,
+        );
+        let cases: [Case; 3] = [
+            (
+                vec![
+                    CheckResult::new(1, "r", Category::Environment, Severity::Required).pass("ok"),
+                ],
+                Verdict::Ready,
+                "ENVIRONMENT READY",
+                "All systems go. You can use all foundry",
+                "features with this machine.",
+                "\x1b[1;32m",
+                None,
+            ),
+            (
+                vec![
+                    CheckResult::new(1, "r", Category::Environment, Severity::Required).pass("ok"),
+                    CheckResult::new(16, "rec", Category::Utilities, Severity::Recommended).warn(
+                        "missing",
+                        "some features",
+                        "install",
+                    ),
+                ],
+                Verdict::Partial,
+                "ENVIRONMENT PARTIAL",
+                "Core features work. Some features are limited.",
+                "See above for what to fix.",
+                "\x1b[1;33m",
+                Some("Run `foundry doctor --fix` to see the exact fix commands."),
+            ),
+            (
+                vec![
+                    CheckResult::new(1, "r", Category::Environment, Severity::Required)
+                        .fail("broken", "detail", "fix"),
+                ],
+                Verdict::NotReady,
+                "ENVIRONMENT NOT READY",
+                "Critical issues found. Foundry will not work",
+                "correctly until these are resolved.",
+                "\x1b[1;31m",
+                None,
+            ),
+        ];
+        for (checks, want_verdict, title, line2, line3, code, fix_line) in cases {
+            let report = DoctorReport::new(checks, Environment::default());
+            assert_eq!(report.verdict(), want_verdict, "{title}");
+            let banner = report.banner(true);
+            assert!(banner.contains(title), "{title} missing in:\n{banner}");
+            assert!(banner.contains(line2), "{line2} missing in:\n{banner}");
+            assert!(banner.contains(line3), "{line3} missing in:\n{banner}");
+            assert!(banner.contains(code), "bold color {code:?} missing");
+            match fix_line {
+                Some(line) => assert!(banner.contains(line), "fix line missing"),
+                None => assert!(
+                    !banner.contains("exact fix commands"),
+                    "fix line only belongs to PARTIAL"
+                ),
+            }
+            // Box shape, without ANSI codes: top, 3 body rows, bottom.
+            let plain = report.banner(false);
+            let box_lines: Vec<&str> = plain.lines().take(5).collect();
+            assert_eq!(box_lines.len(), 5, "{title}");
+            for line in &box_lines {
+                assert_eq!(text_width(line), 52, "{title}: {line:?}");
+            }
+            assert!(box_lines[0].starts_with("╔"));
+            assert!(box_lines[4].starts_with("╚"));
+        }
     }
 
     #[test]
