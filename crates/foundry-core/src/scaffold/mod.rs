@@ -228,6 +228,14 @@ impl FromStr for ScaffoldArch {
 /// Maximum project-name length in characters (spec 3.2.4).
 pub const MAX_NAME_LEN: usize = 64;
 
+/// Version of the built-in templates (spec 3.9.1).
+///
+/// Bump this when template output changes in a way a user would want
+/// to know about. Every generated project records it (README and
+/// `.foundry-scaffold.txt`). It is not the tool version: the tool can
+/// change without the templates changing.
+pub const TEMPLATE_VERSION: &str = "0.1.0";
+
 /// Inputs for one scaffold run before detection fills the gaps.
 ///
 /// Build with [`ScaffoldOptions::new`], tweak fields, then call
@@ -389,6 +397,8 @@ pub struct ScaffoldContext {
     pub qemu_memory_mb: u32,
     /// Foundry version that generated the project.
     pub foundry_version: String,
+    /// Template version that generated the project (spec 3.9.1).
+    pub template_version: String,
     /// Exact scaffold command line, for documentation.
     pub foundry_scaffold_command: String,
     /// `app` only: include slogger2 setup.
@@ -510,6 +520,7 @@ impl ScaffoldContext {
             qemu_ssh_port: cfg.qemu.ssh_port,
             qemu_memory_mb: cfg.qemu.memory_mb,
             foundry_version: env!("CARGO_PKG_VERSION").to_string(),
+            template_version: TEMPLATE_VERSION.to_string(),
             foundry_scaffold_command: opts
                 .exact_command
                 .clone()
@@ -564,6 +575,7 @@ impl ScaffoldContext {
         ctx.insert("qemu_ssh_port", &self.qemu_ssh_port);
         ctx.insert("qemu_memory_mb", &self.qemu_memory_mb);
         ctx.insert("foundry_version", &self.foundry_version);
+        ctx.insert("template_version", &self.template_version);
         ctx.insert("foundry_scaffold_command", &self.foundry_scaffold_command);
         ctx.insert("with_slogger2", &self.with_slogger2);
         ctx.insert("with_signals", &self.with_signals);
@@ -1018,6 +1030,7 @@ mod tests {
         assert_eq!(ctx.build_system, BuildSystem::CMake);
         assert_eq!(ctx.cmake_minimum_version, "3.21");
         assert_eq!(ctx.c_standard, "C11");
+        assert_eq!(ctx.template_version, TEMPLATE_VERSION);
         assert_eq!(ctx.qemu_ssh_port, 2222);
         assert_eq!(ctx.qemu_memory_mb, 2048);
         assert!(ctx.with_slogger2);

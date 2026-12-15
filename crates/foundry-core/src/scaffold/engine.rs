@@ -31,20 +31,18 @@ pub struct OutputFile {
 const COMMON_QEMU_BOOT: &str = include_str!("../../../../templates/common/qemu-boot.sh");
 const COMMON_QEMU_STOP: &str = include_str!("../../../../templates/common/qemu-stop.sh");
 const COMMON_GITIGNORE: &str = include_str!("../../../../templates/common/gitignore");
+const COMMON_META: &str = include_str!("../../../../templates/common/foundry-scaffold.txt");
+const COMMON_TOOLCHAIN: &str = include_str!("../../../../templates/common/toolchain-qnx.cmake");
 
 const APP_MAIN: &str = include_str!("../../../../templates/app/src-main.c");
 const APP_CMAKE: &str = include_str!("../../../../templates/app/CMakeLists.txt");
-const APP_TOOLCHAIN: &str = include_str!("../../../../templates/app/toolchain-qnx.cmake");
 const APP_MAKEFILE: &str = include_str!("../../../../templates/app/Makefile");
 const APP_README: &str = include_str!("../../../../templates/app/README.md");
-const APP_META: &str = include_str!("../../../../templates/app/foundry-scaffold.txt");
 
 const RESMGR_MAIN: &str = include_str!("../../../../templates/resmgr/src-main.c");
 const RESMGR_CMAKE: &str = include_str!("../../../../templates/resmgr/CMakeLists.txt");
-const RESMGR_TOOLCHAIN: &str = include_str!("../../../../templates/resmgr/toolchain-qnx.cmake");
 const RESMGR_MAKEFILE: &str = include_str!("../../../../templates/resmgr/Makefile");
 const RESMGR_README: &str = include_str!("../../../../templates/resmgr/README.md");
-const RESMGR_META: &str = include_str!("../../../../templates/resmgr/foundry-scaffold.txt");
 const RESMGR_ATTR_H: &str = include_str!("../../../../templates/resmgr/src-attr.h");
 const RESMGR_ATTR_C: &str = include_str!("../../../../templates/resmgr/src-attr.c");
 
@@ -52,10 +50,8 @@ const SERVICE_MAIN: &str = include_str!("../../../../templates/service/src-main.
 const SERVICE_CLIENT: &str = include_str!("../../../../templates/service/client-main.c");
 const SERVICE_SNIPPET: &str = include_str!("../../../../templates/service/buildfile-snippet.txt");
 const SERVICE_CMAKE: &str = include_str!("../../../../templates/service/CMakeLists.txt");
-const SERVICE_TOOLCHAIN: &str = include_str!("../../../../templates/service/toolchain-qnx.cmake");
 const SERVICE_MAKEFILE: &str = include_str!("../../../../templates/service/Makefile");
 const SERVICE_README: &str = include_str!("../../../../templates/service/README.md");
-const SERVICE_META: &str = include_str!("../../../../templates/service/foundry-scaffold.txt");
 
 const PORT_TOOLCHAIN: &str = include_str!("../../../../templates/port/toolchain-qnx.cmake");
 const PORT_PORTING: &str = include_str!("../../../../templates/port/PORTING.md");
@@ -69,7 +65,6 @@ const PORT_MESON_SETUP: &str = include_str!("../../../../templates/port/meson-se
 const PORT_QEMU_BUILD_TEST: &str =
     include_str!("../../../../templates/port/qemu-build-and-test.sh");
 const PORT_README: &str = include_str!("../../../../templates/port/README.md");
-const PORT_META: &str = include_str!("../../../../templates/port/foundry-scaffold.txt");
 
 /// Builds a Tera instance with common + family templates registered.
 fn build_tera(ctx: &ScaffoldContext) -> Result<tera::Tera> {
@@ -77,22 +72,20 @@ fn build_tera(ctx: &ScaffoldContext) -> Result<tera::Tera> {
     tera.add_raw_template("common/qemu-boot.sh", COMMON_QEMU_BOOT)?;
     tera.add_raw_template("common/qemu-stop.sh", COMMON_QEMU_STOP)?;
     tera.add_raw_template("common/gitignore", COMMON_GITIGNORE)?;
+    tera.add_raw_template("common/foundry-scaffold.txt", COMMON_META)?;
+    tera.add_raw_template("common/toolchain-qnx.cmake", COMMON_TOOLCHAIN)?;
     match ctx.kind {
         TemplateKind::App => {
             tera.add_raw_template("app/src/main.c", APP_MAIN)?;
             tera.add_raw_template("app/CMakeLists.txt", APP_CMAKE)?;
-            tera.add_raw_template("app/cmake/toolchain-qnx.cmake", APP_TOOLCHAIN)?;
             tera.add_raw_template("app/Makefile", APP_MAKEFILE)?;
             tera.add_raw_template("app/README.md", APP_README)?;
-            tera.add_raw_template("app/foundry-scaffold.txt", APP_META)?;
         }
         TemplateKind::Resmgr => {
             tera.add_raw_template("resmgr/src/main.c", RESMGR_MAIN)?;
             tera.add_raw_template("resmgr/CMakeLists.txt", RESMGR_CMAKE)?;
-            tera.add_raw_template("resmgr/cmake/toolchain-qnx.cmake", RESMGR_TOOLCHAIN)?;
             tera.add_raw_template("resmgr/Makefile", RESMGR_MAKEFILE)?;
             tera.add_raw_template("resmgr/README.md", RESMGR_README)?;
-            tera.add_raw_template("resmgr/foundry-scaffold.txt", RESMGR_META)?;
             tera.add_raw_template("resmgr/src/attr.h", RESMGR_ATTR_H)?;
             tera.add_raw_template("resmgr/src/attr.c", RESMGR_ATTR_C)?;
         }
@@ -101,10 +94,8 @@ fn build_tera(ctx: &ScaffoldContext) -> Result<tera::Tera> {
             tera.add_raw_template("service/client/main.c", SERVICE_CLIENT)?;
             tera.add_raw_template("service/buildfile-snippet.txt", SERVICE_SNIPPET)?;
             tera.add_raw_template("service/CMakeLists.txt", SERVICE_CMAKE)?;
-            tera.add_raw_template("service/cmake/toolchain-qnx.cmake", SERVICE_TOOLCHAIN)?;
             tera.add_raw_template("service/Makefile", SERVICE_MAKEFILE)?;
             tera.add_raw_template("service/README.md", SERVICE_README)?;
-            tera.add_raw_template("service/foundry-scaffold.txt", SERVICE_META)?;
         }
         TemplateKind::Port => {
             tera.add_raw_template("port/PORTING.md", PORT_PORTING)?;
@@ -118,7 +109,6 @@ fn build_tera(ctx: &ScaffoldContext) -> Result<tera::Tera> {
             tera.add_raw_template("port/scripts/meson-setup-qnx.sh", PORT_MESON_SETUP)?;
             tera.add_raw_template("port/scripts/qemu-build-and-test.sh", PORT_QEMU_BUILD_TEST)?;
             tera.add_raw_template("port/README.md", PORT_README)?;
-            tera.add_raw_template("port/foundry-scaffold.txt", PORT_META)?;
         }
     }
     Ok(tera)
@@ -236,27 +226,12 @@ pub fn render_all(ctx: &ScaffoldContext, include_readme: bool) -> Result<Vec<Out
                     )?;
                 }
             } else {
-                let (cmake_tpl, toolchain_tpl, readme_prefix) = match ctx.kind {
-                    TemplateKind::App => {
-                        ("app/CMakeLists.txt", "app/cmake/toolchain-qnx.cmake", "app")
-                    }
-                    TemplateKind::Resmgr => (
-                        "resmgr/CMakeLists.txt",
-                        "resmgr/cmake/toolchain-qnx.cmake",
-                        "resmgr",
-                    ),
-                    TemplateKind::Service => (
-                        "service/CMakeLists.txt",
-                        "service/cmake/toolchain-qnx.cmake",
-                        "service",
-                    ),
-                    TemplateKind::Port => (
-                        "port/CMakeLists.txt",
-                        "port/cmake/toolchain-qnx.cmake",
-                        "port",
-                    ),
+                let cmake_tpl = match ctx.kind {
+                    TemplateKind::App => "app/CMakeLists.txt",
+                    TemplateKind::Resmgr => "resmgr/CMakeLists.txt",
+                    TemplateKind::Service => "service/CMakeLists.txt",
+                    TemplateKind::Port => "port/CMakeLists.txt",
                 };
-                let _ = readme_prefix;
                 push(
                     &mut out,
                     cmake_tpl,
@@ -266,7 +241,7 @@ pub fn render_all(ctx: &ScaffoldContext, include_readme: bool) -> Result<Vec<Out
                 )?;
                 push(
                     &mut out,
-                    toolchain_tpl,
+                    "common/toolchain-qnx.cmake",
                     "cmake/toolchain-qnx.cmake",
                     false,
                     "QNX CMake toolchain file",
@@ -356,12 +331,6 @@ pub fn render_all(ctx: &ScaffoldContext, include_readme: bool) -> Result<Vec<Out
             _ => {}
         }
     }
-    let meta_tpl = match ctx.kind {
-        TemplateKind::App => "app/foundry-scaffold.txt",
-        TemplateKind::Resmgr => "resmgr/foundry-scaffold.txt",
-        TemplateKind::Service => "service/foundry-scaffold.txt",
-        TemplateKind::Port => "port/foundry-scaffold.txt",
-    };
     if ctx.kind == TemplateKind::Resmgr && ctx.with_attr {
         push(
             &mut out,
@@ -380,7 +349,7 @@ pub fn render_all(ctx: &ScaffoldContext, include_readme: bool) -> Result<Vec<Out
     }
     push(
         &mut out,
-        meta_tpl,
+        "common/foundry-scaffold.txt",
         ".foundry-scaffold.txt",
         false,
         "Template version record",
@@ -640,6 +609,44 @@ mod tests {
         assert!(!qemu.text.contains("{{"), "no raw tera in qemu script");
         let meta = file_text(&files, ".foundry-scaffold.txt");
         assert!(meta.text.contains("template=port"), "meta names port");
+        assert!(
+            meta.text.contains(&format!(
+                "template_version={}",
+                crate::scaffold::TEMPLATE_VERSION
+            )),
+            "meta records template version"
+        );
+        assert!(
+            meta.text.contains("upstream_build_system="),
+            "port meta records upstream system"
+        );
+        let readme = file_text(&files, "README.md");
+        assert!(
+            readme.text.contains(&format!(
+                "Template version: {}",
+                crate::scaffold::TEMPLATE_VERSION
+            )),
+            "readme records template version"
+        );
+    }
+
+    #[test]
+    fn version_record_and_readme_name_template_version() {
+        let ctx = app_ctx("demoapp");
+        let files = render_all(&ctx, true).unwrap();
+        let meta = file_text(&files, ".foundry-scaffold.txt");
+        assert!(meta.text.contains(&format!(
+            "template_version={}",
+            crate::scaffold::TEMPLATE_VERSION
+        )));
+        assert!(meta.text.contains("template=app"));
+        assert!(!meta.text.contains("{{{"), "no raw tera in meta");
+        let readme = file_text(&files, "README.md");
+        assert!(readme.text.contains(&format!(
+            "Template version: {}",
+            crate::scaffold::TEMPLATE_VERSION
+        )));
+        assert!(readme.text.contains("(template `app`)"));
     }
 
     #[test]

@@ -394,6 +394,7 @@ fn print_report(
         let doc = serde_json::json!({
             "tool": "foundry-scaffold",
             "template": plan.opts.kind.as_str(),
+            "template_version": foundry_core::scaffold::TEMPLATE_VERSION,
             "project_name": plan.opts.project_name,
             "root": plan.root.to_string_lossy(),
             "files": files,
@@ -411,6 +412,11 @@ fn print_report(
         "Created {} project at {}",
         plan.opts.kind,
         plan.root.display()
+    );
+    println!(
+        "Template version: {} (foundry {})",
+        foundry_core::scaffold::TEMPLATE_VERSION,
+        env!("CARGO_PKG_VERSION")
     );
     println!();
     println!("Files:");

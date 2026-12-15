@@ -2,6 +2,7 @@
 # Safe to delete; foundry reads nothing from this file.
 tool=foundry-scaffold
 foundry_version={{ foundry_version }}
+template_version={{ template_version }}
 template={{ template_kind }}
 project_name={{ project_name }}
 generated={{ date }}
@@ -9,5 +10,10 @@ command={{ foundry_scaffold_command }}
 qnx_sdp_version={{ qnx_sdp_version }}
 target_arch={{ target_arch }}
 build_system={{ build_system }}
-source_url={{ source_url }}
+{% if template_kind == "resmgr" %}device_path={{ device_path }}
+{% elif template_kind == "service" %}channel_name={{ channel_name }}
+with_pulse={{ with_pulse }}
+with_timer={{ with_timer }}
+{% elif template_kind == "port" %}source_url={{ source_url }}
 upstream_build_system={{ upstream_build_system }}
+{% endif %}

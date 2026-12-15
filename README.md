@@ -1,7 +1,7 @@
 <div align="center">
   <img src="assets/png/02-logo-lockup.png" width="420" alt="QNX Foundry">
   <br><br>
-  <b>One Rust CLI for QNX 8.0 — environment truth, Linux ports, and QEMU proof.</b>
+  <b>One Rust CLI for QNX 8.0 — diagnose the host, scaffold the project, then port and prove it.</b>
   <br><br>
 
   [![CI](https://github.com/bhuwanb23/qnx-foundry/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/bhuwanb23/qnx-foundry/actions/workflows/ci.yml)
@@ -69,11 +69,12 @@ Error: foundry qemu is not implemented yet; it is built in Phase 8. See docs/pla
 
 ![QNX Foundry architecture](assets/png/06-architecture.png)
 
-A shared engine sits under every working command: config resolution, the `qcc`
-wrapper, QEMU lifecycle, SSH/SCP, git, and report generation. The CLI is a thin
-dispatch layer; `doctor` and `scaffold` resolve the same config and paths, and
-later phases plug into the same engine instead of reinventing it. `libqnxcompat`
-is deliberately separate C, with no Rust runtime.
+A shared engine sits under the working commands: config resolution, the scaffold
+engine, git, and a process runner. The CLI is a thin dispatch layer, so `doctor`
+and `scaffold` resolve the same config and paths. The same crate already carries
+the `qcc` wrapper, QEMU lifecycle, SSH/SCP, and report modules — not wired to a
+command yet; later phases plug into them instead of reinventing the loop.
+`libqnxcompat` is deliberately separate C, with no Rust runtime.
 
 ![Doctor output contract](assets/png/09-doctor-verdict.png)
 
