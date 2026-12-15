@@ -2,17 +2,65 @@
 
 Linux API compatibility helpers for QNX 8.0, in C11, built with `qcc`.
 
-QNX already ships `epoll` (`-lepoll`) and `eventfd` (`-leventfd`), so this
-library does not rebuild them. It covers missing pieces only: timerfd-style
-timers, signalfd-style delivery, memfd-style shared memory, `getrandom`.
-Phase 0 is a skeleton (header + version function). Phase 4 adds helpers,
-each with a test that passes on QNX/QEMU.
+`libqnxcompat` is a **source-level** compatibility library (Phase 4,
+section 4.1): a Linux project is recompiled with `qcc` for QNX and
+links this library, so Linux API calls resolve without rewriting
+every call site. It is not a Linux binary compatibility layer —
+Linux binaries do not run on QNX.
+
+Sources live in `src/`: the FD state table and `close()` interposer
+(`fd_table.c`, section 4.3), the one-line wrappers (`misc.c`,
+section 4.8: `getrandom`, `accept4`, `send` with `MSG_NOSIGNAL`,
+`socket` with `SOCK_NONBLOCK`/`SOCK_CLOEXEC`), and `memfd_create`
+(`memfd.c`, section 4.7 via `shm_open` + immediate `shm_unlink`).
+Headers live in `include/qnxcompat/`: one master header plus one
+per module (`epoll.h`, `eventfd.h`, `timerfd.h`, `memfd.h`,
+`misc.h`, `sched.h`). On non-QNX hosts each module header passes
+through to the native Linux header, so the same source builds on
+both platforms (section 4.10).
+
+Design principles (section 4.1.4): behavioural fidelity first, no
+silent failures (bad input returns an error with `errno` set),
+thread-safe APIs, every resource freed on close, small footprint
+with no allocation in the hot path, static and shared linkage.
+
+API coverage (status at Phase 4 base):
+
+| API group | Status | Known differences |
+|---|---|---|
+| `getrandom` | implemented (cached `/dev/urandom` fd) | `GRND_NONBLOCK` accepted, never blocks on QNX; `GRND_RANDOM` returns `EINVAL` |
+| `accept4` | implemented | flag setting is not atomic with `accept()` |
+| `pipe2` | native in QNX 8.0 libc | no wrapper needed on QNX |
+| `MSG_NOSIGNAL` (`send`) | weak interposer | per-thread `pthread_sigmask` block, not per-call kernel flag |
+| `socket` `SOCK_*` flags | weak interposer | flags applied with `fcntl()` after creation |
+| `memfd_create` | implemented | `MFD_ALLOW_SEALING` accepted, not enforced; `MFD_HUGETLB` rejected `EINVAL` |
+| FD table + `close()` | implemented (weak interposer) | app with its own `close()` must call `libqnxcompat_close_internal()` |
+| `epoll` | headers + FD-table ready | emulation in its sub-phase (section 4.4) |
+| `eventfd` | headers + FD-table ready | pipe-backed counter in its sub-phase (section 4.5) |
+| `timerfd` | headers + FD-table ready | pulse thread in its sub-phase (section 4.6) |
+| `sched_setaffinity` | headers ready | 64-bit runmask, `pid==0`/`getpid()` only, in its sub-phase (section 4.9) |
+
+QNX 8.0 facts (checked against QNX docs; they correct the plan doc):
+QNX libc already ships `pipe2()`. QNX ships `epoll`/`eventfd` only
+as separate port libraries (`-lepoll`, `-leventfd`), not in libc.
+Affinity uses the 64-bit `ThreadCtl` runmask
+(`_NTO_TCTL_RUNMASK_GET_AND_SET_64`); the plan's 32-bit
+`_NTO_TCTL_RUNMASK_GET` does not exist.
+
+Explicit non-goals (section 4.1.5): no `inotify`, no Linux-only
+socket options (`TCP_FASTOPEN`), no `/proc`/`/sys` emulation, no
+binary compatibility, no `fork()` semantic emulation, no Linux
+`madvise`/`MAP_POPULATE` emulation, no sealing enforcement.
 
 Build (needs SDP 8.0):
 
 ```sh
 source $QNX_HOST/usr/bin/qnx-env.sh   # or your SDP env script
-make -C libqnxcompat
+make -C libqnxcompat                  # static + shared, x86_64 + aarch64le
+make -C libqnxcompat install DESTDIR=/path/to/sysroot
+make -C libqnxcompat test             # builds tests; run them on QNX/QEMU
 ```
 
 `make host` is a host-compiler syntax check only, not QNX proof.
+A helper counts as done only when its test in `tests/` passes on
+QNX/QEMU with its exit code shown.
