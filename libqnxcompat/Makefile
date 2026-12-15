@@ -54,7 +54,7 @@ install: all
 # Compiles the test programs for x86_64 (QEMU target). Running them
 # needs a QNX 8.0 target; `make test` builds, then runs on the host
 # only when TARGET=x86_64-linux-via-qemu is not set by the user.
-test: build/x86_64/test_misc build/x86_64/test_memfd build/x86_64/test_fd_table
+test: build/x86_64/test_misc build/x86_64/test_memfd build/x86_64/test_fd_table build/x86_64/test_epoll
 	@echo "Built tests in build/x86_64/. Run them on QNX/QEMU (exit code is the verdict)."
 
 build/x86_64/test_%: tests/test_%.c build/x86_64/libqnxcompat.a | build/x86_64

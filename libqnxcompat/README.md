@@ -40,7 +40,7 @@ facts below (64-bit runmask, native `pipe2`).
 | `socket` `SOCK_*` flags | weak interposer | flags applied with `fcntl()` after creation |
 | `memfd_create` | implemented | `MFD_ALLOW_SEALING` accepted, not enforced (section 4.7.6); `MFD_HUGETLB` rejected `EINVAL` |
 | FD table + `close()` | implemented (weak interposer) | app with its own `close()` must call `libqnxcompat_close_internal()` |
-| `epoll` | headers + FD-table ready | `EPOLLONESHOT`, `EPOLLET`, level-triggered must work (section 4.2.2); `EPOLLEXCLUSIVE` and epoll-fd nesting return `EINVAL`; ET mode is best effort (section 4.4.5) |
+| `epoll` | implemented (snapshot + `poll()` base) | level, `EPOLLET` (best effort) and `EPOLLONESHOT` must work (section 4.2.2); `EPOLLEXCLUSIVE` and epoll-fd nesting return `EINVAL`; ET mode can lose one edge (section 4.4.5) |
 | `eventfd` | headers + FD-table ready | counter and semaphore modes must work; overflow blocks or returns `EAGAIN`, it does not wrap (max `UINT64_MAX - 1`) |
 | `timerfd` | headers + FD-table ready | `CLOCK_REALTIME` + `CLOCK_MONOTONIC`, relative + `TFD_TIMER_ABSTIME`, correct expiration count, readable in `select`/`poll`/`epoll`; `TFD_TIMER_CANCEL_ON_SET` returns `EINVAL` |
 | `sched_setaffinity` | headers ready | 64-bit runmask (section 4.2.2 fidelity, QNX 8.0 form), `pid==0`/`getpid()` only; a bit above 63 or an empty mask returns `EINVAL` |

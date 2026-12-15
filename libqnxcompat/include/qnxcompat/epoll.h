@@ -5,10 +5,10 @@
  * native <sys/epoll.h>, so the same source builds on Linux and QNX.
  *
  * On QNX the types, constants and declarations below match Linux
- * exactly. STATUS: declarations only in this step. The emulation
- * registers in the FD state table (section 4.3) and is implemented
- * by the epoll sub-phase; calling these functions before that lands
- * fails at link time (undefined reference), never silently.
+ * exactly. STATUS: implemented in src/epoll.c (section 4.4).
+ * The user fd is the read end of a pipe used only as a handle;
+ * the interest list is protected by a mutex and registered in
+ * the FD state table (section 4.3), so close(epfd) frees it.
  *
  * Fidelity (section 4.2.2): level-triggered, edge-triggered
  * (EPOLLET) and one-shot (EPOLLONESHOT) modes must work; ADD/MOD/DEL
