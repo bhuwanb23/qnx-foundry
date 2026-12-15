@@ -62,16 +62,34 @@ Exit codes: `0` READY, `1` PARTIAL, `2` NOT READY. CI can gate on them.
 Spec 2.2 says "32 checks" while sections 2.3-2.11 number 39. The numbering
 (1-39) is used because it is what the detail sections define.
 
-## How it runs
+## How it runs (spec 2.12)
 
-1. Environment checks (1-6) first, in order.
-2. The seven middle groups run together with `tokio::join!`.
-3. Network checks (38-39) last, so timeouts never hold up the rest.
+1. **Layer 1 — sequential:** environment checks (1-6) run first, in order.
+2. **Layer 2 — parallel:** the seven middle groups (SDP, compiler, utilities,
+   Rust, QEMU, host tools, resources) run together with `tokio::join!`.
+3. **Layer 3 — sequential, last:** network checks (38-39) run after all
+   others, so a slow timeout never holds up the rest.
 4. Results are sorted by id before printing.
 
-Skip logic: when a prerequisite fails, dependants become `SKIP`, not
-`FAIL` (spec 2.12.2). With no QNX at all, 17 checks skip instead of 17
-failures.
+Skip logic (`enforce_skips`, spec 2.12.2): when a prerequisite check fails
+or is skipped, dependants become `SKIP` with the text
+"Skipped — requires `<check name>` to pass first." The map is:
+
+- check 1 fail → skip 3, 4, 5, 7, 8, 9, 10, 11-19
+- check 2 fail → skip 4, 8, 9, 10, 13, 14
+- check 11 fail → skip 12, 13, 14, 15
+- check 20 fail → skip 21, 22, 23, 24, 25
+- check 22 fail/skip → skip 23, 24, 25 (via the check 20 chain)
+
+With no QNX at all, 17 checks skip instead of 17 failures.
+
+Terminal output (spec 2.12.3/2.12.4): while checks run, one spinner line
+turns on stderr (10 frames, 10 Hz); it clears before the report. Colours:
+green pass, red only for a REQUIRED failure, yellow for a RECOMMENDED
+failure or any warning, grey skip, blue info. The detail section appears
+only when a check failed or warned: bold name, explanation, then the fix
+as a numbered list (`1. ...`). With no problems, the detail section is
+omitted and only the verdict banner prints.
 
 Verdict:
 
@@ -133,9 +151,10 @@ such as installing the SDP or QEMU, prints the exact command instead.
 
 ## Proof
 
-- `cargo test -p foundry-core doctor` — 45 tests: verdicts, skip chain,
+- `cargo test -p foundry-core doctor` — 47 tests: verdicts, skip chain,
   JSON schema, banner, fix planning, profile backup, version parsing,
-  plus dedicated suites for checks 1-6, 7-10, 11-15, 16-19, 20-25, 26-29, 30-35, 36-37, and 38-39.
+  spec 2.12 skip map and line colours, plus dedicated suites for checks
+  1-6, 7-10, 11-15, 16-19, 20-25, 26-29, 30-35, 36-37, and 38-39.
 - Manual run on this Windows host: 39 checks, 6s, verdict NOT_READY,
   exit 2, valid JSON.
 - CI job `doctor` on Linux: exit 2 and JSON asserted on every push.

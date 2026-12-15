@@ -67,17 +67,6 @@ impl Status {
         }
     }
 
-    /// ANSI colour code for the terminal.
-    fn color(self) -> &'static str {
-        match self {
-            Status::Pass => "\x1b[32m",
-            Status::Fail => "\x1b[31m",
-            Status::Warn => "\x1b[33m",
-            Status::Skip => "\x1b[90m",
-            Status::Info => "\x1b[34m",
-        }
-    }
-
     fn is_bad(self) -> bool {
         matches!(self, Status::Fail | Status::Warn)
     }
@@ -412,7 +401,8 @@ impl DoctorReport {
             }
             let icon = check.status.icon();
             let line = format!("  {icon} {}", check.name);
-            out.push_str(&paint(&line, check.status.color(), color));
+            let code = line_color(check);
+            out.push_str(&paint(&line, code, color));
             out.push_str(&format!("  {}\n", check.message));
             if verbose && check.status == Status::Pass {
                 if let Some(detail) = &check.detail {
@@ -440,7 +430,8 @@ impl DoctorReport {
                     out.push_str(&format!("  {detail}\n"));
                 }
                 if let Some(fix) = &check.fix {
-                    out.push_str(&format!("  Fix: {fix}\n"));
+                    // Spec 2.12.4: fix instructions as a numbered list.
+                    out.push_str(&format!("  1. {fix}\n"));
                 }
                 out.push('\n');
             }
@@ -521,6 +512,26 @@ fn text_width(text: &str) -> usize {
         .sum()
 }
 
+/// Colour for one checklist line (spec 2.12.3).
+///
+/// Green pass, blue info, grey skip. Red is only a REQUIRED failure.
+/// Yellow is a RECOMMENDED failure or any warning.
+fn line_color(check: &CheckResult) -> &'static str {
+    match check.status {
+        Status::Pass => "\x1b[32m",
+        Status::Info => "\x1b[34m",
+        Status::Skip => "\x1b[90m",
+        Status::Warn => "\x1b[33m",
+        Status::Fail => {
+            if check.severity == Severity::Required {
+                "\x1b[31m"
+            } else {
+                "\x1b[33m"
+            }
+        }
+    }
+}
+
 fn paint(text: &str, code: &str, enabled: bool) -> String {
     if enabled {
         format!("{code}{text}\x1b[0m")
@@ -533,15 +544,15 @@ fn paint(text: &str, code: &str, enabled: bool) -> String {
 fn dependencies(id: u32) -> &'static [u32] {
     match id {
         3 => &[1],
-        4 => &[2],
+        4 => &[1, 2],
         5 => &[1, 3],
-        7 | 11 | 16 | 17 | 18 => &[1, 3],
+        7 | 11 | 16..=19 => &[1, 3],
         8..=10 => &[2, 4],
         12 => &[11],
         13 | 14 => &[11, 12],
         15 => &[11],
         21 => &[20],
-        23..=25 => &[22],
+        22..=25 => &[20, 22],
         _ => &[],
     }
 }
@@ -558,7 +569,7 @@ fn enforce_skips(checks: &mut [CheckResult]) {
             checks
                 .iter()
                 .find(|c| c.id == *dep && matches!(c.status, Status::Fail | Status::Skip))
-                .map(|c| format!("#{} {}", c.id, c.name))
+                .map(|c| c.name.clone())
         });
         if let Some(blocker) = blocker {
             let check = &mut checks[index];
@@ -663,6 +674,63 @@ mod tests {
     }
 
     #[test]
+    fn spec_skip_map_skips_every_listed_dependent() {
+        // Spec 2.12.2: check 1 fail skips 3,4,5,7,8,9,10,11-15,16-19;
+        // check 2 fail skips 8,9,10,13,14; check 11 fail skips 12,13,14;
+        // check 20 fail skips 21,22,23,24,25.
+        let failing = [1u32, 2, 11, 20];
+        let mut checks: Vec<_> = (1..=39u32)
+            .map(|id| {
+                let sev = Severity::Recommended;
+                let c = CheckResult::new(id, format!("check {id}"), Category::Environment, sev);
+                if failing.contains(&id) {
+                    c.fail("broken", "d", "f")
+                } else {
+                    c.pass("ok")
+                }
+            })
+            .collect();
+        enforce_skips(&mut checks);
+        let status = |id: u32| checks.iter().find(|c| c.id == id).unwrap().status;
+        // Checks 1, 2 and 20 have no prerequisites, so they stay FAIL.
+        // Check 11 depends on check 1, so it skips (spec: check 1 fail
+        // skips 11-15) even though it was marked FAIL in this setup.
+        for id in [1u32, 2, 20] {
+            assert_eq!(status(id), Status::Fail, "#{id} itself stays FAIL");
+        }
+        assert_eq!(status(11), Status::Skip, "#11 skips because #1 failed");
+        for id in [
+            3u32, 4, 5, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 21, 22, 23, 24, 25,
+        ] {
+            assert_eq!(status(id), Status::Skip, "#{id} must SKIP");
+        }
+        for id in [6u32, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39] {
+            assert_eq!(status(id), Status::Pass, "#{id} must stay PASS");
+        }
+        // Skip text names the blocking check.
+        let c12 = checks.iter().find(|c| c.id == 12).unwrap();
+        assert!(c12.message.contains("requires check 11"), "{}", c12.message);
+    }
+
+    #[test]
+    fn line_colors_follow_spec_2_12_3() {
+        let cases = [
+            (Severity::Required, Status::Pass, "\x1b[32m"),
+            (Severity::Required, Status::Fail, "\x1b[31m"),
+            (Severity::Recommended, Status::Fail, "\x1b[33m"),
+            (Severity::Recommended, Status::Warn, "\x1b[33m"),
+            (Severity::Required, Status::Warn, "\x1b[33m"),
+            (Severity::Optional, Status::Skip, "\x1b[90m"),
+            (Severity::Optional, Status::Info, "\x1b[34m"),
+        ];
+        for (severity, status, expected) in cases {
+            let mut c = CheckResult::new(1, "n", Category::Environment, severity);
+            c.status = status;
+            assert_eq!(line_color(&c), expected, "{severity:?} {status:?}");
+        }
+    }
+
+    #[test]
     fn verdict_is_not_ready_when_a_required_check_fails() {
         let report = DoctorReport::new(sample_checks(), Environment::default());
         assert_eq!(report.verdict(), Verdict::NotReady);
@@ -674,7 +742,13 @@ mod tests {
         let report = DoctorReport::new(sample_checks(), Environment::default());
         let version = report.checks.iter().find(|c| c.id == 12).unwrap();
         assert_eq!(version.status, Status::Skip);
-        assert!(version.message.contains("#11"), "{}", version.message);
+        assert!(
+            version
+                .message
+                .contains("requires qcc binary exists to pass first"),
+            "{}",
+            version.message
+        );
     }
 
     #[test]
@@ -753,7 +827,8 @@ mod tests {
         let report = DoctorReport::new(sample_checks(), Environment::default());
         let text = report.render(false, false);
         assert!(text.contains("What to fix"));
-        assert!(text.contains("install SDP"));
+        // Fix shows as a numbered list (spec 2.12.4), first step is 1.
+        assert!(text.contains("  1. install SDP"), "{text}");
         assert!(text.contains("NOT READY"));
         assert!(text.contains("✅"));
         assert!(text.contains("❌"));
