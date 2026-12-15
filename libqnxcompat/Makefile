@@ -58,7 +58,7 @@ test: build/x86_64/test_misc build/x86_64/test_memfd build/x86_64/test_fd_table
 	@echo "Built tests in build/x86_64/. Run them on QNX/QEMU (exit code is the verdict)."
 
 build/x86_64/test_%: tests/test_%.c build/x86_64/libqnxcompat.a | build/x86_64
-	$(CC) -Vgcc_ntox86_64 $(CFLAGS) -Iinclude -Itests $< -Lbuild/x86_64 -lqnxcompat $(DL_LIB) -o $@
+	$(CC) -Vgcc_ntox86_64 $(CFLAGS) -pthread -Iinclude -Itests $< -Lbuild/x86_64 -lqnxcompat $(DL_LIB) -o $@
 
 # Host syntax check only (not QNX proof). Skips QNX-only calls by
 # compiling the portable files for the host C compiler.

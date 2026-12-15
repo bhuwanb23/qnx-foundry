@@ -44,6 +44,13 @@ int qnxcompat_fd_table_insert(int fd, enum qnxcompat_fd_kind kind,
  * qnxcompat_fd_table_remove(). Callers must not remove an entry while
  * another thread is using its state; closing an emulated fd that is in
  * use by another thread is undefined behaviour, as with close() itself.
+ * The destroy callback runs after the lock is released and may block;
+ * it must not call back into this table for the same fd.
+ *
+ * Memory policy (section 4.3.4): the table allocates only when it
+ * grows (128 slots first, then double). No allocation happens in
+ * lookup, remove, or count. A thread that sees ENOENT has made no
+ * allocation and holds no lock after the call returns.
  */
 int qnxcompat_fd_table_get(int fd, enum qnxcompat_fd_kind *kind_out,
 			   void **state_out,

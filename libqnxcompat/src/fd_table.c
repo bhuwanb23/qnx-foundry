@@ -6,6 +6,8 @@
  *  - one reader-writer lock: lookups take the read lock, insert/remove
  *    take the write lock
  *  - capacity is a power of two, doubled when load passes 70 percent
+ *  - memory policy (section 4.3.4): allocation only on growth
+ *    (create-time); lookup, remove, and count never allocate
  *  - a weak close() interposer cleans up emulated descriptors; real
  *    close() is resolved with dlsym(RTLD_NEXT) so we never recurse
  */
@@ -214,7 +216,8 @@ int qnxcompat_fd_table_remove(int fd)
 		errno = ENOENT;
 		return -1;
 	}
-	/* Destroy outside the lock: cleanup may block (timer threads). */
+	/* Destroy outside the lock: cleanup may block (timer threads).
+	 * The callback must not re-enter the table for this fd. */
 	if (copy.destroy)
 		copy.destroy(copy.state);
 	return 0;
