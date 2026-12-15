@@ -16,18 +16,17 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF) # strict ISO C; _QNX_SOURCE below exposes QNX decls
 
 # QNX headers hide POSIX/QNX declarations (sigaction, slog2, ...) unless
-# _QNX_SOURCE is defined before any header is included.
-add_compile_definitions(_QNX_SOURCE)
+# _QNX_SOURCE is defined before any header is included. __QNX__ marks the
+# build as QNX for headers and libraries that test for it.
+add_compile_definitions(_QNX_SOURCE __QNX__)
 
 add_executable({{ binary_name }} src/main.c)
 
-# Link only what this program uses. On QNX there is no separate libpthread,
-# librt, or libdl to link (they are part of libc), unlike on Linux.
-{% if with_slogger2 %}
-target_link_libraries({{ binary_name }} PRIVATE slog2)
-{% endif %}
-# socket needs the socket library on some QNX targets; harmless to name in
-# install rules below, not linked here because this program opens no sockets.
+# Link only what this program uses, and name socket explicitly: QNX
+# programs that open sockets link libsocket, so the dependency is
+# visible here from the start. There is no separate libpthread, librt,
+# or libdl to link (they are part of libc), unlike on Linux.
+target_link_libraries({{ binary_name }} PRIVATE socket{% if with_slogger2 %} slog2{% endif %})
 
 include(GNUInstallDirs)
 install(TARGETS {{ binary_name }} RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})

@@ -37,9 +37,15 @@ set(CMAKE_CXX_COMPILER "$ENV{QNX_HOST}/usr/bin/q++")
 
 # --- Sysroot --------------------------------------------------------------
 # $QNX_TARGET is the target sysroot. Per-arch trees live below it
-# (for example $QNX_TARGET/x86_64 or $QNX_TARGET/aarch64).
-set(CMAKE_SYSROOT "$ENV{QNX_TARGET}")
-set(CMAKE_FIND_ROOT_PATH "$ENV{QNX_TARGET}")
+# (for example $QNX_TARGET/x86_64 or $QNX_TARGET/aarch64), so the
+# sysroot points at the tree for this build's architecture.
+set(CMAKE_SYSROOT "$ENV{QNX_TARGET}/${CMAKE_SYSTEM_PROCESSOR}")
+set(CMAKE_FIND_ROOT_PATH "$ENV{QNX_TARGET}/${CMAKE_SYSTEM_PROCESSOR}")
+
+# QNX target headers hide declarations unless _QNX_SOURCE is defined.
+# The project file defines it too; defining it here keeps find_* checks
+# and compiler tests consistent.
+add_compile_definitions(_QNX_SOURCE)
 
 # --- Compiler detection ---------------------------------------------------
 # CMake normally caches compiler ABI checks. qcc output confuses that cache,

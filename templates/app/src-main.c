@@ -5,8 +5,10 @@
  * Author: {{ author_name }}
  *
  * This program demonstrates the minimum correct structure for a QNX
- * process: slogger2 logging (not printf), a usage message, graceful
- * SIGTERM/SIGINT handling, and a meaningful exit code.
+ * process{% if with_slogger2 %}: slogger2 logging (not printf){% endif %}.
+ * It also carries a usage message,{% if with_signals %} graceful
+ * SIGTERM/SIGINT handling,{% else %} notes on{% endif %} and a
+ * meaningful exit code.
  *
  * SPDX-License-Identifier: Apache-2.0
  * Copyright {{ year }} {{ author_name }}
@@ -64,19 +66,23 @@ static void handle_signal(int sig)
  * handler for SIGTERM and SIGINT with sigaction(), set a flag in the
  * handler, and check the flag in your main loop. */
 {% endif %}
+/* Usage text. QNX convention: a short usage message embedded in the
+ * binary, printed to stderr when the arguments are wrong. It is
+ * always generated (spec 3.4.2); --with-args adds the parser. */
 {% if with_args %}
-/* Usage text. QNX convention: a short usage message in the binary,
- * printed to stderr when the arguments are wrong. */
 static const char usage_text[] =
     "Usage: {{ binary_name }} [-v] [-h]\n"
     "  -v  verbose logging\n"
     "  -h  print this help and exit\n";
+{% else %}
+static const char usage_text[] =
+    "Usage: {{ binary_name }}\n";
+{% endif %}
 
 static void print_usage(FILE *stream)
 {
     fputs(usage_text, stream);
 }
-{% endif %}
 int main(int argc, char *argv[])
 {
 {% if with_args %}
@@ -104,6 +110,12 @@ int main(int argc, char *argv[])
         print_usage(stderr);
         return EXIT_FAILURE;
     }
+{% else %}
+    /* No argument parsing was generated (--without-args). The usage
+     * text above stays in the binary; call print_usage(stderr) from
+     * your own checks if you add parsing later. The cast keeps the
+     * helper referenced so -Wunused-function stays quiet. */
+    (void)print_usage;
 {% endif %}
 {% if with_slogger2 %}
     /* Register a slogger2 buffer set BEFORE any logging. The set name

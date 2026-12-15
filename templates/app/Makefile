@@ -10,7 +10,6 @@
 # binary. The -V flag selects the target variant; -static is not used,
 # QNX binaries link against the target libc in $QNX_TARGET.
 
-QNX_HOST  ?= $(QNX_HOST)
 QCC       ?= $(QNX_HOST)/usr/bin/qcc
 ARCH      ?= {% if target_arch == "aarch64" %}aarch64{% else %}x86_64{% endif %}
 TARGET    := {{ binary_name }}
@@ -23,18 +22,22 @@ else
 VARIANT   := -Vgcc_ntox86_64
 endif
 
-CFLAGS    := -std=c11 -Wall -Wextra -D_QNX_SOURCE=1 $(VARIANT)
+# QFLAGS names the qcc flags (the spec name), distinct from LDLIBS.
+# _QNX_SOURCE exposes QNX declarations; __QNX__ marks the build as QNX.
+QFLAGS    := -std=c11 -Wall -Wextra -D_QNX_SOURCE=1 -D__QNX__=1 $(VARIANT)
+# socket is linked explicitly: QNX programs that open sockets need
+# libsocket. There is no separate pthread/rt/dl library on QNX.
 {% if with_slogger2 %}
-LDLIBS    := -lslog2
+LDLIBS    := -lsocket -lslog2
 {% else %}
-LDLIBS    :=
+LDLIBS    := -lsocket
 {% endif %}
 
 .PHONY: all clean install
 all: $(BIN)
 
 $(BIN): src/main.c | $(BUILD_DIR)
-	$(QCC) $(CFLAGS) -o $@ src/main.c $(LDLIBS)
+	$(QCC) $(QFLAGS) -o $@ src/main.c $(LDLIBS)
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)

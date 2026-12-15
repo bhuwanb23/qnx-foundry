@@ -9,6 +9,21 @@
 # The script runs QEMU in the background and writes its process id to
 # .qemu.pid, so scripts/qemu-stop.sh can stop it again. SSH to the
 # guest is forwarded to host port {{ qemu_ssh_port }}.
+{% if target_arch == "both" %}
+# "both" build: pick the machine when you run the script.
+#   QEMU_ARCH=x86_64 ./scripts/qemu-boot.sh   (or QEMU_ARCH=aarch64)
+QEMU_ARCH="${QEMU_ARCH:-x86_64}"
+case "$QEMU_ARCH" in
+    x86_64)  QEMU_BINARY="{{ qemu_binary }}"; MACHINE="-machine pc" ;;
+    aarch64) QEMU_BINARY="qemu-system-aarch64"; MACHINE="-machine virt" ;;
+    *) echo "error: QEMU_ARCH must be x86_64 or aarch64 (got $QEMU_ARCH)" >&2; exit 1 ;;
+esac
+{% else %}
+# "-machine pc" is filled in for the chosen target: "-machine pc" for
+# x86_64, "-machine virt" for aarch64.
+QEMU_BINARY="{{ qemu_binary }}"
+MACHINE="{{ qemu_arch_flags }}"
+{% endif %}
 set -eu
 
 if [ -z "${QNX_IMAGE:-}" ]; then
@@ -21,8 +36,8 @@ fi
 # for x86_64, "-machine virt" for aarch64. It is empty for a "both" build,
 # where you pick the machine when you run the script.
 echo "Starting {{ qemu_binary }} with image $QNX_IMAGE ..."
-"{{ qemu_binary }}" \
-    {{ qemu_arch_flags }} \
+"$QEMU_BINARY" \
+    $MACHINE \
     -m {{ qemu_memory_mb }} \
     -nographic \
     -drive file="$QNX_IMAGE",format=qcow2,if=virtio \

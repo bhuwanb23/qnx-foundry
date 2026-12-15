@@ -25,7 +25,23 @@ cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-qnx.cmake
 cmake --build build
 ```
 
+{% if target_arch == "both" %}
+This scaffold targets both architectures. Configure twice, once per
+architecture:
+
+```sh
+cmake -S . -B build-x86_64 -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-qnx.cmake -DQNX_ARCH=x86_64
+cmake -S . -B build-aarch64 -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-qnx.cmake -DQNX_ARCH=aarch64
+cmake --build build-x86_64
+cmake --build build-aarch64
+```
+
+The binaries land in `build-x86_64/` and `build-aarch64/`.
+{% elif target_arch == "aarch64" %}
+For aarch64, the scaffold already targets aarch64; the command above is enough. The binary lands in `build/`.
+{% else %}
 For aarch64, add `-DQNX_ARCH=aarch64` (only needed for a `both` scaffold). The binary lands in `build/`.
+{% endif %}
 {% else %}
 Make build:
 
@@ -68,7 +84,7 @@ The binary lands in `build/<arch>/`.
 
 ## What the generated code shows
 
-- `src/main.c` — `main()` with `EXIT_SUCCESS`/`EXIT_FAILURE`, never raw return integers.
+- `src/main.c` — `main()` with `EXIT_SUCCESS`/`EXIT_FAILURE`, never raw return integers. A usage message is embedded in the binary (QNX convention); `--with-args` adds the `getopt()` parser and `-v`/`-h` handling.
 {% if with_slogger2 %}
 - slogger2 logging (`slog2_register`, `slog2f`, `slog2_reset`) behind `LOG_INFO`/`LOG_DEBUG`/`LOG_ERROR` macros. QNX processes usually have no terminal, so `printf` output is lost; slogger2 writes to the system log.
 {% else %}
@@ -81,6 +97,8 @@ The binary lands in `build/<arch>/`.
 - Command-line parsing with `getopt()` (`-v` verbose, `-h` help) and a `usage` message.
 {% endif %}
 - `cmake/toolchain-qnx.cmake` — the cross-compile setup most QNX ports get wrong, annotated line by line.
+
+- The binary links `socket` explicitly (plus `slog2` when slogger2 is on), and passes no `pthread`/`rt`/`dl` flags; those are part of libc on QNX.
 
 ## Next steps
 
