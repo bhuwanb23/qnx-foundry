@@ -237,6 +237,9 @@ pub struct ScaffoldOptions {
     pub source_url: Option<String>,
     /// `port`: upstream build system, when known.
     pub upstream_build_system: Option<String>,
+    /// Exact command as run, for the record and README. Empty means
+    /// the context rebuilds one from the other fields (tests only).
+    pub exact_command: Option<String>,
 }
 
 impl ScaffoldOptions {
@@ -262,6 +265,7 @@ impl ScaffoldOptions {
             with_timer: false,
             source_url: None,
             upstream_build_system: None,
+            exact_command: None,
         }
     }
 
@@ -409,7 +413,8 @@ impl ScaffoldContext {
         }
         .to_string_lossy()
         .into_owned();
-        let (host_path, target_path, missing) = qnx_paths(det);
+        let (host_path, target_path, missing) = qnx_paths(cfg, det);
+        // Spec 3.3.4 step 6: catch bad inputs before any file write.
         let device_path = opts
             .device_path
             .clone()
@@ -420,6 +425,7 @@ impl ScaffoldContext {
             .clone()
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| name.clone());
+        validate_context(opts, &device_path, &channel_name)?;
         let io_funcs = {
             let mut fns = vec!["open", "close", "read", "write"]
                 .into_iter()
@@ -464,7 +470,11 @@ impl ScaffoldContext {
             qemu_ssh_port: cfg.qemu.ssh_port,
             qemu_memory_mb: cfg.qemu.memory_mb,
             foundry_version: env!("CARGO_PKG_VERSION").to_string(),
-            foundry_scaffold_command: scaffold_command(opts, arch),
+            foundry_scaffold_command: opts
+                .exact_command
+                .clone()
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or_else(|| scaffold_command(opts, arch)),
             with_slogger2: opts.with_slogger2,
             with_signals: opts.with_signals,
             with_args: opts.with_args,
@@ -530,21 +540,61 @@ impl ScaffoldContext {
     }
 }
 
-fn qnx_paths(det: &Detection) -> (String, String, bool) {
+fn qnx_paths(cfg: &crate::config::Config, det: &Detection) -> (String, String, bool) {
     let host = det
         .qnx_host
-        .as_ref()
-        .map(|p| p.to_string_lossy().into_owned());
+        .clone()
+        .or_else(|| cfg.qnx.host_dir.clone())
+        .map(|p| p.to_string_lossy().into_owned())
+        .filter(|v| !v.trim().is_empty());
     let target = det
         .qnx_target
-        .as_ref()
-        .map(|p| p.to_string_lossy().into_owned());
+        .clone()
+        .or_else(|| cfg.qnx.target_dir.clone())
+        .map(|p| p.to_string_lossy().into_owned())
+        .filter(|v| !v.trim().is_empty());
     let missing = host.is_none() || target.is_none();
     (
         host.unwrap_or_else(|| "$QNX_HOST".to_string()),
         target.unwrap_or_else(|| "$QNX_TARGET".to_string()),
         missing,
     )
+}
+
+/// Checks fields that have no safe default (spec 3.3.4 steps 6-7).
+fn validate_context(opts: &ScaffoldOptions, device_path: &str, channel_name: &str) -> Result<()> {
+    match opts.kind {
+        TemplateKind::Resmgr => {
+            if !device_path.starts_with("/dev/") {
+                bail!(
+                    "invalid device path '{device_path}': a resmgr mounts under /dev/ (for example /dev/{})",
+                    opts.project_name
+                );
+            }
+        }
+        TemplateKind::Service => {
+            if !channel_name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            {
+                bail!(
+                    "invalid channel name '{channel_name}': use only letters, digits, underscores, and hyphens"
+                );
+            }
+        }
+        TemplateKind::Port => {
+            if let Some(system) = opts.upstream_build_system.as_deref() {
+                match system.trim().to_ascii_lowercase().as_str() {
+                    "cmake" | "autotools" | "meson" | "make" => {}
+                    other => bail!(
+                        "unknown upstream build system '{other}'; use cmake, autotools, meson, or make"
+                    ),
+                }
+            }
+        }
+        TemplateKind::App => {}
+    }
+    Ok(())
 }
 
 fn scaffold_command(opts: &ScaffoldOptions, arch: ScaffoldArch) -> String {
@@ -1033,5 +1083,138 @@ mod tests {
         assert!(err.contains("invalid project name '9lives'"), "{err}");
         assert!(err.contains("try '_9lives'"), "{err}");
         let _ = PathBuf::new();
+    }
+
+    #[test]
+    fn config_qnx_paths_fill_when_detection_missing() {
+        let mut cfg = default_config();
+        cfg.qnx.host_dir = Some(PathBuf::from("cfghost"));
+        cfg.qnx.target_dir = Some(PathBuf::from("cfgtarget"));
+        let opts = ScaffoldOptions::new(TemplateKind::App, "demo");
+        let ctx = ScaffoldContext::build(&opts, &cfg, &Detection::default(), "2026-12-15").unwrap();
+        assert!(
+            ctx.qnx_host_path.ends_with("cfghost"),
+            "{}",
+            ctx.qnx_host_path
+        );
+        assert!(
+            ctx.qnx_target_path.ends_with("cfgtarget"),
+            "{}",
+            ctx.qnx_target_path
+        );
+        assert!(!ctx.qnx_paths_missing);
+        // Detection still wins over config when both are set.
+        let det = Detection {
+            qnx_host: Some(PathBuf::from("dethost")),
+            qnx_target: Some(PathBuf::from("dettarget")),
+            ..Detection::default()
+        };
+        let ctx = ScaffoldContext::build(&opts, &cfg, &det, "2026-12-15").unwrap();
+        assert!(
+            ctx.qnx_host_path.ends_with("dethost"),
+            "{}",
+            ctx.qnx_host_path
+        );
+        assert!(
+            ctx.qnx_target_path.ends_with("dettarget"),
+            "{}",
+            ctx.qnx_target_path
+        );
+    }
+
+    #[test]
+    fn exact_command_wins_over_rebuilt_command() {
+        let mut opts = ScaffoldOptions::new(TemplateKind::App, "demo");
+        opts.exact_command =
+            Some("foundry --arch both scaffold app demo --without-slogger2".to_string());
+        let ctx = ScaffoldContext::build(
+            &opts,
+            &default_config(),
+            &Detection::default(),
+            "2026-12-15",
+        )
+        .unwrap();
+        assert_eq!(
+            ctx.foundry_scaffold_command,
+            "foundry --arch both scaffold app demo --without-slogger2"
+        );
+        // A blank exact command falls back to the rebuilt one.
+        let mut opts = ScaffoldOptions::new(TemplateKind::App, "demo");
+        opts.exact_command = Some("   ".to_string());
+        let ctx = ScaffoldContext::build(
+            &opts,
+            &default_config(),
+            &Detection::default(),
+            "2026-12-15",
+        )
+        .unwrap();
+        assert!(ctx
+            .foundry_scaffold_command
+            .starts_with("foundry scaffold app demo"));
+    }
+
+    #[test]
+    fn validate_context_rejects_bad_kind_specific_inputs() {
+        let mut opts = ScaffoldOptions::new(TemplateKind::Resmgr, "mydriver");
+        opts.device_path = Some("tmp/driver".to_string());
+        let err = ScaffoldContext::build(
+            &opts,
+            &default_config(),
+            &Detection::default(),
+            "2026-12-15",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("invalid device path"), "{err}");
+        assert!(err.to_string().contains("/dev/"), "{err}");
+        let mut opts = ScaffoldOptions::new(TemplateKind::Service, "svc");
+        opts.channel_name = Some("bad channel!".to_string());
+        let err = ScaffoldContext::build(
+            &opts,
+            &default_config(),
+            &Detection::default(),
+            "2026-12-15",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("invalid channel name"), "{err}");
+        let mut opts = ScaffoldOptions::new(TemplateKind::Port, "legacy");
+        opts.upstream_build_system = Some("ninja".to_string());
+        let err = ScaffoldContext::build(
+            &opts,
+            &default_config(),
+            &Detection::default(),
+            "2026-12-15",
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("unknown upstream build system"),
+            "{err}"
+        );
+        assert!(err.to_string().contains("'ninja'"), "{err}");
+        // Valid kind-specific inputs still build.
+        let mut opts = ScaffoldOptions::new(TemplateKind::Port, "legacy");
+        opts.upstream_build_system = Some("meson".to_string());
+        assert!(ScaffoldContext::build(
+            &opts,
+            &default_config(),
+            &Detection::default(),
+            "2026-12-15"
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn both_arch_context_has_empty_qemu_flags_and_x86_binary() {
+        let mut opts = ScaffoldOptions::new(TemplateKind::App, "demo");
+        opts.arch = Some(ScaffoldArch::Both);
+        let ctx = ScaffoldContext::build(
+            &opts,
+            &default_config(),
+            &Detection::default(),
+            "2026-12-15",
+        )
+        .unwrap();
+        assert_eq!(ctx.target_arch, ScaffoldArch::Both);
+        assert_eq!(ctx.qemu_arch_flags, "");
+        assert_eq!(ctx.qemu_binary, "qemu-system-x86_64");
     }
 }

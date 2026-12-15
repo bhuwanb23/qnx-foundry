@@ -171,6 +171,20 @@ fn resolve(args: &ScaffoldArgs, ctx: &CmdContext) -> Result<Plan> {
     let _ = interactive;
 
     let mut opts = ScaffoldOptions::new(kind, &name);
+    opts.exact_command = Some(
+        std::env::args()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|a| {
+                if a.contains(' ') || a.contains('"') {
+                    format!("\"{}\"", a.replace('"', "\\\""))
+                } else {
+                    a
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+    );
     opts.author = args.author.clone();
     opts.arch = match &args.arch {
         Some(raw) => Some(ScaffoldArch::from_str(raw).context("invalid --arch value")?),
@@ -374,15 +388,16 @@ fn print_report(
     println!();
     println!("Next steps:");
     println!("  1. cd {}", plan.root.display());
+    let binary = foundry_core::scaffold::to_binary_name(&plan.opts.project_name);
     let bin_rel = match plan.opts.resolved_build_system() {
-        BuildSystem::CMake => format!("build/{}", plan.opts.project_name),
+        BuildSystem::CMake => format!("build/{binary}"),
         BuildSystem::Make => {
             let arch = plan.opts.arch.unwrap_or_else(|| ctx.config.qnx.arch.into());
             let name = match arch {
                 ScaffoldArch::Aarch64 => "aarch64",
                 ScaffoldArch::Both | ScaffoldArch::X86_64 => "x86_64",
             };
-            format!("build/{}/{}", name, plan.opts.project_name)
+            format!("build/{name}/{binary}")
         }
     };
     match plan.opts.resolved_build_system() {
@@ -393,8 +408,7 @@ fn print_report(
     }
     println!("  3. QNX_IMAGE=~/images/qnx800.qcow2 ./scripts/qemu-boot.sh");
     println!(
-        "  4. scp -P 2222 {bin_rel} root@localhost:/tmp/ && ssh -p 2222 root@localhost /tmp/{}",
-        plan.opts.project_name
+        "  4. scp -P 2222 {bin_rel} root@localhost:/tmp/ && ssh -p 2222 root@localhost /tmp/{binary}",
     );
     println!();
     println!("Help: `foundry doctor` checks your QNX setup; see docs/plan/phase_3.md.");
