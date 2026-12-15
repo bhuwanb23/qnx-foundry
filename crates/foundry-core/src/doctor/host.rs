@@ -86,6 +86,12 @@ pub struct Host {
     pub free_disk: Option<u64>,
     /// Measured total RAM bytes when a test sets them. `None` reads the real machine.
     pub total_ram: Option<u64>,
+    /// Probe result for the QNX license server when a test sets it.
+    /// `None` makes a real TCP connection.
+    pub qnx_license_reachable: Option<bool>,
+    /// Probe result for github.com when a test sets it.
+    /// `None` makes a real TCP connection.
+    pub github_reachable: Option<bool>,
     /// Run the two network checks. Set false with `--offline`.
     pub network: bool,
 }
@@ -106,6 +112,8 @@ impl Host {
             kvm_device: PathBuf::from("/dev/kvm"),
             free_disk: None,
             total_ram: None,
+            qnx_license_reachable: None,
+            github_reachable: None,
             network: true,
         }
     }
@@ -256,7 +264,20 @@ impl Host {
     }
 
     /// True when a TCP connection to `host:port` opens within `timeout`.
+    ///
+    /// Connect only: no HTTP request and no data is sent. A test can set
+    /// `qnx_license_reachable` or `github_reachable` to skip the real probe.
     pub async fn tcp_reachable(&self, host: &str, port: u16, timeout: Duration) -> bool {
+        if host == "licensing.qnx.com" && port == 443 {
+            if let Some(reachable) = self.qnx_license_reachable {
+                return reachable;
+            }
+        }
+        if host == "github.com" && port == 443 {
+            if let Some(reachable) = self.github_reachable {
+                return reachable;
+            }
+        }
         let target = format!("{host}:{port}");
         matches!(
             tokio::time::timeout(timeout, tokio::net::TcpStream::connect(&target)).await,
@@ -383,6 +404,8 @@ mod tests {
             kvm_device: PathBuf::from("/dev/kvm"),
             free_disk: None,
             total_ram: None,
+            qnx_license_reachable: None,
+            github_reachable: None,
             network: false,
         };
         assert!(host.find("qcc").is_some());

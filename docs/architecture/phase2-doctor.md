@@ -56,8 +56,8 @@ Exit codes: `0` READY, `1` PARTIAL, `2` NOT READY. CI can gate on them.
 | 35 | `python3 --version` exits 0 and version ≥ 3.10 (OPTIONAL) | OPTIONAL |
 | 36 | free disk space on home volume: >5 GB pass, 2-5 GB warn, <2 GB fail | RECOMMENDED |
 | 37 | total RAM (note only, never fail/warn) | OPTIONAL |
-| 38 | QNX licence server reachable (TCP 443, 3s) | RECOMMENDED |
-| 39 | GitHub reachable (TCP 443, 3s) | OPTIONAL |
+| 38 | QNX license server reachable (TCP 443 to `licensing.qnx.com`, hard 3s, no HTTP) | RECOMMENDED |
+| 39 | GitHub reachable (TCP 443 to `github.com`, hard 3s, no HTTP) | OPTIONAL |
 
 Spec 2.2 says "32 checks" while sections 2.3-2.11 number 39. The numbering
 (1-39) is used because it is what the detail sections define.
@@ -118,9 +118,12 @@ such as installing the SDP or QEMU, prints the exact command instead.
 1. **One spinner, not one per check.** Checks run in parallel, so per-line
    spinners would need a full terminal UI. A single line spinner runs on
    stderr while checks execute and clears before the report.
-2. **Licence host is probed as `licensing.qnx.com`, then `qnx.com`.** The
-   exact host qcc contacts is not published; a 3-second TCP connect to
-   either counts as reachable.
+2. **Licence host is probed as `licensing.qnx.com` only (Phase 2.11).** The
+   exact host qcc contacts is not published, so one host is probed with a
+   hard 3-second TCP connect; no fallback is tried, to keep the per-check
+   limit at 3s. Check 38 unreachable is WARN with the exact spec text;
+   check 39 unreachable is INFO with the exact spec text. `--offline`
+   skips both checks.
 3. **`duration_ms` is 0 for pure filesystem checks** (they finish in under
    a millisecond) and real for checks that run a command.
 4. **Windows `--fix` does not edit `PATH`.** There is no shell profile to
@@ -130,9 +133,9 @@ such as installing the SDP or QEMU, prints the exact command instead.
 
 ## Proof
 
-- `cargo test -p foundry-core doctor` — 43 tests: verdicts, skip chain,
+- `cargo test -p foundry-core doctor` — 45 tests: verdicts, skip chain,
   JSON schema, banner, fix planning, profile backup, version parsing,
-  plus dedicated suites for checks 1-6, 7-10, 11-15, 16-19, 20-25, 26-29, 30-35, and 36-37.
+  plus dedicated suites for checks 1-6, 7-10, 11-15, 16-19, 20-25, 26-29, 30-35, 36-37, and 38-39.
 - Manual run on this Windows host: 39 checks, 6s, verdict NOT_READY,
   exit 2, valid JSON.
 - CI job `doctor` on Linux: exit 2 and JSON asserted on every push.

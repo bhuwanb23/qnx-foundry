@@ -805,6 +805,8 @@ mod tests {
             kvm_device: std::path::PathBuf::from("/dev/kvm"),
             free_disk: None,
             total_ram: None,
+            qnx_license_reachable: None,
+            github_reachable: None,
             network: false,
         };
         let checks = super::checks::environment(&host).await;
@@ -842,6 +844,8 @@ mod tests {
             kvm_device: std::path::PathBuf::from("/dev/kvm"),
             free_disk: None,
             total_ram: None,
+            qnx_license_reachable: None,
+            github_reachable: None,
             network: false,
         };
         let checks = super::checks::environment(&host).await;
@@ -881,6 +885,8 @@ mod tests {
             kvm_device: std::path::PathBuf::from("/dev/kvm"),
             free_disk: None,
             total_ram: None,
+            qnx_license_reachable: None,
+            github_reachable: None,
             network: false,
         };
         let checks = super::checks::environment(&host).await;
@@ -908,6 +914,8 @@ mod tests {
             kvm_device: std::path::PathBuf::from("/dev/kvm"),
             free_disk: None,
             total_ram: None,
+            qnx_license_reachable: None,
+            github_reachable: None,
             network: false,
         };
         let checks = super::checks::environment(&host).await;
@@ -956,6 +964,8 @@ mod tests {
             kvm_device: std::path::PathBuf::from("/dev/kvm"),
             free_disk: None,
             total_ram: None,
+            qnx_license_reachable: None,
+            github_reachable: None,
             network: false,
         }
     }
@@ -1092,6 +1102,8 @@ mod tests {
             kvm_device: std::path::PathBuf::from("/dev/kvm"),
             free_disk: None,
             total_ram: None,
+            qnx_license_reachable: None,
+            github_reachable: None,
             network: false,
         };
         let checks = super::checks::sdp(&bare).await;
@@ -1222,6 +1234,8 @@ mod tests {
             kvm_device: std::path::PathBuf::from("/dev/kvm"),
             free_disk: None,
             total_ram: None,
+            qnx_license_reachable: None,
+            github_reachable: None,
             network: false,
         }
     }
@@ -1391,6 +1405,8 @@ mod tests {
             kvm_device: std::path::PathBuf::from("/dev/kvm"),
             free_disk: None,
             total_ram: None,
+            qnx_license_reachable: None,
+            github_reachable: None,
             network: false,
         }
     }
@@ -1553,6 +1569,8 @@ mod tests {
             kvm_device: std::path::PathBuf::from("/dev/kvm"),
             free_disk: None,
             total_ram: None,
+            qnx_license_reachable: None,
+            github_reachable: None,
             network: false,
         }
     }
@@ -1692,6 +1710,8 @@ mod tests {
             kvm_device,
             free_disk: None,
             total_ram: None,
+            qnx_license_reachable: None,
+            github_reachable: None,
             network: false,
         }
     }
@@ -1969,6 +1989,8 @@ mod tests {
             kvm_device: std::path::PathBuf::from("/dev/kvm"),
             free_disk: None,
             total_ram: None,
+            qnx_license_reachable: None,
+            github_reachable: None,
             network: false,
         }
     }
@@ -2085,6 +2107,8 @@ mod tests {
             kvm_device: std::path::PathBuf::from("/dev/kvm"),
             free_disk,
             total_ram,
+            qnx_license_reachable: None,
+            github_reachable: None,
             network: false,
         }
     }
@@ -2167,6 +2191,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn network_checks_38_39_pass_and_unreachable_texts() {
+        let dir = tempfile::tempdir().unwrap();
+        // Reachable: TCP 443 answers (spec 2.11.2/2.11.3 pass condition).
+        let mut host = resources_host(dir.path(), Some(8 * 1024 * 1024 * 1024), None);
+        host.network = true;
+        host.qnx_license_reachable = Some(true);
+        host.github_reachable = Some(true);
+        let checks = super::checks::network(&host).await;
+        let c38 = by_id(&checks, 38);
+        assert_eq!(c38.status, Status::Pass);
+        assert_eq!(c38.severity, Severity::Recommended);
+        assert_eq!(c38.category, Category::Network);
+        assert_eq!(by_id(&checks, 39).status, Status::Pass);
+        assert_eq!(by_id(&checks, 39).severity, Severity::Optional);
+
+        // Unreachable: exact spec texts (2.11.2 warning, 2.11.3 info).
+        let mut host = resources_host(dir.path(), Some(8 * 1024 * 1024 * 1024), None);
+        host.network = true;
+        host.qnx_license_reachable = Some(false);
+        host.github_reachable = Some(false);
+        let checks = super::checks::network(&host).await;
+        let c38 = by_id(&checks, 38);
+        assert_eq!(c38.status, Status::Warn);
+        assert_eq!(
+            c38.message,
+            "QNX license server is unreachable. This may cause qcc to fail when compiling. Check your network connection or firewall. If you are on a corporate network, verify that outbound connections to the QNX license server are allowed."
+        );
+        assert!(c38.detail.is_some() && c38.fix.is_some());
+        let c39 = by_id(&checks, 39);
+        assert_eq!(c39.status, Status::Info);
+        assert_eq!(
+            c39.message,
+            "GitHub is not reachable. The foundry port command requires GitHub access to clone repositories. This may be expected in air-gapped environments."
+        );
+    }
+
+    #[tokio::test]
+    async fn network_checks_skip_when_offline() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = resources_host(dir.path(), Some(8 * 1024 * 1024 * 1024), None);
+        host.network = false;
+        // Even with reachable probe results set, no probe runs offline.
+        host.qnx_license_reachable = Some(true);
+        host.github_reachable = Some(true);
+        let checks = super::checks::network(&host).await;
+        assert_eq!(by_id(&checks, 38).status, Status::Skip);
+        assert_eq!(by_id(&checks, 39).status, Status::Skip);
+    }
+
+    #[tokio::test]
     async fn empty_environment_is_not_ready_and_never_panics() {
         let dir = tempfile::tempdir().unwrap();
         let host = Host {
@@ -2180,6 +2254,8 @@ mod tests {
             kvm_device: std::path::PathBuf::from("/dev/kvm"),
             free_disk: None,
             total_ram: None,
+            qnx_license_reachable: None,
+            github_reachable: None,
             network: false,
         };
         let report = diagnose(&host, None).await;
