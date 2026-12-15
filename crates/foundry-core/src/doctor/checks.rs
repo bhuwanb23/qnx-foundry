@@ -1186,13 +1186,33 @@ pub async fn qemu(host: &Host, configured_image: Option<&Path>) -> Vec<CheckResu
         };
         let started = std::time::Instant::now();
         let found = host.find(binary);
-        let version = match &found {
-            Some(path) => host.version_output(path, &["--version"]).await.ok(),
+        let run = match &found {
+            // Spec 2.8.2: `qemu-system-* --version`, 5s timeout (in
+            // command_output). Need the exit code, so do not use
+            // version_output here.
+            Some(path) => host.command_output(path, &["--version"]).await.ok(),
             None => None,
         };
-        let result = match (found, version) {
+        let ok = run.as_ref().is_some_and(|o| o.success());
+        let text: Option<String> = if ok {
+            run.map(|o| {
+                if o.stdout.trim().is_empty() {
+                    o.stderr
+                } else {
+                    o.stdout
+                }
+            })
+        } else {
+            None
+        };
+        let install_package = if id == 26 {
+            "qemu-system-x86"
+        } else {
+            "qemu-system-arm"
+        };
+        let result = match (&found, &text) {
             (Some(path), Some(text)) => {
-                let parsed = super::host::parse_version(&text);
+                let parsed = super::host::parse_version(text);
                 match parsed {
                     Some(found_version) if version_at_least(found_version, MIN_QEMU) => {
                         check(id, name, Category::Qemu, Severity::Recommended)
@@ -1200,14 +1220,13 @@ pub async fn qemu(host: &Host, configured_image: Option<&Path>) -> Vec<CheckResu
                             .with_value(version_text(found_version))
                     }
                     Some(found_version) => check(id, name, Category::Qemu, Severity::Recommended)
-                        .warn(
+                        .fail(
                             format!(
-                                "QEMU {} is older than {}",
-                                version_text(found_version),
-                                version_text(MIN_QEMU)
+                                "QEMU {} is installed but QNX Foundry requires QEMU 7.0+. Upgrade QEMU.",
+                                version_text(found_version)
                             ),
                             "Older QEMU versions miss options the manager uses.",
-                            "Upgrade QEMU: sudo apt install qemu-system (Ubuntu) or brew upgrade qemu.",
+                            "Upgrade QEMU: Ubuntu: sudo apt install qemu-system-x86 qemu-system-arm | macOS: brew upgrade qemu",
                         ),
                     None => check(id, name, Category::Qemu, Severity::Recommended).warn(
                         format!("{} did not print a version", path.display()),
@@ -1216,10 +1235,17 @@ pub async fn qemu(host: &Host, configured_image: Option<&Path>) -> Vec<CheckResu
                     ),
                 }
             }
+            (Some(path), None) => check(id, name, Category::Qemu, Severity::Recommended).fail(
+                format!("{} --version did not exit 0", binary),
+                format!("{} is on PATH but does not run:", path.display()),
+                "Reinstall QEMU and test it by hand with --version.",
+            ),
             _ => check(id, name, Category::Qemu, Severity::Recommended).fail(
-                format!("{binary} not found"),
+                format!(
+                    "QEMU {arch} not installed. Install it: Ubuntu: sudo apt install {install_package}, macOS: brew install qemu"
+                ),
                 format!("The qemu feature and the port auto-test need {arch} emulation."),
-                "Ubuntu: sudo apt install qemu-system-x86 qemu-system-arm | macOS: brew install qemu",
+                format!("Ubuntu: sudo apt install {install_package} | macOS: brew install qemu"),
             ),
         };
         out.push(result.took(started));
@@ -1228,21 +1254,21 @@ pub async fn qemu(host: &Host, configured_image: Option<&Path>) -> Vec<CheckResu
     let name = "KVM acceleration";
     out.push(match host.os {
         Os::Linux => {
-            let dev = Path::new("/dev/kvm");
+            let dev = host.kvm_device.as_path();
             if !dev.exists() {
                 check(28, name, Category::Qemu, Severity::Optional).warn(
-                    "KVM is not available",
+                    "KVM is not available on this machine. QEMU will run without hardware acceleration \u{2014} QNX boot times may be very slow (5+ minutes). Enable KVM in BIOS/UEFI settings.",
                     "QEMU will run without hardware acceleration, so QNX boots can take minutes.",
-                    "Enable virtualization (VT-x/AMD-V) in the BIOS/UEFI settings.",
+                    "Enable KVM in BIOS/UEFI settings.",
                 )
             } else {
                 match std::fs::OpenOptions::new().read(true).write(true).open(dev) {
                     Ok(_) => check(28, name, Category::Qemu, Severity::Optional)
                         .pass("/dev/kvm is readable and writable"),
                     Err(_) => check(28, name, Category::Qemu, Severity::Optional).warn(
-                        "/dev/kvm exists but this user cannot open it",
+                        "/dev/kvm exists but you don't have permission. Add yourself to the kvm group: sudo usermod -aG kvm $USER (requires logout/login)",
                         "Without access, QEMU falls back to slow emulation.",
-                        "Add yourself to the kvm group: sudo usermod -aG kvm $USER (then log out and in)",
+                        "Add yourself to the kvm group: sudo usermod -aG kvm $USER (requires logout/login)",
                     ),
                 }
             }
@@ -1271,8 +1297,9 @@ pub async fn qemu(host: &Host, configured_image: Option<&Path>) -> Vec<CheckResu
                 )
             }
         }
-        None => check(29, name, Category::Qemu, Severity::Optional)
-            .info("No QNX image found; set qemu.image in the config to use foundry qemu"),
+        None => check(29, name, Category::Qemu, Severity::Optional).info(
+            "No QNX disk image found. The foundry qemu feature requires a QNX 8.0 bootable image. Configure its path with: foundry config set qemu.image_path <path>",
+        ),
     });
 
     out

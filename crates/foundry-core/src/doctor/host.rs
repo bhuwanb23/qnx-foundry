@@ -80,6 +80,8 @@ pub struct Host {
     pub runner: Arc<dyn Runner>,
     /// Configured QNX image, if any.
     pub image: Option<PathBuf>,
+    /// KVM device path; `/dev/kvm` on Linux. Tests point this at a temp file.
+    pub kvm_device: PathBuf,
     /// Run the two network checks. Set false with `--offline`.
     pub network: bool,
 }
@@ -97,6 +99,7 @@ impl Host {
             env,
             runner: Arc::new(SystemRunner),
             image: config.qemu.image.clone(),
+            kvm_device: PathBuf::from("/dev/kvm"),
             network: true,
         }
     }
@@ -362,6 +365,7 @@ mod tests {
             path_dirs: vec![dir.path().to_path_buf()],
             runner: Arc::new(SystemRunner),
             image: None,
+            kvm_device: PathBuf::from("/dev/kvm"),
             network: false,
         };
         assert!(host.find("qcc").is_some());

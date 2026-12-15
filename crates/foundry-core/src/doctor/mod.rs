@@ -802,6 +802,7 @@ mod tests {
             path_dirs: vec![bin],
             runner: Arc::new(crate::proc::SystemRunner),
             image: None,
+            kvm_device: std::path::PathBuf::from("/dev/kvm"),
             network: false,
         };
         let checks = super::checks::environment(&host).await;
@@ -836,6 +837,7 @@ mod tests {
             path_dirs: Vec::new(),
             runner: Arc::new(crate::proc::SystemRunner),
             image: None,
+            kvm_device: std::path::PathBuf::from("/dev/kvm"),
             network: false,
         };
         let checks = super::checks::environment(&host).await;
@@ -872,6 +874,7 @@ mod tests {
             path_dirs: Vec::new(),
             runner: Arc::new(crate::proc::SystemRunner),
             image: None,
+            kvm_device: std::path::PathBuf::from("/dev/kvm"),
             network: false,
         };
         let checks = super::checks::environment(&host).await;
@@ -896,6 +899,7 @@ mod tests {
             path_dirs: Vec::new(),
             runner: Arc::new(crate::proc::SystemRunner),
             image: None,
+            kvm_device: std::path::PathBuf::from("/dev/kvm"),
             network: false,
         };
         let checks = super::checks::environment(&host).await;
@@ -941,6 +945,7 @@ mod tests {
             path_dirs: Vec::new(),
             runner: Arc::new(crate::proc::SystemRunner),
             image: None,
+            kvm_device: std::path::PathBuf::from("/dev/kvm"),
             network: false,
         }
     }
@@ -1074,6 +1079,7 @@ mod tests {
             path_dirs: Vec::new(),
             runner: Arc::new(crate::proc::SystemRunner),
             image: None,
+            kvm_device: std::path::PathBuf::from("/dev/kvm"),
             network: false,
         };
         let checks = super::checks::sdp(&bare).await;
@@ -1201,6 +1207,7 @@ mod tests {
             path_dirs,
             runner: Arc::new(runner),
             image: None,
+            kvm_device: std::path::PathBuf::from("/dev/kvm"),
             network: false,
         }
     }
@@ -1367,6 +1374,7 @@ mod tests {
             path_dirs: vec![bin],
             runner: Arc::new(runner),
             image: None,
+            kvm_device: std::path::PathBuf::from("/dev/kvm"),
             network: false,
         }
     }
@@ -1526,6 +1534,7 @@ mod tests {
             path_dirs: vec![bin],
             runner: Arc::new(runner),
             image: None,
+            kvm_device: std::path::PathBuf::from("/dev/kvm"),
             network: false,
         }
     }
@@ -1613,6 +1622,274 @@ mod tests {
         assert!(by_id(&checks2, 25).message.contains("clippy"));
     }
 
+    struct FakeQemuRunner {
+        x86_exit: i32,
+        arm_exit: i32,
+        x86_stdout: String,
+        arm_stdout: String,
+    }
+
+    #[async_trait::async_trait]
+    impl Runner for FakeQemuRunner {
+        async fn run(&self, spec: &CommandSpec) -> anyhow::Result<ProcessOutput> {
+            let program = spec.program.to_string_lossy().to_lowercase();
+            let (exit, stdout) = if program.contains("aarch64") {
+                (self.arm_exit, self.arm_stdout.clone())
+            } else if program.contains("x86_64") {
+                (self.x86_exit, self.x86_stdout.clone())
+            } else {
+                (0, String::new())
+            };
+            Ok(ProcessOutput {
+                exit_code: Some(exit),
+                stdout,
+                stderr: String::new(),
+                ..Default::default()
+            })
+        }
+    }
+
+    fn qemu_host(
+        root: &std::path::Path,
+        tools: &[&str],
+        runner: FakeQemuRunner,
+        os: Os,
+        kvm_device: std::path::PathBuf,
+    ) -> Host {
+        let bin = root.join("bin");
+        let home = root.join("home");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        for tool in tools {
+            write_tool(&bin, tool);
+        }
+        Host {
+            os,
+            arch: "x86_64".into(),
+            home,
+            env: BTreeMap::new(),
+            path_dirs: vec![bin],
+            runner: Arc::new(runner),
+            image: None,
+            kvm_device,
+            network: false,
+        }
+    }
+
+    fn good_qemu_runner() -> FakeQemuRunner {
+        FakeQemuRunner {
+            x86_exit: 0,
+            arm_exit: 0,
+            x86_stdout: "QEMU emulator version 8.2.0".into(),
+            arm_stdout: "QEMU emulator version 8.2.0".into(),
+        }
+    }
+
+    const ALL_QEMU_TOOLS: [&str; 2] = ["qemu-system-x86_64", "qemu-system-aarch64"];
+
+    #[tokio::test]
+    async fn qemu_checks_26_to_29_pass_on_good_machine() {
+        let dir = tempfile::tempdir().unwrap();
+        let kvm = dir.path().join("kvm");
+        std::fs::write(&kvm, b"x").unwrap();
+        let image = dir.path().join("home").join("qnx.img");
+        std::fs::create_dir_all(image.parent().unwrap()).unwrap();
+        // 11 MiB: above the 10 MiB minimum.
+        std::fs::write(&image, vec![0u8; 11 * 1024 * 1024]).unwrap();
+        let host = qemu_host(
+            dir.path(),
+            &ALL_QEMU_TOOLS,
+            good_qemu_runner(),
+            Os::Linux,
+            kvm.clone(),
+        );
+        let checks = super::checks::qemu(&host, None).await;
+        assert_eq!(checks.len(), 4);
+        for id in 26..=29 {
+            assert_eq!(
+                by_id(&checks, id).status,
+                Status::Pass,
+                "#{id}: {}",
+                by_id(&checks, id).message
+            );
+            assert_eq!(by_id(&checks, id).category, Category::Qemu);
+        }
+        assert_eq!(by_id(&checks, 26).value.as_deref(), Some("8.2.0"));
+        assert_eq!(by_id(&checks, 27).value.as_deref(), Some("8.2.0"));
+        assert!(by_id(&checks, 26).message.contains("8.2.0"));
+        assert_eq!(by_id(&checks, 26).severity, Severity::Recommended);
+        assert_eq!(by_id(&checks, 28).severity, Severity::Optional);
+        assert_eq!(by_id(&checks, 29).severity, Severity::Optional);
+    }
+
+    #[tokio::test]
+    async fn qemu_checks_26_and_27_fail_on_old_version_missing_and_bad_exit() {
+        // Old version: both fail with the spec message.
+        let dir = tempfile::tempdir().unwrap();
+        let mut old = good_qemu_runner();
+        old.x86_stdout = "QEMU emulator version 6.2.0".into();
+        old.arm_stdout = "QEMU emulator version 6.2.0".into();
+        let host = qemu_host(
+            dir.path(),
+            &ALL_QEMU_TOOLS,
+            old,
+            Os::Linux,
+            dir.path().join("no-kvm-here"),
+        );
+        let checks = super::checks::qemu(&host, None).await;
+        for id in [26, 27] {
+            assert_eq!(by_id(&checks, id).status, Status::Fail, "#{id}");
+            assert!(
+                by_id(&checks, id).message.contains("6.2.0"),
+                "#{id}: {}",
+                by_id(&checks, id).message
+            );
+            assert!(
+                by_id(&checks, id).message.contains("requires QEMU 7.0+"),
+                "#{id}: {}",
+                by_id(&checks, id).message
+            );
+        }
+
+        // Missing binaries: fail message names the package to install.
+        let dir2 = tempfile::tempdir().unwrap();
+        let host2 = qemu_host(
+            dir2.path(),
+            &[],
+            good_qemu_runner(),
+            Os::Linux,
+            dir2.path().join("no-kvm-here"),
+        );
+        let checks2 = super::checks::qemu(&host2, None).await;
+        assert_eq!(by_id(&checks2, 26).status, Status::Fail);
+        assert!(by_id(&checks2, 26)
+            .message
+            .contains("QEMU x86_64 not installed."));
+        assert!(by_id(&checks2, 26).message.contains("qemu-system-x86"));
+        assert!(by_id(&checks2, 26).message.contains("brew install qemu"));
+        assert_eq!(by_id(&checks2, 27).status, Status::Fail);
+        assert!(by_id(&checks2, 27)
+            .message
+            .contains("QEMU aarch64 not installed."));
+
+        // Bad exit code from --version: fail, do not pass on the text.
+        let dir3 = tempfile::tempdir().unwrap();
+        let mut bad = good_qemu_runner();
+        bad.x86_exit = 1;
+        let host3 = qemu_host(
+            dir3.path(),
+            &ALL_QEMU_TOOLS,
+            bad,
+            Os::Linux,
+            dir3.path().join("no-kvm-here"),
+        );
+        let checks3 = super::checks::qemu(&host3, None).await;
+        assert_eq!(by_id(&checks3, 26).status, Status::Fail);
+        assert!(by_id(&checks3, 26)
+            .message
+            .contains("--version did not exit 0"));
+        assert_eq!(by_id(&checks3, 27).status, Status::Pass);
+    }
+
+    #[tokio::test]
+    async fn qemu_check_28_states_and_check_29_small_missing_image() {
+        // Linux, no /dev/kvm file: WARN with the slow-boot text.
+        let dir = tempfile::tempdir().unwrap();
+        let host = qemu_host(
+            dir.path(),
+            &ALL_QEMU_TOOLS,
+            good_qemu_runner(),
+            Os::Linux,
+            dir.path().join("no-kvm-here"),
+        );
+        let checks = super::checks::qemu(&host, None).await;
+        assert_eq!(by_id(&checks, 28).status, Status::Warn);
+        assert!(by_id(&checks, 28)
+            .message
+            .contains("very slow (5+ minutes)"));
+
+        // Linux, kvm file exists but cannot be opened rw: a directory
+        // cannot be opened read+write, so this path is portable.
+        let dir2 = tempfile::tempdir().unwrap();
+        let locked = dir2.path().join("kvm-locked");
+        std::fs::create_dir(&locked).unwrap();
+        let host2 = qemu_host(
+            dir2.path(),
+            &ALL_QEMU_TOOLS,
+            good_qemu_runner(),
+            Os::Linux,
+            locked,
+        );
+        let checks2 = super::checks::qemu(&host2, None).await;
+        assert_eq!(by_id(&checks2, 28).status, Status::Warn);
+        assert!(by_id(&checks2, 28)
+            .message
+            .contains("you don't have permission"));
+        assert!(by_id(&checks2, 28)
+            .message
+            .contains("usermod -aG kvm $USER"));
+
+        // macOS: INFO, never tries /dev/kvm.
+        let dir3 = tempfile::tempdir().unwrap();
+        let host3 = qemu_host(
+            dir3.path(),
+            &ALL_QEMU_TOOLS,
+            good_qemu_runner(),
+            Os::MacOs,
+            dir3.path().join("no-kvm-here"),
+        );
+        let checks3 = super::checks::qemu(&host3, None).await;
+        assert_eq!(by_id(&checks3, 28).status, Status::Info);
+
+        // Windows (Other branch here): INFO too.
+        let dir4 = tempfile::tempdir().unwrap();
+        let host4 = qemu_host(
+            dir4.path(),
+            &ALL_QEMU_TOOLS,
+            good_qemu_runner(),
+            Os::Windows,
+            dir4.path().join("no-kvm-here"),
+        );
+        let checks4 = super::checks::qemu(&host4, None).await;
+        assert_eq!(by_id(&checks4, 28).status, Status::Info);
+
+        // Small image: WARN. Missing image: INFO with the config hint.
+        let dir5 = tempfile::tempdir().unwrap();
+        let home5 = dir5.path().join("home");
+        std::fs::create_dir_all(&home5).unwrap();
+        std::fs::write(home5.join("qnx.img"), b"tiny").unwrap();
+        let host5 = qemu_host(
+            dir5.path(),
+            &ALL_QEMU_TOOLS,
+            good_qemu_runner(),
+            Os::Linux,
+            dir5.path().join("no-kvm-here"),
+        );
+        let checks5 = super::checks::qemu(&host5, None).await;
+        assert_eq!(by_id(&checks5, 29).status, Status::Warn);
+
+        let dir6 = tempfile::tempdir().unwrap();
+        let host6 = qemu_host(
+            dir6.path(),
+            &ALL_QEMU_TOOLS,
+            good_qemu_runner(),
+            Os::Linux,
+            dir6.path().join("no-kvm-here"),
+        );
+        let checks6 = super::checks::qemu(&host6, None).await;
+        assert_eq!(by_id(&checks6, 29).status, Status::Info);
+        assert!(by_id(&checks6, 29)
+            .message
+            .contains("No QNX disk image found."));
+        assert!(
+            by_id(&checks6, 29)
+                .message
+                .contains("foundry config set qemu.image_path <path>"),
+            "{}",
+            by_id(&checks6, 29).message
+        );
+    }
+
     #[tokio::test]
     async fn empty_environment_is_not_ready_and_never_panics() {
         let dir = tempfile::tempdir().unwrap();
@@ -1624,6 +1901,7 @@ mod tests {
             path_dirs: Vec::new(),
             runner: Arc::new(crate::proc::SystemRunner),
             image: None,
+            kvm_device: std::path::PathBuf::from("/dev/kvm"),
             network: false,
         };
         let report = diagnose(&host, None).await;
