@@ -805,8 +805,8 @@ def asset_13():
     w, h = 1600, 800
     body = page_head(
         "Roadmap",
-        "Eighteen phases. Three implemented.",
-        "P0–P3 run today. Phase 3 is done when qcc compiles its output — that gate is still open.",
+        "Eighteen phases. P0–P3 built.",
+        "config, doctor, and scaffold run end to end. Phase 3's open gate is a real qcc compile.",
         w,
     )
     cols = [
