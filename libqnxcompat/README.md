@@ -24,7 +24,12 @@ silent failures (bad input returns an error with `errno` set),
 thread-safe APIs, every resource freed on close, small footprint
 with no allocation in the hot path, static and shared linkage.
 
-API coverage (status at Phase 4 base):
+API coverage (status at Phase 4 base). The fidelity standard is
+section 4.2.2: every man-page behavior that real applications use
+must work; only named exclusions may fail, each with `errno` set,
+never silently. Two later sections refine section 4.2.2 and win:
+section 4.7.6 (sealing accepted, not enforced) and the QNX 8.0
+facts below (64-bit runmask, native `pipe2`).
 
 | API group | Status | Known differences |
 |---|---|---|
@@ -33,12 +38,12 @@ API coverage (status at Phase 4 base):
 | `pipe2` | native in QNX 8.0 libc | no wrapper needed on QNX |
 | `MSG_NOSIGNAL` (`send`) | weak interposer | per-thread `pthread_sigmask` block, not per-call kernel flag |
 | `socket` `SOCK_*` flags | weak interposer | flags applied with `fcntl()` after creation |
-| `memfd_create` | implemented | `MFD_ALLOW_SEALING` accepted, not enforced; `MFD_HUGETLB` rejected `EINVAL` |
+| `memfd_create` | implemented | `MFD_ALLOW_SEALING` accepted, not enforced (section 4.7.6); `MFD_HUGETLB` rejected `EINVAL` |
 | FD table + `close()` | implemented (weak interposer) | app with its own `close()` must call `libqnxcompat_close_internal()` |
-| `epoll` | headers + FD-table ready | emulation in its sub-phase (section 4.4) |
-| `eventfd` | headers + FD-table ready | pipe-backed counter in its sub-phase (section 4.5) |
-| `timerfd` | headers + FD-table ready | pulse thread in its sub-phase (section 4.6) |
-| `sched_setaffinity` | headers ready | 64-bit runmask, `pid==0`/`getpid()` only, in its sub-phase (section 4.9) |
+| `epoll` | headers + FD-table ready | `EPOLLONESHOT`, `EPOLLET`, level-triggered must work (section 4.2.2); `EPOLLEXCLUSIVE` and epoll-fd nesting return `EINVAL`; ET mode is best effort (section 4.4.5) |
+| `eventfd` | headers + FD-table ready | counter and semaphore modes must work; overflow blocks or returns `EAGAIN`, it does not wrap (max `UINT64_MAX - 1`) |
+| `timerfd` | headers + FD-table ready | `CLOCK_REALTIME` + `CLOCK_MONOTONIC`, relative + `TFD_TIMER_ABSTIME`, correct expiration count, readable in `select`/`poll`/`epoll`; `TFD_TIMER_CANCEL_ON_SET` returns `EINVAL` |
+| `sched_setaffinity` | headers ready | 64-bit runmask (section 4.2.2 fidelity, QNX 8.0 form), `pid==0`/`getpid()` only; a bit above 63 or an empty mask returns `EINVAL` |
 
 QNX 8.0 facts (checked against QNX docs; they correct the plan doc):
 QNX libc already ships `pipe2()`. QNX ships `epoll`/`eventfd` only

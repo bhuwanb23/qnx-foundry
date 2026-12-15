@@ -10,8 +10,14 @@
  *
  * Known differences:
  *  - MFD_ALLOW_SEALING is accepted but sealing is NOT enforced
- *    (no QNX equivalent for F_ADD_SEALS).
+ *    (no QNX equivalent for F_ADD_SEALS). Section 4.2.2 says
+ *    "not supported"; section 4.7.6 gives the rule used here:
+ *    accept the flag, do not enforce sealing, document it.
  *  - MFD_HUGETLB returns EINVAL (no silent fallback).
+ *  - The name argument is ignored (Linux uses it only for display).
+ * Fidelity (section 4.2.2): ftruncate(), mmap(), read()/write()
+ * and passing the fd to another process must work; they work
+ * because the fd is a real shared memory fd (section 4.7.5).
  * Self-contained: include this header alone is enough.
  */
 #ifndef QNXCOMPAT_MEMFD_H

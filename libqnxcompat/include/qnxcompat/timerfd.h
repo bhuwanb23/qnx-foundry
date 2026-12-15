@@ -6,6 +6,14 @@
  * STATUS: declarations only in this step. The pulse-thread design
  * (timer_create + ChannelCreate + pipe read end as the user fd)
  * lands in the timerfd sub-phase. Link fails until then.
+ *
+ * Fidelity (section 4.2.2): CLOCK_REALTIME and CLOCK_MONOTONIC
+ * must work; relative and absolute time (TFD_TIMER_ABSTIME) must
+ * work; read() must return the count of expirations since the
+ * last read; the fd must work with select()/poll()/epoll.
+ * NOT supported: TFD_TIMER_CANCEL_ON_SET. The emulation returns
+ * EINVAL if an application sets it (defined below so such code
+ * compiles and fails cleanly, never silently).
  * Self-contained: include this header alone is enough.
  */
 #ifndef QNXCOMPAT_TIMERFD_H
@@ -25,6 +33,7 @@ extern "C" {
 #define TFD_NONBLOCK 0004000
 #define TFD_CLOEXEC 02000000
 #define TFD_TIMER_ABSTIME 1
+#define TFD_TIMER_CANCEL_ON_SET 8 /* defined, but emulation rejects it */
 #endif
 
 int timerfd_create(int clockid, int flags);

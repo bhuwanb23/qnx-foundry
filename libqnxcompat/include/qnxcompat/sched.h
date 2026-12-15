@@ -9,6 +9,14 @@
  * STATUS: declarations only in this step; implementation lands in
  * the sched sub-phase. Only pid==0 / pid==getpid() are supported
  * there; other pids return EPERM (no silent failure).
+ *
+ * Fidelity (section 4.2.2): sched_setaffinity must restrict the
+ * calling thread to the mask; sched_getaffinity must return the
+ * current mask. QNX runmask has 64 bits. A mask with a bit above
+ * bit 63 set, or an empty mask, returns EINVAL (no silent wrong
+ * result). cpusetsize smaller than the bytes needed for the mask
+ * also returns EINVAL. The plan's 32-bit conversion (section
+ * 4.9.5) is wrong for QNX 8.0; the emulation uses 64 bits.
  * Self-contained: include this header alone is enough.
  */
 #ifndef QNXCOMPAT_SCHED_H
