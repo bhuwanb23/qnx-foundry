@@ -803,6 +803,8 @@ mod tests {
             runner: Arc::new(crate::proc::SystemRunner),
             image: None,
             kvm_device: std::path::PathBuf::from("/dev/kvm"),
+            free_disk: None,
+            total_ram: None,
             network: false,
         };
         let checks = super::checks::environment(&host).await;
@@ -838,6 +840,8 @@ mod tests {
             runner: Arc::new(crate::proc::SystemRunner),
             image: None,
             kvm_device: std::path::PathBuf::from("/dev/kvm"),
+            free_disk: None,
+            total_ram: None,
             network: false,
         };
         let checks = super::checks::environment(&host).await;
@@ -875,6 +879,8 @@ mod tests {
             runner: Arc::new(crate::proc::SystemRunner),
             image: None,
             kvm_device: std::path::PathBuf::from("/dev/kvm"),
+            free_disk: None,
+            total_ram: None,
             network: false,
         };
         let checks = super::checks::environment(&host).await;
@@ -900,6 +906,8 @@ mod tests {
             runner: Arc::new(crate::proc::SystemRunner),
             image: None,
             kvm_device: std::path::PathBuf::from("/dev/kvm"),
+            free_disk: None,
+            total_ram: None,
             network: false,
         };
         let checks = super::checks::environment(&host).await;
@@ -946,6 +954,8 @@ mod tests {
             runner: Arc::new(crate::proc::SystemRunner),
             image: None,
             kvm_device: std::path::PathBuf::from("/dev/kvm"),
+            free_disk: None,
+            total_ram: None,
             network: false,
         }
     }
@@ -1080,6 +1090,8 @@ mod tests {
             runner: Arc::new(crate::proc::SystemRunner),
             image: None,
             kvm_device: std::path::PathBuf::from("/dev/kvm"),
+            free_disk: None,
+            total_ram: None,
             network: false,
         };
         let checks = super::checks::sdp(&bare).await;
@@ -1208,6 +1220,8 @@ mod tests {
             runner: Arc::new(runner),
             image: None,
             kvm_device: std::path::PathBuf::from("/dev/kvm"),
+            free_disk: None,
+            total_ram: None,
             network: false,
         }
     }
@@ -1375,6 +1389,8 @@ mod tests {
             runner: Arc::new(runner),
             image: None,
             kvm_device: std::path::PathBuf::from("/dev/kvm"),
+            free_disk: None,
+            total_ram: None,
             network: false,
         }
     }
@@ -1535,6 +1551,8 @@ mod tests {
             runner: Arc::new(runner),
             image: None,
             kvm_device: std::path::PathBuf::from("/dev/kvm"),
+            free_disk: None,
+            total_ram: None,
             network: false,
         }
     }
@@ -1672,6 +1690,8 @@ mod tests {
             runner: Arc::new(runner),
             image: None,
             kvm_device,
+            free_disk: None,
+            total_ram: None,
             network: false,
         }
     }
@@ -1947,6 +1967,8 @@ mod tests {
             runner: Arc::new(runner),
             image: None,
             kvm_device: std::path::PathBuf::from("/dev/kvm"),
+            free_disk: None,
+            total_ram: None,
             network: false,
         }
     }
@@ -2045,6 +2067,105 @@ mod tests {
         assert_eq!(by_id(&checks3, 34).status, Status::Warn);
     }
 
+    fn resources_host(
+        root: &std::path::Path,
+        free_disk: Option<u64>,
+        total_ram: Option<u64>,
+    ) -> Host {
+        let home = root.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        Host {
+            os: Os::current(),
+            arch: "x86_64".into(),
+            home,
+            env: BTreeMap::new(),
+            path_dirs: Vec::new(),
+            runner: Arc::new(crate::proc::SystemRunner),
+            image: None,
+            kvm_device: std::path::PathBuf::from("/dev/kvm"),
+            free_disk,
+            total_ram,
+            network: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn resources_check_36_disk_thresholds_and_spec_text() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let dir = tempfile::tempdir().unwrap();
+        // < 2 GB free: FAIL with the spec sentence (2.10.2).
+        let host = resources_host(dir.path(), Some(GIB), Some(16 * GIB));
+        let checks = super::checks::resources(&host).await;
+        let c36 = by_id(&checks, 36);
+        assert_eq!(c36.status, Status::Fail);
+        assert_eq!(c36.severity, Severity::Recommended);
+        assert!(
+            c36.message.contains("Only 1.0GB of disk space is free"),
+            "{}",
+            c36.message
+        );
+        assert!(
+            c36.message.contains("require at least 5GB"),
+            "{}",
+            c36.message
+        );
+        assert!(
+            c36.message
+                .contains("Free up disk space before proceeding."),
+            "{}",
+            c36.message
+        );
+        // 2 GB exactly: WARN (spec says 2-5 GB is a warning).
+        let host = resources_host(dir.path(), Some(2 * GIB), None);
+        let checks = super::checks::resources(&host).await;
+        assert_eq!(by_id(&checks, 36).status, Status::Warn);
+        // 5 GB exactly: still WARN; only above 5 GB passes.
+        let host = resources_host(dir.path(), Some(5 * GIB), None);
+        let checks = super::checks::resources(&host).await;
+        assert_eq!(by_id(&checks, 36).status, Status::Warn);
+        // Above 5 GB: PASS with the measured value recorded.
+        let host = resources_host(dir.path(), Some(5 * GIB + 1), None);
+        let checks = super::checks::resources(&host).await;
+        let c36 = by_id(&checks, 36);
+        assert_eq!(c36.status, Status::Pass);
+        assert_eq!(c36.value.as_deref(), Some("5.0"));
+        // Unknown free space: WARN, never a panic. A missing home path makes
+        // `df` fail on the non-Windows branch, so the value stays unknown.
+        let mut host = resources_host(dir.path(), None, None);
+        host.os = Os::Other;
+        host.home = dir.path().join("no-such-dir");
+        let checks = super::checks::resources(&host).await;
+        assert_eq!(by_id(&checks, 36).status, Status::Warn);
+    }
+
+    #[tokio::test]
+    async fn resources_check_37_ram_is_info_only_never_fail_or_warn() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let dir = tempfile::tempdir().unwrap();
+        let host = resources_host(dir.path(), Some(8 * GIB), Some(16 * GIB));
+        let checks = super::checks::resources(&host).await;
+        let c37 = by_id(&checks, 37);
+        assert_eq!(c37.status, Status::Info);
+        assert_eq!(c37.category, Category::Resources);
+        assert!(c37.message.contains("System RAM: 16GB"), "{}", c37.message);
+        assert!(
+            c37.message
+                .contains("QEMU will be allocated 2GB (configurable)"),
+            "{}",
+            c37.message
+        );
+        assert_eq!(c37.value.as_deref(), Some("16"));
+        // Tiny RAM is still only a note (spec 2.10.3: never FAIL or WARNING).
+        let host = resources_host(dir.path(), Some(8 * GIB), Some(GIB / 2));
+        let checks = super::checks::resources(&host).await;
+        assert_eq!(by_id(&checks, 37).status, Status::Info);
+        // Unknown RAM on an other OS: still INFO.
+        let mut host = resources_host(dir.path(), Some(8 * GIB), None);
+        host.os = Os::Other;
+        let checks = super::checks::resources(&host).await;
+        assert_eq!(by_id(&checks, 37).status, Status::Info);
+    }
+
     #[tokio::test]
     async fn empty_environment_is_not_ready_and_never_panics() {
         let dir = tempfile::tempdir().unwrap();
@@ -2057,6 +2178,8 @@ mod tests {
             runner: Arc::new(crate::proc::SystemRunner),
             image: None,
             kvm_device: std::path::PathBuf::from("/dev/kvm"),
+            free_disk: None,
+            total_ram: None,
             network: false,
         };
         let report = diagnose(&host, None).await;

@@ -82,6 +82,10 @@ pub struct Host {
     pub image: Option<PathBuf>,
     /// KVM device path; `/dev/kvm` on Linux. Tests point this at a temp file.
     pub kvm_device: PathBuf,
+    /// Measured free disk bytes when a test sets them. `None` reads the real volume.
+    pub free_disk: Option<u64>,
+    /// Measured total RAM bytes when a test sets them. `None` reads the real machine.
+    pub total_ram: Option<u64>,
     /// Run the two network checks. Set false with `--offline`.
     pub network: bool,
 }
@@ -100,6 +104,8 @@ impl Host {
             runner: Arc::new(SystemRunner),
             image: config.qemu.image.clone(),
             kvm_device: PathBuf::from("/dev/kvm"),
+            free_disk: None,
+            total_ram: None,
             network: true,
         }
     }
@@ -182,6 +188,9 @@ impl Host {
 
     /// Free bytes on the volume that holds `home`.
     pub async fn free_disk_bytes(&self) -> Option<u64> {
+        if let Some(bytes) = self.free_disk {
+            return Some(bytes);
+        }
         match self.os {
             Os::Windows => {
                 let letter = self
@@ -201,11 +210,14 @@ impl Host {
                 text.trim().parse::<u64>().ok()
             }
             _ => {
-                let text = self
-                    .version_output(Path::new("df"), &["-Pk", &self.home.display().to_string()])
+                let out = self
+                    .command_output(Path::new("df"), &["-Pk", &self.home.display().to_string()])
                     .await
                     .ok()?;
-                let line = text.lines().nth(1)?;
+                if !out.success() {
+                    return None;
+                }
+                let line = out.stdout.lines().nth(1)?;
                 let kb: u64 = line.split_whitespace().nth(3)?.parse().ok()?;
                 Some(kb * 1024)
             }
@@ -214,6 +226,9 @@ impl Host {
 
     /// Total physical memory in bytes.
     pub async fn total_ram_bytes(&self) -> Option<u64> {
+        if let Some(bytes) = self.total_ram {
+            return Some(bytes);
+        }
         match self.os {
             Os::Linux => {
                 let text = std::fs::read_to_string("/proc/meminfo").ok()?;
@@ -366,6 +381,8 @@ mod tests {
             runner: Arc::new(SystemRunner),
             image: None,
             kvm_device: PathBuf::from("/dev/kvm"),
+            free_disk: None,
+            total_ram: None,
             network: false,
         };
         assert!(host.find("qcc").is_some());
