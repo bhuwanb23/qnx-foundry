@@ -39,6 +39,15 @@ const APP_MAKEFILE: &str = include_str!("../../../../templates/app/Makefile");
 const APP_README: &str = include_str!("../../../../templates/app/README.md");
 const APP_META: &str = include_str!("../../../../templates/app/foundry-scaffold.txt");
 
+const RESMGR_MAIN: &str = include_str!("../../../../templates/resmgr/src-main.c");
+const RESMGR_CMAKE: &str = include_str!("../../../../templates/resmgr/CMakeLists.txt");
+const RESMGR_TOOLCHAIN: &str = include_str!("../../../../templates/resmgr/toolchain-qnx.cmake");
+const RESMGR_MAKEFILE: &str = include_str!("../../../../templates/resmgr/Makefile");
+const RESMGR_README: &str = include_str!("../../../../templates/resmgr/README.md");
+const RESMGR_META: &str = include_str!("../../../../templates/resmgr/foundry-scaffold.txt");
+const RESMGR_ATTR_H: &str = include_str!("../../../../templates/resmgr/src-attr.h");
+const RESMGR_ATTR_C: &str = include_str!("../../../../templates/resmgr/src-attr.c");
+
 /// Builds a Tera instance with common + family templates registered.
 fn build_tera(ctx: &ScaffoldContext) -> Result<tera::Tera> {
     let mut tera = tera::Tera::default();
@@ -54,10 +63,20 @@ fn build_tera(ctx: &ScaffoldContext) -> Result<tera::Tera> {
             tera.add_raw_template("app/README.md", APP_README)?;
             tera.add_raw_template("app/foundry-scaffold.txt", APP_META)?;
         }
-        // resmgr/service/port templates land in their own sub-phases;
+        TemplateKind::Resmgr => {
+            tera.add_raw_template("resmgr/src/main.c", RESMGR_MAIN)?;
+            tera.add_raw_template("resmgr/CMakeLists.txt", RESMGR_CMAKE)?;
+            tera.add_raw_template("resmgr/cmake/toolchain-qnx.cmake", RESMGR_TOOLCHAIN)?;
+            tera.add_raw_template("resmgr/Makefile", RESMGR_MAKEFILE)?;
+            tera.add_raw_template("resmgr/README.md", RESMGR_README)?;
+            tera.add_raw_template("resmgr/foundry-scaffold.txt", RESMGR_META)?;
+            tera.add_raw_template("resmgr/src/attr.h", RESMGR_ATTR_H)?;
+            tera.add_raw_template("resmgr/src/attr.c", RESMGR_ATTR_C)?;
+        }
+        // service/port templates land in their own sub-phases;
         // the engine refuses them instead of generating half projects.
         other => bail!(
-            "template '{other}' is not implemented yet; it lands in a later Phase 3 sub-phase. The 'app' template works today"
+            "template '{other}' is not implemented yet; it lands in a later Phase 3 sub-phase. The 'app' and 'resmgr' templates work today"
         ),
     }
     Ok(tera)
@@ -91,43 +110,79 @@ pub fn render_all(ctx: &ScaffoldContext, include_readme: bool) -> Result<Vec<Out
         Ok(())
     };
 
-    push(
-        &mut out,
-        "app/src/main.c",
-        "src/main.c",
-        false,
-        "Main source (QNX app with slogger2)",
-    )?;
+    match ctx.kind {
+        TemplateKind::App => {
+            push(&mut out, "app/src/main.c", "src/main.c", false, "Main source (QNX app with slogger2)")?;
+        }
+        TemplateKind::Resmgr => {
+            push(&mut out, "resmgr/src/main.c", "src/main.c", false, "Main source (QNX resmgr)")?;
+        }
+        other => bail!(
+            "template '{other}' is not implemented yet; it lands in a later Phase 3 sub-phase. The 'app' and 'resmgr' templates work today"
+        ),
+    }
     match ctx.build_system {
         BuildSystem::CMake => {
+            let (cmake_tpl, toolchain_tpl, readme_prefix) = match ctx.kind {
+                TemplateKind::App => ("app/CMakeLists.txt", "app/cmake/toolchain-qnx.cmake", "app"),
+                TemplateKind::Resmgr => ("resmgr/CMakeLists.txt", "resmgr/cmake/toolchain-qnx.cmake", "resmgr"),
+                other => bail!(
+                    "template '{other}' is not implemented yet; it lands in a later Phase 3 sub-phase. The 'app' and 'resmgr' templates work today"
+                ),
+            };
+            let _ = readme_prefix;
             push(
                 &mut out,
-                "app/CMakeLists.txt",
+                cmake_tpl,
                 "CMakeLists.txt",
                 false,
                 "CMake build configuration",
             )?;
             push(
                 &mut out,
-                "app/cmake/toolchain-qnx.cmake",
+                toolchain_tpl,
                 "cmake/toolchain-qnx.cmake",
                 false,
                 "QNX CMake toolchain file",
             )?;
         }
         BuildSystem::Make => {
-            push(
-                &mut out,
-                "app/Makefile",
-                "Makefile",
-                false,
-                "Makefile (qcc)",
-            )?;
+            let makefile_tpl = match ctx.kind {
+                TemplateKind::App => "app/Makefile",
+                TemplateKind::Resmgr => "resmgr/Makefile",
+                other => bail!(
+                    "template '{other}' is not implemented yet; it lands in a later Phase 3 sub-phase. The 'app' and 'resmgr' templates work today"
+                ),
+            };
+            push(&mut out, makefile_tpl, "Makefile", false, "Makefile (qcc)")?;
         }
+    }
+    let meta_tpl = match ctx.kind {
+        TemplateKind::App => "app/foundry-scaffold.txt",
+        TemplateKind::Resmgr => "resmgr/foundry-scaffold.txt",
+        other => bail!(
+            "template '{other}' is not implemented yet; it lands in a later Phase 3 sub-phase. The 'app' and 'resmgr' templates work today"
+        ),
+    };
+    if ctx.kind == TemplateKind::Resmgr && ctx.with_attr {
+        push(
+            &mut out,
+            "resmgr/src/attr.h",
+            &format!("src/{}_attr.h", ctx.binary_name),
+            false,
+            "Attribute store header",
+        )?;
+        push(
+            &mut out,
+            "resmgr/src/attr.c",
+            &format!("src/{}_attr.c", ctx.binary_name),
+            false,
+            "Attribute store",
+        )?;
     }
     push(
         &mut out,
-        "app/foundry-scaffold.txt",
+        meta_tpl,
         ".foundry-scaffold.txt",
         false,
         "Template version record",
@@ -155,9 +210,16 @@ pub fn render_all(ctx: &ScaffoldContext, include_readme: bool) -> Result<Vec<Out
         "QEMU stop script",
     )?;
     if include_readme {
+        let readme_tpl = match ctx.kind {
+            TemplateKind::App => "app/README.md",
+            TemplateKind::Resmgr => "resmgr/README.md",
+            other => bail!(
+                "template '{other}' is not implemented yet; it lands in a later Phase 3 sub-phase. The 'app' and 'resmgr' templates work today"
+            ),
+        };
         push(
             &mut out,
-            "app/README.md",
+            readme_tpl,
             "README.md",
             false,
             "README (build, run, next steps)",
@@ -337,7 +399,7 @@ mod tests {
 
     #[test]
     fn unimplemented_kind_fails_before_writing() {
-        let opts = ScaffoldOptions::new(TemplateKind::Resmgr, "mydriver");
+        let opts = ScaffoldOptions::new(TemplateKind::Service, "svctest");
         let ctx = ScaffoldContext::build(
             &opts,
             &crate::config::Config::default(),
@@ -354,5 +416,111 @@ mod tests {
         assert_eq!(normalize("a\r\nb"), "a\nb\n");
         assert_eq!(normalize("a\n\n\n"), "a\n");
         assert_eq!(normalize("a\n"), "a\n");
+    }
+
+    fn resmgr_ctx(name: &str) -> ScaffoldContext {
+        let opts = ScaffoldOptions::new(TemplateKind::Resmgr, name);
+        ScaffoldContext::build(
+            &opts,
+            &crate::config::Config::default(),
+            &Detection::default(),
+            "2026-12-15",
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn resmgr_defaults_render_every_file() {
+        let ctx = resmgr_ctx("mydriver");
+        let files = render_all(&ctx, true).unwrap();
+        let rels: Vec<String> = files
+            .iter()
+            .map(|f| f.rel.to_string_lossy().replace('\\', "/"))
+            .collect();
+        for want in [
+            "src/main.c",
+            "CMakeLists.txt",
+            "cmake/toolchain-qnx.cmake",
+            ".foundry-scaffold.txt",
+            ".gitignore",
+            "scripts/qemu-boot.sh",
+            "scripts/qemu-stop.sh",
+            "README.md",
+        ] {
+            assert!(rels.iter().any(|r| r == want), "missing {want} in {rels:?}");
+        }
+        assert!(
+            !rels.iter().any(|r| r.contains("_attr")),
+            "no attr files by default: {rels:?}"
+        );
+        let main = files.iter().find(|f| f.rel.ends_with("main.c")).unwrap();
+        assert!(
+            main.text.contains("/dev/mydriver"),
+            "device path substituted"
+        );
+        assert!(main.text.contains("resmgr_attach"), "attach present");
+        assert!(
+            main.text.contains("dispatch_context_alloc(dpp)"),
+            "context alloc present"
+        );
+        let attach_pos = main.text.find("resmgr_attach(dpp").unwrap();
+        let alloc_pos = main.text.find("dispatch_context_alloc(dpp)").unwrap();
+        assert!(
+            attach_pos < alloc_pos,
+            "attach must come before context alloc"
+        );
+        assert!(main.text.contains("ENOTSUP"), "devctl returns ENOTSUP");
+        assert!(
+            main.text.contains("_IO_SET_READ_NBYTES"),
+            "read nbytes macro"
+        );
+        assert!(
+            main.text.contains("_IO_SET_WRITE_NBYTES"),
+            "write nbytes macro"
+        );
+        assert!(!main.text.contains("{{"), "no raw tera left");
+        assert!(!main.text.contains("io_stat"), "no stat handler by default");
+    }
+
+    #[test]
+    fn resmgr_with_attr_and_notify_add_units() {
+        let mut opts = ScaffoldOptions::new(TemplateKind::Resmgr, "mydriver");
+        opts.with_attr = true;
+        opts.with_notify = true;
+        let ctx = ScaffoldContext::build(
+            &opts,
+            &crate::config::Config::default(),
+            &Detection::default(),
+            "2026-12-15",
+        )
+        .unwrap();
+        let files = render_all(&ctx, true).unwrap();
+        let rels: Vec<String> = files
+            .iter()
+            .map(|f| f.rel.to_string_lossy().replace('\\', "/"))
+            .collect();
+        assert!(
+            rels.iter().any(|r| r == "src/mydriver_attr.h"),
+            "attr header: {rels:?}"
+        );
+        assert!(
+            rels.iter().any(|r| r == "src/mydriver_attr.c"),
+            "attr source: {rels:?}"
+        );
+        let main = files.iter().find(|f| f.rel.ends_with("main.c")).unwrap();
+        assert!(main.text.contains("io_stat"), "stat handler with attr");
+        assert!(
+            main.text.contains("io_notify"),
+            "notify handler with notify"
+        );
+        assert!(main.text.contains("iofunc_notify"), "notify call present");
+        let cmake = files
+            .iter()
+            .find(|f| f.rel.ends_with("CMakeLists.txt"))
+            .unwrap();
+        assert!(
+            cmake.text.contains("mydriver_attr.c"),
+            "cmake lists attr source"
+        );
     }
 }
