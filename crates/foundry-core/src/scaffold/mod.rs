@@ -64,6 +64,34 @@ impl fmt::Display for TemplateKind {
     }
 }
 
+/// Valid templates with descriptions, one per line (spec 3.8.1 step 1).
+pub fn template_list() -> String {
+    TemplateKind::all()
+        .iter()
+        .map(|k| format!("{} - {}", k.as_str(), k.description()))
+        .collect::<Vec<_>>()
+        .join("\n  ")
+}
+
+/// Lightweight environment problems for scaffold step 2 (spec 3.8.1).
+///
+/// Pure: the CLI probes the machine and passes three booleans. Returns
+/// one human message per missing essential (SDP, qcc, QEMU).
+pub fn environment_problems(sdp_present: bool, qcc_found: bool, qemu_found: bool) -> Vec<String> {
+    let mut problems = Vec::new();
+    if !sdp_present {
+        problems
+            .push("QNX SDP not found (no SDP version detected); run `foundry doctor`".to_string());
+    }
+    if !qcc_found {
+        problems.push("qcc compiler not found on PATH; run `foundry doctor`".to_string());
+    }
+    if !qemu_found {
+        problems.push("QEMU emulator not found; run `foundry doctor`".to_string());
+    }
+    problems
+}
+
 impl FromStr for TemplateKind {
     type Err = anyhow::Error;
 
@@ -73,7 +101,14 @@ impl FromStr for TemplateKind {
             "resmgr" => Ok(TemplateKind::Resmgr),
             "service" => Ok(TemplateKind::Service),
             "port" => Ok(TemplateKind::Port),
-            other => bail!("unknown template '{other}'; use one of: app, resmgr, service, port"),
+            other => {
+                let list = TemplateKind::all()
+                    .iter()
+                    .map(|k| format!("{} - {}", k.as_str(), k.description()))
+                    .collect::<Vec<_>>()
+                    .join("\n  ");
+                bail!("unknown template '{other}'; valid templates:\n  {list}")
+            }
         }
     }
 }
@@ -844,7 +879,22 @@ mod tests {
         assert_eq!(TemplateKind::all().len(), 4);
         let err = "widget".parse::<TemplateKind>().unwrap_err();
         assert!(err.to_string().contains("unknown template"), "{err}");
+        assert!(err.to_string().contains("Standalone application"), "{err}");
         assert!(TemplateKind::App.description().contains("Standalone"));
+    }
+
+    #[test]
+    fn environment_problems_reports_each_missing_essential() {
+        assert!(environment_problems(true, true, true).is_empty());
+        let all = environment_problems(false, false, false);
+        assert_eq!(all.len(), 3);
+        assert!(all[0].contains("SDP"));
+        assert!(all[1].contains("qcc"));
+        assert!(all[2].contains("QEMU"));
+        let one = environment_problems(true, false, true);
+        assert_eq!(one.len(), 1);
+        assert!(one[0].contains("qcc"));
+        assert!(template_list().contains("resmgr -"));
     }
 
     #[test]

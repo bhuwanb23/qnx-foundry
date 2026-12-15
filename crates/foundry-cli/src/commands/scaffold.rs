@@ -11,10 +11,12 @@ use std::str::FromStr;
 
 use anyhow::{bail, Context, Result};
 use clap::Args;
+use foundry_core::doctor::Host;
 use foundry_core::git::Git;
-use foundry_core::proc::{CommandSpec, Runner, SystemRunner};
+use foundry_core::proc::{CommandSpec, ProcessOutput, Runner, SystemRunner};
 use foundry_core::scaffold::{
-    engine, BuildSystem, Detection, ScaffoldArch, ScaffoldContext, ScaffoldOptions, TemplateKind,
+    engine, environment_problems, template_list, validate_project_name, BuildSystem, Detection,
+    ScaffoldArch, ScaffoldContext, ScaffoldOptions, TemplateKind,
 };
 
 use super::Context as CmdContext;
@@ -115,52 +117,70 @@ struct Plan {
 
 pub fn run(args: &ScaffoldArgs, ctx: &CmdContext) -> Result<i32> {
     let plan = resolve(args, ctx)?;
+    // Step 1: validate name + output before any rendering.
+    validate_project_name(&plan.opts.project_name)?;
+    let parent = output_parent(&plan.root);
+    validate_output(&parent)?;
+    // Step 1 (cont.): an existing target needs an explicit choice.
+    // Silent in JSON/quiet/non-interactive mode (hard error).
+    let mut overwrite_existing = false;
+    if plan.root.exists() {
+        if is_interactive(ctx) {
+            match prompt_existing_target(&plan.root)? {
+                ExistingChoice::Abort => bail!("aborted; target directory already exists: {}", plan.root.display()),
+                ExistingChoice::Overwrite => overwrite_existing = true,
+                ExistingChoice::Rename(name) => bail!(
+                    "target directory already exists: {}; try the new name '{name}' (re-run foundry scaffold)",
+                    plan.root.display()
+                ),
+            }
+        } else {
+            bail!(
+                "target directory already exists: {}; choose another --output or project name",
+                plan.root.display()
+            );
+        }
+    }
+    // Step 2: lightweight environment check (SDP, qcc, QEMU). Never
+    // blocks scaffold generation; interactive users may abort.
+    let env_problems = check_environment(ctx, is_interactive(ctx))?;
+    // Step 3 + 5: build context once, render all files.
     let include_readme = !plan.opts.no_readme;
-    let files = engine::render_all(&plan.context(ctx)?, include_readme)
-        .context("scaffold rendering failed")?;
+    let sctx = plan.context(ctx)?;
+    let files = engine::render_all(&sctx, include_readme).context("scaffold rendering failed")?;
     let labels: Vec<(String, String)> = files
         .iter()
         .map(|f| (f.rel.to_string_lossy().replace('\\', "/"), f.label.clone()))
         .collect();
-
-    if plan.root.exists() {
-        bail!(
-            "target directory already exists: {}; choose another --output or project name",
-            plan.root.display()
-        );
+    // Step 4 + 5d: write; clean up any partial tree on failure.
+    if overwrite_existing {
+        let _ = std::fs::remove_dir_all(&plan.root);
     }
-    if let Some(parent) = plan.root.parent() {
-        if !parent.as_os_str().is_empty() && !parent.exists() {
-            bail!("output directory does not exist: {}", parent.display());
-        }
-    }
-
     let written = engine::write_all(&plan.root, &files)?;
     let git_note = if plan.opts.no_git {
         "skipped (--no-git)".to_string()
     } else {
         init_git(&plan.root, &written, ctx).unwrap_or_else(|e| format!("failed: {e:#}"))
     };
-
     let build_note = if args.build_test {
-        run_build_test(&plan.root, &plan.opts, &plan.context(ctx)?)
+        run_build_test(&plan.root, &plan.opts)
     } else {
         "not run (pass --build-test to try)".to_string()
     };
-
-    print_report(ctx, &plan, &labels, &git_note, &build_note);
+    print_report(ctx, &plan, &labels, &git_note, &build_note, &env_problems);
     Ok(0)
 }
 
 /// Builds options + root from flags (spec 3.3.4 order is in
 /// `ScaffoldContext::build`; this fn only gathers flag values).
 fn resolve(args: &ScaffoldArgs, ctx: &CmdContext) -> Result<Plan> {
-    let interactive = !ctx.json && !ctx.quiet && std::io::stdin().is_terminal();
+    let interactive = is_interactive(ctx);
     let kind = match &args.template {
         Some(raw) => TemplateKind::from_str(raw).context("invalid template name")?,
         None if interactive => prompt_template()?,
         None => bail!(
-            "missing template; use one of: app, resmgr, service, port (run 'foundry scaffold --help')"
+            "missing template; valid templates:\n  {} (run 'foundry scaffold --help')",
+            template_list()
         ),
     };
     let name = match &args.project_name {
@@ -168,7 +188,6 @@ fn resolve(args: &ScaffoldArgs, ctx: &CmdContext) -> Result<Plan> {
         None if interactive => prompt_name()?,
         None => bail!("missing project name; usage: foundry scaffold <template> <project-name>"),
     };
-    let _ = interactive;
 
     let mut opts = ScaffoldOptions::new(kind, &name);
     opts.exact_command = Some(
@@ -270,7 +289,7 @@ fn init_git(root: &Path, written: &[PathBuf], ctx: &CmdContext) -> Result<String
 
 /// Optional compile check (spec 3.8.2). Reports only; never fails the
 /// scaffold, and cleans the build directory afterwards.
-fn run_build_test(root: &Path, opts: &ScaffoldOptions, sctx: &ScaffoldContext) -> String {
+fn run_build_test(root: &Path, opts: &ScaffoldOptions) -> String {
     // A port scaffold has no upstream tree yet (the user copies it in
     // later), so there is nothing to compile. Say so instead of
     // configuring an empty wrapper and reporting nonsense.
@@ -278,19 +297,37 @@ fn run_build_test(root: &Path, opts: &ScaffoldOptions, sctx: &ScaffoldContext) -
         return "skipped: port scaffold has no upstream/ tree yet".to_string();
     }
     let runner = SystemRunner::new();
-    futures_block(runner, root, opts, sctx)
+    futures_block(runner, root, opts)
 }
 
-fn futures_block(
-    runner: SystemRunner,
-    root: &Path,
-    opts: &ScaffoldOptions,
-    _sctx: &ScaffoldContext,
-) -> String {
+fn futures_block(runner: SystemRunner, root: &Path, opts: &ScaffoldOptions) -> String {
     let build_dir = root.join("build");
     let rt_note = build_with(&runner, root, opts, &build_dir);
     let _ = std::fs::remove_dir_all(&build_dir);
     rt_note
+}
+
+fn build_failure(spec_desc: &str, out: &ProcessOutput) -> String {
+    let mut text = format!(
+        "Template generated but compile failed (exit {}) running {}.",
+        out.exit_label(),
+        spec_desc
+    );
+    text.push_str(
+        " This may indicate an environment issue. Run `foundry doctor` to check your setup.",
+    );
+    let tail = |s: &str| -> String {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        let lines: Vec<&str> = trimmed.lines().collect();
+        let start = lines.len().saturating_sub(30);
+        format!("\n--- build output ---\n{}", lines[start..].join("\n"))
+    };
+    text.push_str(&tail(&out.stdout));
+    text.push_str(&tail(&out.stderr));
+    text
 }
 
 fn build_with(
@@ -323,18 +360,11 @@ fn build_with(
         let out = runner.run(&first).await;
         match out {
             Err(e) => format!("failed to start build: {e:#}"),
-            Ok(o) if !o.success() => format!(
-                "configure/build failed (exit {}). Run `foundry doctor`, then build by hand:\n{}",
-                o.exit_label(),
-                first.display()
-            ),
+            Ok(o) if !o.success() => build_failure(&first.display(), &o),
             Ok(_) => match second {
                 Some(spec) => match runner.run(&spec).await {
                     Ok(o) if o.success() => "passed: generated project compiles".to_string(),
-                    Ok(o) => format!(
-                        "build failed (exit {}). Run `foundry doctor` to check the setup.",
-                        o.exit_label()
-                    ),
+                    Ok(o) => build_failure(&spec.display(), &o),
                     Err(e) => format!("failed to start build: {e:#}"),
                 },
                 None => "passed: generated project compiles".to_string(),
@@ -354,6 +384,7 @@ fn print_report(
     labels: &[(String, String)],
     git_note: &str,
     build_note: &str,
+    env_problems: &[String],
 ) {
     if ctx.json {
         let mut files = serde_json::Map::new();
@@ -368,6 +399,7 @@ fn print_report(
             "files": files,
             "git": git_note,
             "build_test": build_note,
+            "environment_problems": env_problems,
         });
         println!("{doc}");
         return;
@@ -456,4 +488,116 @@ fn prompt_name() -> Result<String> {
         bail!("project name must not be empty");
     }
     Ok(name)
+}
+
+// --- Spec 3.8.1 step 1 and step 2 helpers ---
+
+fn is_interactive(ctx: &CmdContext) -> bool {
+    !ctx.json && !ctx.quiet && std::io::stdin().is_terminal()
+}
+
+fn output_parent(root: &Path) -> PathBuf {
+    match root.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    }
+}
+
+/// Step 1: output directory must exist and be writable.
+fn validate_output(parent: &Path) -> Result<()> {
+    let meta = std::fs::metadata(parent)
+        .with_context(|| format!("output directory does not exist: {}", parent.display()))?;
+    if !meta.is_dir() {
+        bail!("output is not a directory: {}", parent.display());
+    }
+    let probe = parent.join(".foundry-write-probe");
+    match std::fs::write(&probe, "") {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&probe);
+            Ok(())
+        }
+        Err(e) => bail!(
+            "output directory is not writable: {} ({e})",
+            parent.display()
+        ),
+    }
+}
+
+enum ExistingChoice {
+    Abort,
+    Overwrite,
+    Rename(String),
+}
+
+fn prompt_existing_target(root: &Path) -> Result<ExistingChoice> {
+    println!("Target directory already exists: {}", root.display());
+    println!("  [o] overwrite it (delete the old directory)");
+    println!("  [r] rename - enter a new project name");
+    println!("  [a] abort");
+    print!("Choose [o/r/a]: ");
+    std::io::stdout().flush()?;
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    match line.trim().to_ascii_lowercase().as_str() {
+        "o" | "overwrite" => Ok(ExistingChoice::Overwrite),
+        "r" | "rename" => {
+            let name = prompt_name()?;
+            Ok(ExistingChoice::Rename(name))
+        }
+        _ => Ok(ExistingChoice::Abort),
+    }
+}
+
+/// Step 2: lightweight doctor subset (SDP, qcc, QEMU). Never blocks
+/// scaffold generation: interactive users may abort; everyone else
+/// gets a warning on stderr and generation continues.
+fn check_environment(ctx: &CmdContext, interactive: bool) -> Result<Vec<String>> {
+    let host = Host::system(&ctx.config);
+    let sdp_present = ctx.config.qnx.host_dir.is_some()
+        && ctx
+            .config
+            .qnx
+            .host_dir
+            .as_ref()
+            .map(|p| p.exists())
+            .unwrap_or(false)
+        || foundry_core::sdp::detect_sdp_version(
+            ctx.config.qnx.host_dir.as_deref(),
+            ctx.config.qnx.target_dir.as_deref(),
+        )
+        .is_some();
+    let qcc_found = host.find("qcc").is_some()
+        || ctx
+            .config
+            .qnx
+            .host_dir
+            .as_ref()
+            .map(|d| d.join("usr/bin/qcc").exists() || d.join("usr/bin/qcc.exe").exists())
+            .unwrap_or(false);
+    let qemu_bin = ctx.config.qemu.qemu_x86_64.to_string_lossy();
+    let qemu_found = host.find(&qemu_bin).is_some() || Path::new(qemu_bin.as_ref()).exists();
+    let problems = environment_problems(sdp_present, qcc_found, qemu_found);
+    if problems.is_empty() {
+        return Ok(problems);
+    }
+    // JSON/quiet output stays clean: problems ride in the report, not
+    // on stdout/stderr (spec 2.13.1 one-JSON-object rule).
+    if ctx.json || ctx.quiet {
+        return Ok(problems);
+    }
+    eprintln!("Environment check found problems:");
+    for p in &problems {
+        eprintln!("  - {p}");
+    }
+    if interactive {
+        print!("Continue anyway? [y/N]: ");
+        std::io::stdout().flush()?;
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        let answer = line.trim().to_ascii_lowercase();
+        if answer != "y" && answer != "yes" {
+            bail!("aborted; fix the environment above (run `foundry doctor`) or re-run to continue anyway");
+        }
+    }
+    Ok(problems)
 }

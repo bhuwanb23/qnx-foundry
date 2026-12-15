@@ -138,9 +138,9 @@ pub fn render_all(ctx: &ScaffoldContext, include_readme: bool) -> Result<Vec<Out
                 executable: bool,
                 label: &str|
      -> Result<()> {
-        let text = tera.render(tpl, &tera_ctx).with_context(|| {
-            format!(
-                "could not render template '{tpl}'; this is a foundry bug, please file an issue"
+        let text = tera.render(tpl, &tera_ctx).map_err(|e| {
+            anyhow::anyhow!(
+                "could not render template '{tpl}': {e}; this is a foundry bug, please file an issue"
             )
         })?;
         out.push(OutputFile {

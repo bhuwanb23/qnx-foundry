@@ -15,9 +15,7 @@
 
 ## The 60-second pitch
 
-https://github.com/bhuwanb23/qnx-foundry/raw/main/assets/video/launch-film.mp4
-
-<video src="https://raw.githubusercontent.com/bhuwanb23/qnx-foundry/main/assets/video/launch-film.mp4" poster="https://raw.githubusercontent.com/bhuwanb23/qnx-foundry/main/assets/video/launch-poster.jpg" controls muted playsinline width="880"></video>
+<video src="https://github.com/user-attachments/assets/08c2be41-53db-4f9e-913e-9300e6ab2ed9" poster="https://github.com/user-attachments/assets/dbe3c671-df1a-43bd-b23e-65f6d6ef68e6" controls muted playsinline width="880"></video>
 
 <sub>60 seconds · 1080p · [direct download](https://raw.githubusercontent.com/bhuwanb23/qnx-foundry/main/assets/video/launch-film.mp4) · [poster](assets/video/launch-poster.jpg)</sub>
 
@@ -54,9 +52,9 @@ exit 2
 > several host-tool failures are PATH artefacts of the shell — not a verdict on
 > Linux. On Linux/macOS, `doctor` reports what your SDP actually provides.
 
-**One caveat, stated plainly.** Scaffold generates, templates, and tests its
-files, but Phase 3 is only *done* when `qcc` compiles that output on a licensed
-SDP. Gate Q1 is still open, so scaffold is called **implemented**, not shipped.
+**One caveat, stated plainly.** Scaffold generates complete project trees, but
+Phase 3 is only *done* when `qcc` compiles that output on a licensed SDP. Gate
+Q1 is still open, so scaffold is called **implemented**, not shipped.
 `--build-test` asks for a real compile and reports the missing toolchain instead
 of pretending; nothing here claims a QNX build yet.
 
@@ -71,11 +69,11 @@ Error: foundry qemu is not implemented yet; it is built in Phase 8. See docs/pla
 
 ![QNX Foundry architecture](assets/png/06-architecture.png)
 
-A shared engine sits under every command: config resolution, the `qcc` wrapper,
-QEMU lifecycle, SSH/SCP, git, and report generation. The CLI is a thin dispatch
-layer, so `doctor`, `scaffold`, and the Phase 5 porter read the same paths and
-apply the same rules. `libqnxcompat` is deliberately separate C, with no Rust
-runtime.
+A shared engine sits under every working command: config resolution, the `qcc`
+wrapper, QEMU lifecycle, SSH/SCP, git, and report generation. The CLI is a thin
+dispatch layer; `doctor` and `scaffold` resolve the same config and paths, and
+later phases plug into the same engine instead of reinventing it. `libqnxcompat`
+is deliberately separate C, with no Rust runtime.
 
 ![Doctor output contract](assets/png/09-doctor-verdict.png)
 
