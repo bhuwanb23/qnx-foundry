@@ -1335,22 +1335,29 @@ pub async fn host_tools(host: &Host) -> Vec<CheckResult> {
 
     let name = "SSH client is available";
     let ssh_started = std::time::Instant::now();
-    let result = match host.find("ssh") {
-        Some(path) => {
-            let ok = host.version_output(&path, &["-V"]).await.is_ok();
-            if ok {
-                check(30, name, Category::HostTools, Severity::Recommended)
-                    .pass(path.display().to_string())
-            } else {
-                check(30, name, Category::HostTools, Severity::Recommended).warn(
-                    format!("{} did not answer -V", path.display()),
-                    "Deploy and remote commands need a working client.",
-                    "Reinstall OpenSSH.",
-                )
-            }
+    let ssh_found = host.find("ssh");
+    let ssh_run = match &ssh_found {
+        Some(path) => host.command_output(path, &["-V"]).await.ok(),
+        None => None,
+    };
+    let ssh_ok = ssh_run.as_ref().is_some_and(|o| o.success());
+    let ssh_text: Option<String> = if ssh_ok {
+        ssh_run.map(|o| prefer_stdout(o.stdout, o.stderr))
+    } else {
+        None
+    };
+    let result = match (&ssh_found, &ssh_text) {
+        (Some(path), Some(text)) if !first_line(text).is_empty() => {
+            check(30, name, Category::HostTools, Severity::Recommended)
+                .pass(format!("{} {}", path.display(), first_line(text)))
         }
-        None => check(30, name, Category::HostTools, Severity::Recommended).fail(
-            "ssh not found",
+        (Some(_), _) => check(30, name, Category::HostTools, Severity::Recommended).fail(
+            "ssh -V did not exit 0",
+            "ssh is on PATH but does not run.",
+            "Reinstall OpenSSH and test it by hand with ssh -V.",
+        ),
+        _ => check(30, name, Category::HostTools, Severity::Recommended).fail(
+            "SSH client not installed. Install OpenSSH: Ubuntu: sudo apt install openssh-client, macOS: included by default",
             "The qemu deploy, test and shell steps cannot run without it.",
             "Ubuntu: sudo apt install openssh-client | macOS: included by default",
         ),
@@ -1371,22 +1378,24 @@ pub async fn host_tools(host: &Host) -> Vec<CheckResult> {
     let name = "Git is installed (2.40+)";
     let git = host.find("git");
     let git_started = std::time::Instant::now();
-    let git_version = match &git {
-        Some(path) => host.version_output(path, &["--version"]).await.ok(),
+    let git_run = match &git {
+        Some(path) => host.command_output(path, &["--version"]).await.ok(),
         None => None,
     };
-    let result = match (&git, &git_version) {
-        (Some(_), Some(text)) => match super::host::parse_version(text) {
+    let git_text: Option<String> = match &git_run {
+        Some(o) if o.success() => Some(prefer_stdout(o.stdout.clone(), o.stderr.clone())),
+        _ => None,
+    };
+    let git_fail = "Git not found or version too old. Install git 2.40+: Ubuntu: sudo apt install git, macOS: brew install git";
+    let result = match (&git, &git_text, &git_run) {
+        (Some(_), Some(text), _) => match super::host::parse_version(text) {
             Some(found) if version_at_least(found, MIN_GIT) => {
                 check(32, name, Category::HostTools, Severity::Required)
                     .pass(format!("git {}", version_text(found)))
+                    .with_value(version_text(found))
             }
-            Some(found) => check(32, name, Category::HostTools, Severity::Required).fail(
-                format!(
-                    "git {} is older than {}",
-                    version_text(found),
-                    version_text(MIN_GIT)
-                ),
+            Some(_) => check(32, name, Category::HostTools, Severity::Required).fail(
+                git_fail,
                 "The patch and branch commands need a current git.",
                 "Ubuntu: sudo apt install git | macOS: brew install git",
             ),
@@ -1396,8 +1405,13 @@ pub async fn host_tools(host: &Host) -> Vec<CheckResult> {
                 "Run git --version by hand.",
             ),
         },
+        (Some(_), None, Some(_)) => check(32, name, Category::HostTools, Severity::Required).fail(
+            "git --version did not exit 0",
+            "git is on PATH but does not run.",
+            "Reinstall git and test it by hand with --version.",
+        ),
         _ => check(32, name, Category::HostTools, Severity::Required).fail(
-            "git not found",
+            git_fail,
             "Clone, branch, commit and patch generation all need git.",
             "Ubuntu: sudo apt install git | macOS: brew install git",
         ),
@@ -1407,24 +1421,26 @@ pub async fn host_tools(host: &Host) -> Vec<CheckResult> {
     let name = "CMake is available (3.21+)";
     let cmake = host.find("cmake");
     let cmake_started = std::time::Instant::now();
-    let cmake_version = match &cmake {
-        Some(path) => host.version_output(path, &["--version"]).await.ok(),
+    let cmake_run = match &cmake {
+        Some(path) => host.command_output(path, &["--version"]).await.ok(),
         None => None,
     };
-    let result = match (&cmake, &cmake_version) {
-        (Some(_), Some(text)) => match super::host::parse_version(text) {
+    let cmake_text: Option<String> = match &cmake_run {
+        Some(o) if o.success() => Some(prefer_stdout(o.stdout.clone(), o.stderr.clone())),
+        _ => None,
+    };
+    let cmake_fail = "CMake not found or version too old. Install CMake 3.21+: pip install cmake or sudo apt install cmake";
+    let result = match (&cmake, &cmake_text, &cmake_run) {
+        (Some(_), Some(text), _) => match super::host::parse_version(text) {
             Some(found) if version_at_least(found, MIN_CMAKE) => {
                 check(33, name, Category::HostTools, Severity::Recommended)
                     .pass(format!("cmake {}", version_text(found)))
+                    .with_value(version_text(found))
             }
-            Some(found) => check(33, name, Category::HostTools, Severity::Recommended).warn(
-                format!(
-                    "cmake {} is older than {}",
-                    version_text(found),
-                    version_text(MIN_CMAKE)
-                ),
+            Some(_) => check(33, name, Category::HostTools, Severity::Recommended).fail(
+                cmake_fail,
                 "CMake needs 3.21+ for reliable QNX toolchain files.",
-                "Upgrade CMake: pip install --upgrade cmake",
+                "pip install cmake or sudo apt install cmake",
             ),
             None => check(33, name, Category::HostTools, Severity::Recommended).warn(
                 "Could not parse the CMake version",
@@ -1432,10 +1448,16 @@ pub async fn host_tools(host: &Host) -> Vec<CheckResult> {
                 "Run cmake --version by hand.",
             ),
         },
-        _ => check(33, name, Category::HostTools, Severity::Recommended).warn(
-            "cmake not found",
+        (Some(_), None, Some(_)) => check(33, name, Category::HostTools, Severity::Recommended)
+            .fail(
+                "cmake --version did not exit 0",
+                "cmake is on PATH but does not run.",
+                "Reinstall CMake and test it by hand with --version.",
+            ),
+        _ => check(33, name, Category::HostTools, Severity::Recommended).fail(
+            cmake_fail,
             "Most Linux projects use CMake, so the porter cannot handle them without it.",
-            "Install CMake 3.21+: pip install cmake | sudo apt install cmake",
+            "pip install cmake or sudo apt install cmake",
         ),
     };
     out.push(result.took(cmake_started));
@@ -1452,25 +1474,30 @@ pub async fn host_tools(host: &Host) -> Vec<CheckResult> {
     });
 
     let name = "Python 3.10+ is available";
-    let python = host.find("python3").or_else(|| host.find("python"));
+    let python = host.find("python3");
     // The Windows Store alias prints a notice instead of a version.
     let store_stub = python
         .as_ref()
         .map(|path| path.to_string_lossy().contains("WindowsApps"))
         .unwrap_or(false);
     let python_started = std::time::Instant::now();
-    let python_version = match &python {
-        Some(path) => host.version_output(path, &["--version"]).await.ok(),
+    let python_run = match &python {
+        Some(path) => host.command_output(path, &["--version"]).await.ok(),
         None => None,
     };
-    let result = match (&python, &python_version) {
+    let python_text: Option<String> = match &python_run {
+        Some(o) if o.success() => Some(prefer_stdout(o.stdout.clone(), o.stderr.clone())),
+        _ => None,
+    };
+    let result = match (&python, &python_text, &python_run) {
         _ if store_stub => check(35, name, Category::HostTools, Severity::Optional).info(
             "python3 is the Microsoft Store alias, not a real Python; only helper scripts need it",
         ),
-        (Some(_), Some(text)) => match super::host::parse_version(text) {
+        (Some(_), Some(text), _) => match super::host::parse_version(text) {
             Some(found) if version_at_least(found, MIN_PYTHON) => {
                 check(35, name, Category::HostTools, Severity::Optional)
                     .pass(format!("python {}", version_text(found)))
+                    .with_value(version_text(found))
             }
             Some(found) => check(35, name, Category::HostTools, Severity::Optional).warn(
                 format!(
@@ -1487,6 +1514,11 @@ pub async fn host_tools(host: &Host) -> Vec<CheckResult> {
                 "Run python3 --version by hand.",
             ),
         },
+        (Some(_), None, Some(_)) => check(35, name, Category::HostTools, Severity::Optional).warn(
+            "python3 --version did not exit 0",
+            "python3 is on PATH but does not run; only helper scripts need it.",
+            "Run python3 --version by hand.",
+        ),
         _ => check(35, name, Category::HostTools, Severity::Optional)
             .info("python3 not found; the core tool does not need Python"),
     };

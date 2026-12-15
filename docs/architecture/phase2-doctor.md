@@ -48,11 +48,12 @@ Exit codes: `0` READY, `1` PARTIAL, `2` NOT READY. CI can gate on them.
 | 27 | `qemu-system-aarch64 --version` exits 0 (5s timeout) and version ≥ 7.0 | RECOMMENDED |
 | 28 | `/dev/kvm` exists and is readable+writable (Linux only; macOS/Windows INFO) | OPTIONAL |
 | 29 | configured image or `~/qnx.img` / `~/.qnx/images/*.img`, size ≥ 10 MB | OPTIONAL |
-| 30-31 | `ssh`, `scp` | RECOMMENDED |
-| 32 | git ≥ 2.40 | REQUIRED |
-| 33 | CMake ≥ 3.21 | RECOMMENDED |
-| 34 | `make` | RECOMMENDED |
-| 35 | Python ≥ 3.10 | OPTIONAL |
+| 30 | `ssh -V` exits 0 with output on stdout or stderr | RECOMMENDED |
+| 31 | `scp` in PATH | RECOMMENDED |
+| 32 | `git --version` exits 0 and version ≥ 2.40 | REQUIRED |
+| 33 | `cmake --version` exits 0 and version ≥ 3.21 | RECOMMENDED |
+| 34 | `make` in PATH | RECOMMENDED |
+| 35 | `python3 --version` exits 0 and version ≥ 3.10 (OPTIONAL) | OPTIONAL |
 | 36 | free disk space (5 GB pass, 2 GB fail) | RECOMMENDED |
 | 37 | total RAM | INFO |
 | 38 | QNX licence server reachable (TCP 443, 3s) | RECOMMENDED |
@@ -129,9 +130,9 @@ such as installing the SDP or QEMU, prints the exact command instead.
 
 ## Proof
 
-- `cargo test -p foundry-core doctor` — 39 tests: verdicts, skip chain,
+- `cargo test -p foundry-core doctor` — 41 tests: verdicts, skip chain,
   JSON schema, banner, fix planning, profile backup, version parsing,
-  plus dedicated suites for checks 1-6, 7-10, 11-15, 16-19, 20-25, and 26-29.
+  plus dedicated suites for checks 1-6, 7-10, 11-15, 16-19, 20-25, 26-29, and 30-35.
 - Manual run on this Windows host: 39 checks, 6s, verdict NOT_READY,
   exit 2, valid JSON.
 - CI job `doctor` on Linux: exit 2 and JSON asserted on every push.

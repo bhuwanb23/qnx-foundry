@@ -1890,6 +1890,161 @@ mod tests {
         );
     }
 
+    struct FakeToolRunner {
+        ssh_exit: i32,
+        ssh_stdout: String,
+        ssh_stderr: String,
+        git_exit: i32,
+        git_stdout: String,
+        cmake_exit: i32,
+        cmake_stdout: String,
+        python_exit: i32,
+        python_stdout: String,
+    }
+
+    #[async_trait::async_trait]
+    impl Runner for FakeToolRunner {
+        async fn run(&self, spec: &CommandSpec) -> anyhow::Result<ProcessOutput> {
+            let program = spec.program.to_string_lossy().to_lowercase();
+            let (exit, stdout, stderr) = if program.contains("ssh") {
+                (
+                    self.ssh_exit,
+                    self.ssh_stdout.clone(),
+                    self.ssh_stderr.clone(),
+                )
+            } else if program.contains("git") {
+                (self.git_exit, self.git_stdout.clone(), String::new())
+            } else if program.contains("cmake") {
+                (self.cmake_exit, self.cmake_stdout.clone(), String::new())
+            } else if program.contains("python3") {
+                (self.python_exit, self.python_stdout.clone(), String::new())
+            } else {
+                (0, String::new(), String::new())
+            };
+            Ok(ProcessOutput {
+                exit_code: Some(exit),
+                stdout,
+                stderr,
+                ..Default::default()
+            })
+        }
+    }
+
+    fn tools_host(root: &std::path::Path, tools: &[&str], runner: FakeToolRunner) -> Host {
+        let bin = root.join("bin");
+        let home = root.join("home");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        for tool in tools {
+            write_tool(&bin, tool);
+        }
+        Host {
+            os: Os::current(),
+            arch: "x86_64".into(),
+            home,
+            env: BTreeMap::new(),
+            path_dirs: vec![bin],
+            runner: Arc::new(runner),
+            image: None,
+            kvm_device: std::path::PathBuf::from("/dev/kvm"),
+            network: false,
+        }
+    }
+
+    fn good_tool_runner() -> FakeToolRunner {
+        FakeToolRunner {
+            ssh_exit: 0,
+            ssh_stdout: String::new(),
+            ssh_stderr: "OpenSSH_for_Windows_9.5".into(),
+            git_exit: 0,
+            git_stdout: "git version 2.50.1".into(),
+            cmake_exit: 0,
+            cmake_stdout: "cmake version 3.28.0".into(),
+            python_exit: 0,
+            python_stdout: "Python 3.12.4".into(),
+        }
+    }
+
+    const ALL_HOST_TOOLS: [&str; 6] = ["ssh", "scp", "git", "cmake", "make", "python3"];
+
+    #[tokio::test]
+    async fn host_tools_30_to_35_pass_on_good_machine() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = tools_host(dir.path(), &ALL_HOST_TOOLS, good_tool_runner());
+        let checks = super::checks::host_tools(&host).await;
+        assert_eq!(checks.len(), 6);
+        for id in 30..=35u32 {
+            let c = by_id(&checks, id);
+            assert_eq!(c.status, Status::Pass, "#{id} {}: {}", c.name, c.message);
+            assert_eq!(c.category, Category::HostTools);
+        }
+        // SSH writes its version to stderr; check 30 must accept that.
+        assert!(by_id(&checks, 30).message.contains("OpenSSH"));
+        assert_eq!(by_id(&checks, 32).value.as_deref(), Some("2.50.1"));
+        assert_eq!(by_id(&checks, 32).severity, Severity::Required);
+        assert_eq!(by_id(&checks, 33).value.as_deref(), Some("3.28.0"));
+        assert_eq!(by_id(&checks, 35).value.as_deref(), Some("3.12.4"));
+        assert_eq!(by_id(&checks, 35).severity, Severity::Optional);
+    }
+
+    #[tokio::test]
+    async fn host_tools_fail_paths_use_spec_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        // No tools at all.
+        let host = tools_host(dir.path(), &[], good_tool_runner());
+        let checks = super::checks::host_tools(&host).await;
+        assert_eq!(by_id(&checks, 30).status, Status::Fail);
+        assert!(by_id(&checks, 30)
+            .message
+            .contains("SSH client not installed"));
+        assert!(by_id(&checks, 30)
+            .message
+            .contains("sudo apt install openssh-client"));
+        assert_eq!(by_id(&checks, 31).status, Status::Fail);
+        assert_eq!(by_id(&checks, 32).status, Status::Fail);
+        assert!(by_id(&checks, 32)
+            .message
+            .contains("Git not found or version too old"));
+        assert!(by_id(&checks, 32).message.contains("Install git 2.40+"));
+        assert_eq!(by_id(&checks, 33).status, Status::Fail);
+        assert!(by_id(&checks, 33)
+            .message
+            .contains("CMake not found or version too old"));
+        assert_eq!(by_id(&checks, 34).status, Status::Warn);
+        assert_eq!(by_id(&checks, 35).status, Status::Info);
+
+        // Old versions and bad exit codes.
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut runner = good_tool_runner();
+        runner.git_stdout = "git version 2.30.0".into();
+        runner.cmake_stdout = "cmake version 3.10.0".into();
+        runner.cmake_exit = 1;
+        runner.python_stdout = "Python 3.9.0".into();
+        let host2 = tools_host(dir2.path(), &ALL_HOST_TOOLS, runner);
+        let checks2 = super::checks::host_tools(&host2).await;
+        assert_eq!(by_id(&checks2, 32).status, Status::Fail);
+        assert!(by_id(&checks2, 32).message.contains("version too old"));
+        assert_eq!(by_id(&checks2, 33).status, Status::Fail);
+        assert!(by_id(&checks2, 33).message.contains("did not exit 0"));
+        assert_eq!(by_id(&checks2, 35).status, Status::Warn);
+
+        // Bad ssh exit and missing scp/make only.
+        let dir3 = tempfile::tempdir().unwrap();
+        let mut runner3 = good_tool_runner();
+        runner3.ssh_exit = 1;
+        runner3.git_exit = 1;
+        let host3 = tools_host(dir3.path(), &["ssh", "git", "cmake", "python3"], runner3);
+        let checks3 = super::checks::host_tools(&host3).await;
+        assert_eq!(by_id(&checks3, 30).status, Status::Fail);
+        assert!(by_id(&checks3, 30)
+            .message
+            .contains("ssh -V did not exit 0"));
+        assert_eq!(by_id(&checks3, 31).status, Status::Fail);
+        assert_eq!(by_id(&checks3, 32).status, Status::Fail);
+        assert!(by_id(&checks3, 32).message.contains("did not exit 0"));
+        assert_eq!(by_id(&checks3, 34).status, Status::Warn);
+    }
+
     #[tokio::test]
     async fn empty_environment_is_not_ready_and_never_panics() {
         let dir = tempfile::tempdir().unwrap();
