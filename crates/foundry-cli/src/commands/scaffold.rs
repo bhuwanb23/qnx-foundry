@@ -60,7 +60,7 @@ pub struct ScaffoldArgs {
     pub with_slogger2: bool,
 
     /// app: omit slogger2 logging setup.
-    #[arg(long, action = clap::ArgAction::SetTrue, conflicts_with = "with_slogger2")]
+    #[arg(long, action = clap::ArgAction::SetTrue)]
     pub without_slogger2: bool,
 
     /// app: include POSIX signal handling boilerplate.
@@ -88,11 +88,11 @@ pub struct ScaffoldArgs {
     pub channel_name: Option<String>,
 
     /// service: include pulse handling (default: yes).
-    #[arg(long)]
+    #[arg(long, action = clap::ArgAction::SetTrue, overrides_with = "without_pulse")]
     pub with_pulse: bool,
 
     /// service: omit pulse handling.
-    #[arg(long, conflicts_with = "with_pulse")]
+    #[arg(long, action = clap::ArgAction::SetTrue)]
     pub without_pulse: bool,
 
     /// service: include periodic timer boilerplate.
@@ -174,7 +174,10 @@ fn resolve(args: &ScaffoldArgs, ctx: &CmdContext) -> Result<Plan> {
     opts.author = args.author.clone();
     opts.arch = match &args.arch {
         Some(raw) => Some(ScaffoldArch::from_str(raw).context("invalid --arch value")?),
-        None => None,
+        None => match &ctx.arch_raw {
+            Some(raw) => Some(ScaffoldArch::from_str(raw).context("invalid --arch value")?),
+            None => None,
+        },
     };
     opts.output = args.output.clone();
     opts.no_git = args.no_git;
@@ -374,13 +377,10 @@ fn print_report(
     let bin_rel = match plan.opts.resolved_build_system() {
         BuildSystem::CMake => format!("build/{}", plan.opts.project_name),
         BuildSystem::Make => {
-            let arch = plan
-                .opts
-                .arch
-                .unwrap_or(foundry_core::scaffold::ScaffoldArch::X86_64);
+            let arch = plan.opts.arch.unwrap_or_else(|| ctx.config.qnx.arch.into());
             let name = match arch {
-                foundry_core::scaffold::ScaffoldArch::Aarch64 => "aarch64",
-                _ => "x86_64",
+                ScaffoldArch::Aarch64 => "aarch64",
+                ScaffoldArch::Both | ScaffoldArch::X86_64 => "x86_64",
             };
             format!("build/{}/{}", name, plan.opts.project_name)
         }
@@ -427,9 +427,4 @@ fn prompt_name() -> Result<String> {
         bail!("project name must not be empty");
     }
     Ok(name)
-}
-
-#[allow(dead_code)]
-fn _is_terminal() -> bool {
-    std::io::stdin().is_terminal()
 }

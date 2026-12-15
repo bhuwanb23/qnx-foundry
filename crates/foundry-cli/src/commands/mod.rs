@@ -19,6 +19,8 @@ pub struct Context {
     pub quiet: bool,
     /// True when colour should be used.
     pub color: bool,
+    /// Raw `--arch` text, kept for scaffold (which also accepts `both`).
+    pub arch_raw: Option<String>,
 }
 
 /// Runs a command and returns its exit code.

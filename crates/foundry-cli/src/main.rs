@@ -75,11 +75,21 @@ async fn main() -> Result<()> {
         ..Overrides::default()
     };
     if let Some(raw) = &cli.arch {
-        match raw.parse() {
-            Ok(arch) => overrides.arch = Some(arch),
-            Err(err) => {
-                eprintln!("foundry: {err}");
-                std::process::exit(2);
+        // Scaffold accepts `both`; every other command uses one arch.
+        // Keep the raw text for scaffold and skip the config override
+        // for `both` instead of exiting before the command can run.
+        let raw_lower = raw.trim().to_ascii_lowercase();
+        if raw_lower == "both" && !matches!(&cli.command, Commands::Scaffold(_)) {
+            eprintln!("foundry: unknown architecture 'both'; use x86_64 or aarch64");
+            std::process::exit(2);
+        }
+        if raw_lower != "both" {
+            match raw.parse() {
+                Ok(arch) => overrides.arch = Some(arch),
+                Err(err) => {
+                    eprintln!("foundry: {err}");
+                    std::process::exit(2);
+                }
             }
         }
     }
@@ -115,6 +125,7 @@ async fn main() -> Result<()> {
         json,
         quiet: cli.quiet,
         color,
+        arch_raw: cli.arch.clone(),
     };
 
     let code = commands::run(&cli.command, &ctx).await?;
