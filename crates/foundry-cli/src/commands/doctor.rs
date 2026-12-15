@@ -42,7 +42,9 @@ pub async fn run(args: &DoctorArgs, ctx: &Context) -> Result<i32> {
         print!("{}", report.render(ctx.color, false));
     }
 
-    if args.fix {
+    // --fix prints human text, so it stays off in JSON mode (spec 2.13.1:
+    // one JSON object only, no other stdout text).
+    if args.fix && !ctx.json {
         offer_fixes(&report, &host, args.yes).await?;
     }
 

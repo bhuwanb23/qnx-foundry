@@ -726,8 +726,14 @@ impl Config {
             applied.push("port.run_smoke_tests".into());
         }
 
-        if let Some(raw) = env_get(env, "FOUNDRY_OUTPUT_FORMAT") {
-            self.output.format = raw.parse().with_context(|| "FOUNDRY_OUTPUT_FORMAT")?;
+        // FOUNDRY_OUTPUT is the spec name (2.13.1); FOUNDRY_OUTPUT_FORMAT
+        // is the older name. Both set the same format.
+        if let Some(raw) = env_get(env, "FOUNDRY_OUTPUT")
+            .or_else(|| env_get(env, "FOUNDRY_OUTPUT_FORMAT"))
+        {
+            self.output.format = raw
+                .parse()
+                .with_context(|| "FOUNDRY_OUTPUT")?;
             applied.push("output.format".into());
         }
         if let Some(raw) = env_get(env, "FOUNDRY_OUTPUT_COLOR") {
@@ -967,6 +973,19 @@ mod tests {
         assert_eq!(config.output.format, OutputFormat::Human);
         assert_eq!(config.output.log_level, Level::Warn);
         assert!(!config.git.auto_push);
+    }
+
+    #[test]
+    fn foundry_output_format_env_sets_json() {
+        // Spec 2.13.1: FOUNDRY_OUTPUT=json turns on JSON mode, so the
+        // resolved format must be Json (the CLI reads format from config).
+        let (config, _dir) = resolve_with(None, &[("FOUNDRY_OUTPUT_FORMAT", "json")]);
+        assert_eq!(config.output.format, OutputFormat::Json);
+        let (config, _dir) = resolve_with(None, &[("FOUNDRY_OUTPUT_FORMAT", "human")]);
+        assert_eq!(config.output.format, OutputFormat::Human);
+        // Spec 2.13.1 name as well.
+        let (config, _dir) = resolve_with(None, &[("FOUNDRY_OUTPUT", "json")]);
+        assert_eq!(config.output.format, OutputFormat::Json);
     }
 
     #[test]

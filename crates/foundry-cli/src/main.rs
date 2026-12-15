@@ -109,9 +109,10 @@ async fn main() -> Result<()> {
         std::io::stdout().is_terminal(),
     );
 
+    let json = config.output.format == OutputFormat::Json;
     let ctx = commands::Context {
         config,
-        json: matches!(overrides.format, Some(OutputFormat::Json)),
+        json,
         quiet: cli.quiet,
         color,
     };

@@ -101,22 +101,37 @@ A REQUIRED `FAIL` gives NOT_READY (for example "no SDP version file
 found"); a REQUIRED `WARN` gives PARTIAL, not READY: the tool never
 claims a broken setup is fine.
 
-## JSON and CI
+## JSON mode (spec 2.13)
 
-Schema: `tool`, `version`, `timestamp`, `verdict`, `summary`
-(`total`, `passed`, `failed`, `warned`, `skipped`), `checks[]`, and
-`environment`. Each check has `id`, `name`, `category`, `severity`,
-`status`, `message`, `duration_ms`, plus `detail` and `fix` when it
-failed or warned.
+JSON mode turns on with `--json` or with `FOUNDRY_OUTPUT=json`
+(`FOUNDRY_OUTPUT_FORMAT=json` also works). In JSON mode the only stdout
+text is one JSON object. There is no spinner, no colour, and no other
+human text. `--fix` stays off in JSON mode, because it prints human text.
+
+Schema: `tool` (`foundry-doctor`), `version`, `timestamp` (ISO-8601),
+`verdict` (`READY` / `PARTIAL` / `NOT_READY`), `summary` (`total`,
+`passed`, `failed`, `warned`, `skipped`), `checks[]`, and `environment`.
+Each check has `id`, `name`, `category` (the category name, for example
+"Environment Variables"), `severity`, `status`, `message`,
+`duration_ms`, plus `detail` and `fix` only when it failed or warned.
+
+## CI Integration
+
+Gate on the verdict. `jq -e` exits 0 only when the verdict is `READY`:
 
 ```bash
-# Gate a pipeline stage
 foundry doctor --json | jq -e '.verdict == "READY"'
+```
 
-# Gate on one check
+Gate on one check by id (check 13 compiles a C program for x86_64):
+
+```bash
 foundry doctor --json | jq -e '.checks[] | select(.id == 13) | .status == "PASS"'
+```
 
-# Read detected versions for build metadata
+Read detected versions for CI metadata:
+
+```bash
 foundry doctor --json | jq -r '.environment.qnx_sdp_version'
 ```
 

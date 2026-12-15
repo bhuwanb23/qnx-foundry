@@ -12,7 +12,7 @@ pub mod host;
 
 use std::path::Path;
 
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 
 pub use host::{Host, Os};
 
@@ -73,7 +73,7 @@ impl Status {
 }
 
 /// The nine check groups, in display order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Category {
     /// Checks 1-6.
     Environment,
@@ -93,6 +93,12 @@ pub enum Category {
     Resources,
     /// Checks 38-39.
     Network,
+}
+
+impl Serialize for Category {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
 }
 
 impl Category {
@@ -788,6 +794,7 @@ mod tests {
         assert_eq!(value["tool"], "foundry-doctor");
         assert_eq!(value["version"], "0.1.0");
         assert_eq!(value["verdict"], "NOT_READY");
+        assert_eq!(value["timestamp"], "2026-12-14T10:00:00Z");
         assert_eq!(value["summary"]["total"], 5);
         assert_eq!(value["summary"]["failed"], 1);
         assert_eq!(value["summary"]["warned"], 1);
@@ -805,6 +812,17 @@ mod tests {
             assert!(first.get(key).is_some(), "missing {key}");
         }
         assert_eq!(first["severity"], "REQUIRED");
+        // Category is the category name, not the enum variant (spec 2.13.2).
+        assert_eq!(first["category"], "Environment Variables");
+        // Schema spot values for the spec's exact example check.
+        let c13 = value["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == 11)
+            .unwrap();
+        assert_eq!(c13["detail"], "no compiler");
+        assert!(value["environment"]["host_os"].is_string());
         for key in [
             "host_os",
             "host_arch",
