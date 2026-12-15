@@ -1,0 +1,9 @@
+# Keep downloaded crates in this project folder, not on the C: drive.
+# The folder is git-ignored (see .gitignore: /.cargo-home/).
+# Note: setting CARGO_HOME here also keeps the cargo registry cache
+# and the git checkouts in this folder.
+# Rustup toolchains stay in the user profile; do not move them here,
+# or rustup would need a fresh full download of the toolchain.
+
+[env]
+CARGO_HOME = { value = ".cargo-home", relative = true }

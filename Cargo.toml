@@ -23,8 +23,10 @@ repository = "https://github.com/bhuwanb23/qnx-foundry"
 # Deliberately NOT added yet, with reasons (see docs/dev-environment.md):
 #   git2      - needs libgit2 headers; git CLI is used instead (same API shape)
 #   tree-sitter (+ c/cpp grammars) - needs a host C compiler; Phase 5
-#   ratatui, crossterm, tera, reqwest, indicatif, owo-colors - their phases
+#   ratatui, crossterm, reqwest, indicatif, owo-colors - their phases
 #   assert_cmd, predicates - add with the CLI integration tests that use them
+#
+# tera is added in Phase 3 (scaffold template engine, spec 3.1.5).
 [workspace.dependencies]
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
@@ -49,6 +51,7 @@ pulldown-cmark = { version = "0.12", default-features = false, features = ["html
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["json"] }
 tempfile = "3"
+tera = "1"
 
 [profile.release]
 lto = true
