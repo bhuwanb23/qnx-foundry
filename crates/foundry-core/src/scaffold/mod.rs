@@ -272,7 +272,12 @@ impl ScaffoldOptions {
     /// Build system after the template default is applied.
     pub fn resolved_build_system(&self) -> BuildSystem {
         self.build_system.unwrap_or(match self.kind {
-            TemplateKind::Port => match self.upstream_build_system.as_deref() {
+            TemplateKind::Port => match self
+                .upstream_build_system
+                .as_deref()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref()
+            {
                 Some("make") => BuildSystem::Make,
                 _ => BuildSystem::CMake,
             },
@@ -488,7 +493,11 @@ impl ScaffoldContext {
             with_timer: opts.with_timer,
             pulse_codes,
             source_url: opts.source_url.clone().unwrap_or_default(),
-            upstream_build_system: opts.upstream_build_system.clone().unwrap_or_default(),
+            upstream_build_system: opts
+                .upstream_build_system
+                .clone()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .unwrap_or_default(),
             porting_notes_placeholder: "TODO: record porting decisions for this section."
                 .to_string(),
         })
@@ -612,6 +621,19 @@ fn scaffold_command(opts: &ScaffoldOptions, arch: ScaffoldArch) -> String {
     }
     if opts.no_readme {
         cmd.push_str(" --no-readme");
+    }
+    if opts.kind == TemplateKind::Port {
+        if let Some(url) = &opts.source_url {
+            if !url.trim().is_empty() {
+                cmd.push_str(&format!(" --source-url {url}"));
+            }
+        }
+        if let Some(system) = &opts.upstream_build_system {
+            let system = system.trim().to_ascii_lowercase();
+            if !system.is_empty() {
+                cmd.push_str(&format!(" --upstream-build-system {system}"));
+            }
+        }
     }
     cmd
 }
@@ -1051,6 +1073,31 @@ mod tests {
         assert_eq!(opts.resolved_build_system(), BuildSystem::Make);
         opts.upstream_build_system = Some("autotools".to_string());
         assert_eq!(opts.resolved_build_system(), BuildSystem::CMake);
+        // Upstream value is normalized (trimmed/lowercase) in the context.
+        let mut opts2 = ScaffoldOptions::new(TemplateKind::Port, "legacy");
+        opts2.upstream_build_system = Some(" MAKE ".to_string());
+        opts2.source_url = Some("https://example.invalid/legacy.git".to_string());
+        assert_eq!(opts2.resolved_build_system(), BuildSystem::Make);
+        let ctx2 = ScaffoldContext::build(
+            &opts2,
+            &default_config(),
+            &Detection::default(),
+            "2026-12-15",
+        )
+        .unwrap();
+        assert_eq!(ctx2.upstream_build_system, "make");
+        assert!(
+            ctx2.foundry_scaffold_command
+                .contains("--upstream-build-system make"),
+            "{}",
+            ctx2.foundry_scaffold_command
+        );
+        assert!(
+            ctx2.foundry_scaffold_command
+                .contains("--source-url https://example.invalid/legacy.git"),
+            "{}",
+            ctx2.foundry_scaffold_command
+        );
         let bad = ScaffoldOptions::new(TemplateKind::App, "int");
         let err =
             ScaffoldContext::build(&bad, &default_config(), &Detection::default(), "2026-12-15")
@@ -1192,7 +1239,7 @@ mod tests {
         assert!(err.to_string().contains("'ninja'"), "{err}");
         // Valid kind-specific inputs still build.
         let mut opts = ScaffoldOptions::new(TemplateKind::Port, "legacy");
-        opts.upstream_build_system = Some("meson".to_string());
+        opts.upstream_build_system = Some("MESON".to_string());
         assert!(ScaffoldContext::build(
             &opts,
             &default_config(),

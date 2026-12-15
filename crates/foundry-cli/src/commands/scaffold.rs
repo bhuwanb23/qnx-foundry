@@ -271,6 +271,12 @@ fn init_git(root: &Path, written: &[PathBuf], ctx: &CmdContext) -> Result<String
 /// Optional compile check (spec 3.8.2). Reports only; never fails the
 /// scaffold, and cleans the build directory afterwards.
 fn run_build_test(root: &Path, opts: &ScaffoldOptions, sctx: &ScaffoldContext) -> String {
+    // A port scaffold has no upstream tree yet (the user copies it in
+    // later), so there is nothing to compile. Say so instead of
+    // configuring an empty wrapper and reporting nonsense.
+    if opts.kind == TemplateKind::Port && !root.join("upstream").exists() {
+        return "skipped: port scaffold has no upstream/ tree yet".to_string();
+    }
     let runner = SystemRunner::new();
     futures_block(runner, root, opts, sctx)
 }
@@ -400,6 +406,15 @@ fn print_report(
             format!("build/{name}/{binary}")
         }
     };
+    if plan.opts.kind == TemplateKind::Port {
+        // A port builds the user's upstream tree, not a generated
+        // binary. Point at the workbook and the qemu script instead.
+        println!("  2. copy your upstream tree into upstream/ and follow PORTING.md");
+        println!("  3. QNX_IMAGE=~/images/qnx800.qcow2 ./scripts/qemu-build-and-test.sh");
+        println!();
+        println!("Help: `foundry doctor` checks your QNX setup; see docs/plan/phase_3.md.");
+        return;
+    }
     match plan.opts.resolved_build_system() {
         BuildSystem::CMake => println!(
             "  2. cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-qnx.cmake && cmake --build build"

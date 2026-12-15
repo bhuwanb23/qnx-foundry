@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 
 use super::{BuildSystem, ScaffoldContext, TemplateKind};
 
@@ -48,6 +48,29 @@ const RESMGR_META: &str = include_str!("../../../../templates/resmgr/foundry-sca
 const RESMGR_ATTR_H: &str = include_str!("../../../../templates/resmgr/src-attr.h");
 const RESMGR_ATTR_C: &str = include_str!("../../../../templates/resmgr/src-attr.c");
 
+const SERVICE_MAIN: &str = include_str!("../../../../templates/service/src-main.c");
+const SERVICE_CLIENT: &str = include_str!("../../../../templates/service/client-main.c");
+const SERVICE_SNIPPET: &str = include_str!("../../../../templates/service/buildfile-snippet.txt");
+const SERVICE_CMAKE: &str = include_str!("../../../../templates/service/CMakeLists.txt");
+const SERVICE_TOOLCHAIN: &str = include_str!("../../../../templates/service/toolchain-qnx.cmake");
+const SERVICE_MAKEFILE: &str = include_str!("../../../../templates/service/Makefile");
+const SERVICE_README: &str = include_str!("../../../../templates/service/README.md");
+const SERVICE_META: &str = include_str!("../../../../templates/service/foundry-scaffold.txt");
+
+const PORT_TOOLCHAIN: &str = include_str!("../../../../templates/port/toolchain-qnx.cmake");
+const PORT_PORTING: &str = include_str!("../../../../templates/port/PORTING.md");
+const PORT_CMAKE: &str = include_str!("../../../../templates/port/CMakeLists.txt");
+const PORT_MAKEFILE: &str = include_str!("../../../../templates/port/Makefile");
+const PORT_MAKE_VARS: &str = include_str!("../../../../templates/port/qnx-vars.mk");
+const PORT_CONFIGURE_QNX: &str = include_str!("../../../../templates/port/configure-qnx.sh");
+const PORT_QNX_ENV: &str = include_str!("../../../../templates/port/qnx-env.sh");
+const PORT_MESON_CROSS: &str = include_str!("../../../../templates/port/meson-cross.ini");
+const PORT_MESON_SETUP: &str = include_str!("../../../../templates/port/meson-setup-qnx.sh");
+const PORT_QEMU_BUILD_TEST: &str =
+    include_str!("../../../../templates/port/qemu-build-and-test.sh");
+const PORT_README: &str = include_str!("../../../../templates/port/README.md");
+const PORT_META: &str = include_str!("../../../../templates/port/foundry-scaffold.txt");
+
 /// Builds a Tera instance with common + family templates registered.
 fn build_tera(ctx: &ScaffoldContext) -> Result<tera::Tera> {
     let mut tera = tera::Tera::default();
@@ -73,11 +96,30 @@ fn build_tera(ctx: &ScaffoldContext) -> Result<tera::Tera> {
             tera.add_raw_template("resmgr/src/attr.h", RESMGR_ATTR_H)?;
             tera.add_raw_template("resmgr/src/attr.c", RESMGR_ATTR_C)?;
         }
-        // service/port templates land in their own sub-phases;
-        // the engine refuses them instead of generating half projects.
-        other => bail!(
-            "template '{other}' is not implemented yet; it lands in a later Phase 3 sub-phase. The 'app' and 'resmgr' templates work today"
-        ),
+        TemplateKind::Service => {
+            tera.add_raw_template("service/src/main.c", SERVICE_MAIN)?;
+            tera.add_raw_template("service/client/main.c", SERVICE_CLIENT)?;
+            tera.add_raw_template("service/buildfile-snippet.txt", SERVICE_SNIPPET)?;
+            tera.add_raw_template("service/CMakeLists.txt", SERVICE_CMAKE)?;
+            tera.add_raw_template("service/cmake/toolchain-qnx.cmake", SERVICE_TOOLCHAIN)?;
+            tera.add_raw_template("service/Makefile", SERVICE_MAKEFILE)?;
+            tera.add_raw_template("service/README.md", SERVICE_README)?;
+            tera.add_raw_template("service/foundry-scaffold.txt", SERVICE_META)?;
+        }
+        TemplateKind::Port => {
+            tera.add_raw_template("port/PORTING.md", PORT_PORTING)?;
+            tera.add_raw_template("port/cmake/toolchain-qnx.cmake", PORT_TOOLCHAIN)?;
+            tera.add_raw_template("port/CMakeLists.txt", PORT_CMAKE)?;
+            tera.add_raw_template("port/Makefile", PORT_MAKEFILE)?;
+            tera.add_raw_template("port/make/qnx-vars.mk", PORT_MAKE_VARS)?;
+            tera.add_raw_template("port/scripts/configure-qnx.sh", PORT_CONFIGURE_QNX)?;
+            tera.add_raw_template("port/scripts/qnx-env.sh", PORT_QNX_ENV)?;
+            tera.add_raw_template("port/meson/cross-qnx.ini", PORT_MESON_CROSS)?;
+            tera.add_raw_template("port/scripts/meson-setup-qnx.sh", PORT_MESON_SETUP)?;
+            tera.add_raw_template("port/scripts/qemu-build-and-test.sh", PORT_QEMU_BUILD_TEST)?;
+            tera.add_raw_template("port/README.md", PORT_README)?;
+            tera.add_raw_template("port/foundry-scaffold.txt", PORT_META)?;
+        }
     }
     Ok(tera)
 }
@@ -112,57 +154,213 @@ pub fn render_all(ctx: &ScaffoldContext, include_readme: bool) -> Result<Vec<Out
 
     match ctx.kind {
         TemplateKind::App => {
-            push(&mut out, "app/src/main.c", "src/main.c", false, "Main source (QNX app with slogger2)")?;
-        }
-        TemplateKind::Resmgr => {
-            push(&mut out, "resmgr/src/main.c", "src/main.c", false, "Main source (QNX resmgr)")?;
-        }
-        other => bail!(
-            "template '{other}' is not implemented yet; it lands in a later Phase 3 sub-phase. The 'app' and 'resmgr' templates work today"
-        ),
-    }
-    match ctx.build_system {
-        BuildSystem::CMake => {
-            let (cmake_tpl, toolchain_tpl, readme_prefix) = match ctx.kind {
-                TemplateKind::App => ("app/CMakeLists.txt", "app/cmake/toolchain-qnx.cmake", "app"),
-                TemplateKind::Resmgr => ("resmgr/CMakeLists.txt", "resmgr/cmake/toolchain-qnx.cmake", "resmgr"),
-                other => bail!(
-                    "template '{other}' is not implemented yet; it lands in a later Phase 3 sub-phase. The 'app' and 'resmgr' templates work today"
-                ),
-            };
-            let _ = readme_prefix;
             push(
                 &mut out,
-                cmake_tpl,
-                "CMakeLists.txt",
+                "app/src/main.c",
+                "src/main.c",
                 false,
-                "CMake build configuration",
+                "Main source (QNX app with slogger2)",
+            )?;
+        }
+        TemplateKind::Resmgr => {
+            push(
+                &mut out,
+                "resmgr/src/main.c",
+                "src/main.c",
+                false,
+                "Main source (QNX resmgr)",
+            )?;
+        }
+        TemplateKind::Service => {
+            push(
+                &mut out,
+                "service/src/main.c",
+                "src/main.c",
+                false,
+                "Main source (QNX service)",
             )?;
             push(
                 &mut out,
-                toolchain_tpl,
+                "service/client/main.c",
+                "client/main.c",
+                false,
+                "Client example (name_open/MsgSend)",
+            )?;
+            push(
+                &mut out,
+                "service/buildfile-snippet.txt",
+                "buildfile-snippet.txt",
+                false,
+                "Buildfile autostart snippet",
+            )?;
+        }
+        TemplateKind::Port => {
+            push(
+                &mut out,
+                "port/PORTING.md",
+                "PORTING.md",
+                false,
+                "Porting workbook (checklist, known issues, API table)",
+            )?;
+            push(
+                &mut out,
+                "port/cmake/toolchain-qnx.cmake",
                 "cmake/toolchain-qnx.cmake",
                 false,
                 "QNX CMake toolchain file",
             )?;
+            push(
+                &mut out,
+                "port/scripts/qemu-build-and-test.sh",
+                "scripts/qemu-build-and-test.sh",
+                true,
+                "QEMU build-and-test script",
+            )?;
+        }
+    }
+    match ctx.build_system {
+        BuildSystem::CMake => {
+            if ctx.kind == TemplateKind::Port {
+                // Port always renders its toolchain in the Port arm
+                // above; here we only add the CMake wrapper. The
+                // wrapper is keyed to the *upstream* build system:
+                // cmake (or unknown) gets it, autotools/meson/make
+                // get their own files below instead.
+                if ctx.upstream_build_system.is_empty() || ctx.upstream_build_system == "cmake" {
+                    push(
+                        &mut out,
+                        "port/CMakeLists.txt",
+                        "CMakeLists.txt",
+                        false,
+                        "CMake wrapper for the upstream tree",
+                    )?;
+                }
+            } else {
+                let (cmake_tpl, toolchain_tpl, readme_prefix) = match ctx.kind {
+                    TemplateKind::App => {
+                        ("app/CMakeLists.txt", "app/cmake/toolchain-qnx.cmake", "app")
+                    }
+                    TemplateKind::Resmgr => (
+                        "resmgr/CMakeLists.txt",
+                        "resmgr/cmake/toolchain-qnx.cmake",
+                        "resmgr",
+                    ),
+                    TemplateKind::Service => (
+                        "service/CMakeLists.txt",
+                        "service/cmake/toolchain-qnx.cmake",
+                        "service",
+                    ),
+                    TemplateKind::Port => (
+                        "port/CMakeLists.txt",
+                        "port/cmake/toolchain-qnx.cmake",
+                        "port",
+                    ),
+                };
+                let _ = readme_prefix;
+                push(
+                    &mut out,
+                    cmake_tpl,
+                    "CMakeLists.txt",
+                    false,
+                    "CMake build configuration",
+                )?;
+                push(
+                    &mut out,
+                    toolchain_tpl,
+                    "cmake/toolchain-qnx.cmake",
+                    false,
+                    "QNX CMake toolchain file",
+                )?;
+            }
         }
         BuildSystem::Make => {
-            let makefile_tpl = match ctx.kind {
-                TemplateKind::App => "app/Makefile",
-                TemplateKind::Resmgr => "resmgr/Makefile",
-                other => bail!(
-                    "template '{other}' is not implemented yet; it lands in a later Phase 3 sub-phase. The 'app' and 'resmgr' templates work today"
-                ),
-            };
-            push(&mut out, makefile_tpl, "Makefile", false, "Makefile (qcc)")?;
+            if ctx.kind == TemplateKind::Port {
+                push(
+                    &mut out,
+                    "port/Makefile",
+                    "Makefile",
+                    false,
+                    "Makefile wrapper (delegates to upstream/)",
+                )?;
+            } else {
+                let makefile_tpl = match ctx.kind {
+                    TemplateKind::App => "app/Makefile",
+                    TemplateKind::Resmgr => "resmgr/Makefile",
+                    TemplateKind::Service => "service/Makefile",
+                    TemplateKind::Port => "port/Makefile",
+                };
+                push(&mut out, makefile_tpl, "Makefile", false, "Makefile (qcc)")?;
+            }
+        }
+    }
+    if ctx.kind == TemplateKind::Port {
+        // Upstream-keyed integration files (spec 3.7.2). The
+        // toolchain, PORTING.md and qemu-build-and-test.sh already
+        // rendered above for every port.
+        match ctx.upstream_build_system.as_str() {
+            "autotools" => {
+                push(
+                    &mut out,
+                    "port/scripts/configure-qnx.sh",
+                    "scripts/configure-qnx.sh",
+                    true,
+                    "Autotools cross-configure script",
+                )?;
+                push(
+                    &mut out,
+                    "port/scripts/qnx-env.sh",
+                    "scripts/qnx-env.sh",
+                    false,
+                    "QNX environment script",
+                )?;
+            }
+            "meson" => {
+                push(
+                    &mut out,
+                    "port/meson/cross-qnx.ini",
+                    "meson/cross-qnx.ini",
+                    false,
+                    "Meson cross file for QNX",
+                )?;
+                push(
+                    &mut out,
+                    "port/scripts/meson-setup-qnx.sh",
+                    "scripts/meson-setup-qnx.sh",
+                    true,
+                    "Meson setup script",
+                )?;
+                push(
+                    &mut out,
+                    "port/scripts/qnx-env.sh",
+                    "scripts/qnx-env.sh",
+                    false,
+                    "QNX environment script",
+                )?;
+            }
+            "make" => {
+                push(
+                    &mut out,
+                    "port/make/qnx-vars.mk",
+                    "make/qnx-vars.mk",
+                    false,
+                    "Make variable overrides (CC/CXX/AR/STRIP)",
+                )?;
+                push(
+                    &mut out,
+                    "port/scripts/qnx-env.sh",
+                    "scripts/qnx-env.sh",
+                    false,
+                    "QNX environment script",
+                )?;
+            }
+            _ => {}
         }
     }
     let meta_tpl = match ctx.kind {
         TemplateKind::App => "app/foundry-scaffold.txt",
         TemplateKind::Resmgr => "resmgr/foundry-scaffold.txt",
-        other => bail!(
-            "template '{other}' is not implemented yet; it lands in a later Phase 3 sub-phase. The 'app' and 'resmgr' templates work today"
-        ),
+        TemplateKind::Service => "service/foundry-scaffold.txt",
+        TemplateKind::Port => "port/foundry-scaffold.txt",
     };
     if ctx.kind == TemplateKind::Resmgr && ctx.with_attr {
         push(
@@ -213,9 +411,8 @@ pub fn render_all(ctx: &ScaffoldContext, include_readme: bool) -> Result<Vec<Out
         let readme_tpl = match ctx.kind {
             TemplateKind::App => "app/README.md",
             TemplateKind::Resmgr => "resmgr/README.md",
-            other => bail!(
-                "template '{other}' is not implemented yet; it lands in a later Phase 3 sub-phase. The 'app' and 'resmgr' templates work today"
-            ),
+            TemplateKind::Service => "service/README.md",
+            TemplateKind::Port => "port/README.md",
         };
         push(
             &mut out,
@@ -398,8 +595,8 @@ mod tests {
     }
 
     #[test]
-    fn unimplemented_kind_fails_before_writing() {
-        let opts = ScaffoldOptions::new(TemplateKind::Service, "svctest");
+    fn port_defaults_render_every_file() {
+        let opts = ScaffoldOptions::new(TemplateKind::Port, "porttest");
         let ctx = ScaffoldContext::build(
             &opts,
             &crate::config::Config::default(),
@@ -407,8 +604,109 @@ mod tests {
             "2026-12-15",
         )
         .unwrap();
-        let err = render_all(&ctx, true).unwrap_err();
-        assert!(err.to_string().contains("not implemented yet"), "{err}");
+        let files = render_all(&ctx, true).unwrap();
+        let rels = rels_of(&files);
+        for want in [
+            "PORTING.md",
+            "cmake/toolchain-qnx.cmake",
+            "CMakeLists.txt",
+            "scripts/qemu-build-and-test.sh",
+            ".foundry-scaffold.txt",
+            ".gitignore",
+            "scripts/qemu-boot.sh",
+            "scripts/qemu-stop.sh",
+            "README.md",
+        ] {
+            assert!(rels.iter().any(|r| r == want), "missing {want} in {rels:?}");
+        }
+        assert!(!rels.iter().any(|r| r.contains("configure-qnx")
+            || r.contains("cross-qnx")
+            || r.contains("qnx-vars")));
+        let porting = file_text(&files, "PORTING.md");
+        assert!(porting.text.contains("porttest"), "name in workbook");
+        assert!(
+            porting.text.contains("Upstream build system not recorded"),
+            "unknown upstream section"
+        );
+        assert!(!porting.text.contains("{{"), "no raw tera in PORTING.md");
+        let toolchain = file_text(&files, "cmake/toolchain-qnx.cmake");
+        assert!(
+            toolchain.text.contains("CMAKE_SYSTEM_NAME QNX"),
+            "toolchain names QNX"
+        );
+        assert!(!toolchain.text.contains("{{"), "no raw tera in toolchain");
+        let qemu = file_text(&files, "scripts/qemu-build-and-test.sh");
+        assert!(qemu.executable, "qemu script executable");
+        assert!(!qemu.text.contains("{{"), "no raw tera in qemu script");
+        let meta = file_text(&files, ".foundry-scaffold.txt");
+        assert!(meta.text.contains("template=port"), "meta names port");
+    }
+
+    #[test]
+    fn port_upstream_files_match_upstream_system() {
+        for (system, want, not_want) in [
+            ("cmake", "CMakeLists.txt", "configure-qnx.sh"),
+            ("autotools", "scripts/configure-qnx.sh", "CMakeLists.txt"),
+            ("meson", "meson/cross-qnx.ini", "CMakeLists.txt"),
+            ("make", "make/qnx-vars.mk", "CMakeLists.txt"),
+        ] {
+            let mut opts = ScaffoldOptions::new(TemplateKind::Port, "porttest");
+            opts.upstream_build_system = Some(system.to_string());
+            opts.source_url = Some("https://example.com/up.git".to_string());
+            let ctx = ScaffoldContext::build(
+                &opts,
+                &crate::config::Config::default(),
+                &Detection::default(),
+                "2026-12-15",
+            )
+            .unwrap();
+            let files = render_all(&ctx, true).unwrap();
+            let rels = rels_of(&files);
+            assert!(
+                rels.iter().any(|r| r == want),
+                "{system}: missing {want} in {rels:?}"
+            );
+            assert!(
+                !rels.iter().any(|r| r.contains(not_want)),
+                "{system}: unexpected {not_want} in {rels:?}"
+            );
+            let porting = file_text(&files, "PORTING.md");
+            assert!(
+                porting.text.contains("https://example.com/up.git"),
+                "{system}: source url in workbook"
+            );
+            assert!(
+                porting.text.contains(system),
+                "{system}: system named in workbook"
+            );
+            for f in &files {
+                assert!(
+                    !f.text.contains("{{"),
+                    "raw tera in {} ({system})",
+                    f.rel.display()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn port_make_upstream_gets_wrapper_makefile() {
+        let mut opts = ScaffoldOptions::new(TemplateKind::Port, "porttest");
+        opts.upstream_build_system = Some("make".to_string());
+        let ctx = ScaffoldContext::build(
+            &opts,
+            &crate::config::Config::default(),
+            &Detection::default(),
+            "2026-12-15",
+        )
+        .unwrap();
+        assert_eq!(ctx.build_system, BuildSystem::Make);
+        let files = render_all(&ctx, true).unwrap();
+        let rels = rels_of(&files);
+        assert!(rels.iter().any(|r| r == "Makefile"), "{rels:?}");
+        assert!(rels.iter().any(|r| r == "make/qnx-vars.mk"), "{rels:?}");
+        let makefile = file_text(&files, "Makefile");
+        assert!(makefile.text.contains("upstream"), "wrapper delegates");
     }
 
     #[test]
@@ -521,6 +819,158 @@ mod tests {
         assert!(
             cmake.text.contains("mydriver_attr.c"),
             "cmake lists attr source"
+        );
+    }
+
+    fn service_ctx(name: &str) -> ScaffoldContext {
+        let opts = ScaffoldOptions::new(TemplateKind::Service, name);
+        ScaffoldContext::build(
+            &opts,
+            &crate::config::Config::default(),
+            &Detection::default(),
+            "2026-12-15",
+        )
+        .unwrap()
+    }
+
+    fn rels_of(files: &[OutputFile]) -> Vec<String> {
+        files
+            .iter()
+            .map(|f| f.rel.to_string_lossy().replace('\\', "/"))
+            .collect()
+    }
+
+    fn file_text<'a>(files: &'a [OutputFile], rel: &str) -> &'a OutputFile {
+        files
+            .iter()
+            .find(|f| f.rel.to_string_lossy().replace('\\', "/") == rel)
+            .unwrap_or_else(|| panic!("missing {rel}"))
+    }
+
+    #[test]
+    fn service_defaults_render_every_file() {
+        let ctx = service_ctx("demosvc");
+        let files = render_all(&ctx, true).unwrap();
+        let rels = rels_of(&files);
+        for want in [
+            "src/main.c",
+            "client/main.c",
+            "buildfile-snippet.txt",
+            "CMakeLists.txt",
+            "cmake/toolchain-qnx.cmake",
+            ".foundry-scaffold.txt",
+            ".gitignore",
+            "scripts/qemu-boot.sh",
+            "scripts/qemu-stop.sh",
+            "README.md",
+        ] {
+            assert!(rels.iter().any(|r| r == want), "missing {want} in {rels:?}");
+        }
+        let main = file_text(&files, "src/main.c");
+        assert!(main.text.contains("name_attach"), "attach present");
+        assert!(main.text.contains("MsgReceive"), "receive present");
+        assert!(
+            main.text.find("name_attach(NULL").unwrap()
+                < main.text.find("MsgReceive(chid").unwrap(),
+            "attach must come before receive"
+        );
+        assert!(main.text.contains("ENOSYS"), "unknown type replies ENOSYS");
+        assert!(main.text.contains("demosvc"), "channel name substituted");
+        assert!(!main.text.contains("{{"), "no raw tera left in main");
+        assert!(!main.text.contains("timer_create"), "no timer by default");
+        let client = file_text(&files, "client/main.c");
+        assert!(client.text.contains("name_open"), "client opens by name");
+        assert!(client.text.contains("MsgSend"), "client sends messages");
+        assert!(client.text.contains("name_close"), "client closes");
+        assert!(!client.text.contains("{{"), "no raw tera left in client");
+        let cmake = file_text(&files, "CMakeLists.txt");
+        assert!(cmake.text.contains("demosvc_client"), "cmake builds client");
+        let snippet = file_text(&files, "buildfile-snippet.txt");
+        assert!(snippet.text.contains("demosvc"), "snippet names service");
+        assert!(!snippet.text.contains("{{"), "no raw tera left in snippet");
+    }
+
+    #[test]
+    fn service_with_timer_adds_timer_block() {
+        let mut opts = ScaffoldOptions::new(TemplateKind::Service, "demosvc");
+        opts.with_timer = true;
+        let ctx = ScaffoldContext::build(
+            &opts,
+            &crate::config::Config::default(),
+            &Detection::default(),
+            "2026-12-15",
+        )
+        .unwrap();
+        let files = render_all(&ctx, true).unwrap();
+        let main = file_text(&files, "src/main.c");
+        assert!(main.text.contains("timer_create"), "timer setup present");
+        assert!(main.text.contains("timer_settime"), "timer arm present");
+        assert!(
+            main.text.contains("_PULSE_TIMER"),
+            "timer pulse code present"
+        );
+        assert!(!main.text.contains("{{"), "no raw tera left");
+    }
+
+    #[test]
+    fn service_without_pulse_removes_pulse_handlers() {
+        let mut opts = ScaffoldOptions::new(TemplateKind::Service, "demosvc");
+        opts.with_pulse = false;
+        let ctx = ScaffoldContext::build(
+            &opts,
+            &crate::config::Config::default(),
+            &Detection::default(),
+            "2026-12-15",
+        )
+        .unwrap();
+        let files = render_all(&ctx, true).unwrap();
+        let main = file_text(&files, "src/main.c");
+        assert!(!main.text.contains("handle_user_pulse"), "user pulse gone");
+        assert!(!main.text.contains("_PULSE_USER"), "user pulse code gone");
+        assert!(main.text.contains("name_attach"), "messages still work");
+        assert!(!main.text.contains("{{"), "no raw tera left");
+    }
+
+    #[test]
+    fn service_timer_without_pulse_still_renders_timer() {
+        let mut opts = ScaffoldOptions::new(TemplateKind::Service, "demosvc");
+        opts.with_pulse = false;
+        opts.with_timer = true;
+        let ctx = ScaffoldContext::build(
+            &opts,
+            &crate::config::Config::default(),
+            &Detection::default(),
+            "2026-12-15",
+        )
+        .unwrap();
+        let files = render_all(&ctx, true).unwrap();
+        let main = file_text(&files, "src/main.c");
+        assert!(main.text.contains("_PULSE_TIMER"), "timer code kept");
+        assert!(
+            main.text.contains("handle_timer_pulse"),
+            "timer handler kept"
+        );
+        assert!(!main.text.contains("{{"), "no raw tera left");
+    }
+
+    #[test]
+    fn service_custom_channel_name_is_substituted() {
+        let mut opts = ScaffoldOptions::new(TemplateKind::Service, "demosvc");
+        opts.channel_name = Some("custom-chan".to_string());
+        let ctx = ScaffoldContext::build(
+            &opts,
+            &crate::config::Config::default(),
+            &Detection::default(),
+            "2026-12-15",
+        )
+        .unwrap();
+        let files = render_all(&ctx, true).unwrap();
+        let main = file_text(&files, "src/main.c");
+        assert!(main.text.contains("custom-chan"), "main uses channel name");
+        let client = file_text(&files, "client/main.c");
+        assert!(
+            client.text.contains("custom-chan"),
+            "client uses channel name"
         );
     }
 }
