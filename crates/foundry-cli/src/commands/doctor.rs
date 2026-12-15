@@ -43,8 +43,8 @@ pub async fn run(args: &DoctorArgs, ctx: &Context) -> Result<i32> {
     }
 
     // --fix prints human text, so it stays off in JSON mode (spec 2.13.1:
-    // one JSON object only, no other stdout text).
-    if args.fix && !ctx.json {
+    // one JSON object only, no other stdout text) and in quiet mode.
+    if args.fix && !ctx.json && !ctx.quiet {
         offer_fixes(&report, &host, args.yes).await?;
     }
 

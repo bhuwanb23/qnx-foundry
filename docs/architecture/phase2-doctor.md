@@ -144,8 +144,12 @@ the documented "expected failure" mode.
 
 Automatable today: add `$QNX_HOST/usr/bin` to the shell profile (with a
 `.foundry-backup` copy), `rustup target add`, `rustup component add`.
-The plan prints first and asks unless `--yes` is given. Everything else,
-such as installing the SDP or QEMU, prints the exact command instead.
+The plan prints first and asks unless `--yes` is given. The fish profile
+(`~/.config/fish/config.fish`) gets fish syntax,
+`set -gx PATH <dir> $PATH`, not bash `export PATH=...`. `--fix` stays off
+in JSON mode and in quiet mode, so it never changes a machine silently.
+Everything else, such as installing the SDP or QEMU, prints the exact
+command instead.
 
 ## Deviations from the spec
 
@@ -167,11 +171,31 @@ such as installing the SDP or QEMU, prints the exact command instead.
 
 ## Proof
 
-- `cargo test -p foundry-core doctor` — 49 tests: verdicts, skip chain,
+- `cargo test -p foundry-core doctor` — 49 tests on Windows (50th is the
+  unix-only fish `--fix` test): verdicts, skip chain,
   JSON schema, banner, fix planning, profile backup, version parsing,
   spec 2.12 skip map and line colours, spec 2.14 banner box, OPTIONAL
   verdict rule, plus dedicated suites for checks
   1-6, 7-10, 11-15, 16-19, 20-25, 26-29, 30-35, 36-37, and 38-39.
+- `cargo test --workspace` — 186 passed, 1 ignored.
 - Manual run on this Windows host: 39 checks, 6s, verdict NOT_READY,
-  exit 2, valid JSON.
+  exit 2, valid JSON. `--fix` smoke with a fake QNX_HOST printed the plan
+  and `Nothing was changed.` on answer `n`; no backup file was created.
 - CI job `doctor` on Linux: exit 2 and JSON asserted on every push.
+
+### Phase 2.16 Definition of Done — status
+
+Proven locally (Windows host, fake/mock tests): all 39 checks with pass
+and fail paths; skip logic (check 1 fail skips 15 dependents); parallel
+run under 10s; spinner and colours; detail section only on FAIL/WARN;
+all three verdict banners; valid JSON with schema test; exit codes 0/1/2;
+CI doctor job; no-network skip and 3s timeout; no-QNX graceful run;
+`--fix` prompt, decline, backup, and fish syntax (unit test).
+
+Not proven locally: a machine with real SDP 8.0 where all 39 pass; the
+three `jq` patterns (`jq` is not installed here; CI validates JSON with
+Python); macOS `sysctl` and Linux `/proc/meminfo` real paths.
+
+## Phase 3 next
+
+Phase 2 done. Move to Phase 3 (`foundry scaffold`).

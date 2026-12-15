@@ -146,7 +146,12 @@ pub fn add_path_to_profile(dir: &Path, home: &Path) -> Result<String> {
         );
     }
     let profile = shell_profile(home);
-    let line = format!("export PATH={}:$PATH", dir.display());
+    let is_fish = profile.ends_with("config.fish");
+    let line = if is_fish {
+        format!("set -gx PATH {} $PATH", dir.display())
+    } else {
+        format!("export PATH={}:$PATH", dir.display())
+    };
 
     let existing = std::fs::read_to_string(&profile).unwrap_or_default();
     if existing.lines().any(|row| row.trim() == line) {
@@ -237,6 +242,31 @@ mod tests {
         )
         .pass("fine")]);
         assert!(plan(&report, &host).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fish_profile_gets_fish_syntax_not_bash() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let profile = home.join(".config").join("fish").join("config.fish");
+        std::fs::create_dir_all(profile.parent().unwrap()).unwrap();
+        std::fs::write(&profile, "# my fish config\n").unwrap();
+        // Force fish selection regardless of the test runner's SHELL.
+        let saved = std::env::var("SHELL").ok();
+        std::env::set_var("SHELL", "/usr/bin/fish");
+        let result = add_path_to_profile(Path::new("/opt/qnx800/host/usr/bin"), home);
+        match saved {
+            Some(v) => std::env::set_var("SHELL", v),
+            None => std::env::remove_var("SHELL"),
+        }
+        result.unwrap();
+        let text = std::fs::read_to_string(&profile).unwrap();
+        assert!(
+            text.contains("set -gx PATH /opt/qnx800/host/usr/bin $PATH"),
+            "{text}"
+        );
+        assert!(!text.contains("export PATH="), "{text}");
     }
 
     #[cfg(unix)]
