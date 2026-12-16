@@ -3,10 +3,10 @@
  *
  * On non-QNX hosts: transparent passthrough to native <sys/eventfd.h>.
  * On QNX: Linux-identical types/constants/declaration.
- * STATUS: declarations only in this step; pipe-backed counter mode
- * and semaphore mode land in the eventfd sub-phase and register in
- * the FD state table (fd_table.c). Link fails until then, never
- * a silent wrong result.
+ * STATUS: implemented in src/eventfd.c (section 4.5). The user fd
+ * is the read end of a pipe. Weak read()/write() interposers
+ * apply the counter and semaphore rules; close() frees the state
+ * through the FD state table (fd_table.c).
  *
  * Fidelity (section 4.2.2): counter mode and semaphore mode
  * (EFD_SEMAPHORE) must work; EFD_NONBLOCK must work. Overflow does
