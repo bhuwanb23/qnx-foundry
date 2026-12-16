@@ -15,7 +15,7 @@ use anyhow::{bail, Context, Result};
 
 use crate::compiler::Toolchain;
 use crate::config::{Config, SshConfig};
-use crate::proc::{CommandSpec, Runner};
+use crate::proc::{CommandSpec, ProcessOutput, Runner};
 
 /// Hosts that are accepted without further checks.
 const LOCAL_HOSTS: [&str; 4] = ["localhost", "127.0.0.1", "::1", "[::1]"];
@@ -178,12 +178,37 @@ impl SshExecutor {
             .arg("-o")
             .arg("UserKnownHostsFile=/dev/null")
             .arg("-o")
+            .arg("LogLevel=ERROR")
+            .arg("-o")
             .arg(format!(
                 "ConnectTimeout={}",
                 self.config.connect_timeout_secs
             ))
             .arg(format!("{}@{}", self.config.user, self.host))
             .arg(remote_command)
+    }
+
+    /// Builds the interactive `ssh` command (no remote command; the guest
+    /// shell attaches to the terminal, spec 8.7).
+    pub fn shell_command(&self) -> CommandSpec {
+        let mut spec = CommandSpec::new("ssh");
+        if let Some(key) = &self.config.key {
+            spec = spec.arg("-i").arg_path(key);
+        }
+        spec.arg("-p")
+            .arg(self.port.to_string())
+            .arg("-o")
+            .arg("StrictHostKeyChecking=no")
+            .arg("-o")
+            .arg("UserKnownHostsFile=/dev/null")
+            .arg("-o")
+            .arg("LogLevel=ERROR")
+            .arg("-o")
+            .arg(format!(
+                "ConnectTimeout={}",
+                self.config.connect_timeout_secs
+            ))
+            .arg(format!("{}@{}", self.config.user, self.host))
     }
 
     /// Builds the `scp` command that uploads one file.
@@ -198,6 +223,27 @@ impl SshExecutor {
             .arg("StrictHostKeyChecking=no")
             .arg("-o")
             .arg("UserKnownHostsFile=/dev/null")
+            .arg("-o")
+            .arg("LogLevel=ERROR")
+            .arg_path(local)
+            .arg(format!("{}@{}:{remote}", self.config.user, self.host))
+    }
+
+    /// Builds the recursive `scp` command that uploads a directory tree
+    /// (spec 8.5 `--recursive`).
+    pub fn upload_recursive_command(&self, local: &Path, remote: &str) -> CommandSpec {
+        let mut spec = CommandSpec::new("scp").arg("-r");
+        if let Some(key) = &self.config.key {
+            spec = spec.arg("-i").arg_path(key);
+        }
+        spec.arg("-P")
+            .arg(self.port.to_string())
+            .arg("-o")
+            .arg("StrictHostKeyChecking=no")
+            .arg("-o")
+            .arg("UserKnownHostsFile=/dev/null")
+            .arg("-o")
+            .arg("LogLevel=ERROR")
             .arg_path(local)
             .arg(format!("{}@{}:{remote}", self.config.user, self.host))
     }
@@ -214,6 +260,8 @@ impl SshExecutor {
             .arg("StrictHostKeyChecking=no")
             .arg("-o")
             .arg("UserKnownHostsFile=/dev/null")
+            .arg("-o")
+            .arg("LogLevel=ERROR")
             .arg(format!("{}@{}:{remote}", self.config.user, self.host))
             .arg_path(local)
     }
@@ -385,6 +433,36 @@ impl SshExecutor {
     pub fn port(&self) -> u16 {
         self.port
     }
+
+    /// Guest user this executor logs in as.
+    pub fn user(&self) -> &str {
+        &self.config.user
+    }
+
+    /// Host this executor talks to (always localhost; see `for_host`).
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    /// The process runner behind this executor (for spec-driven runs that
+    /// need direct timeout/streaming control, e.g. Phase 8 test exec).
+    pub fn runner(&self) -> &Arc<dyn Runner> {
+        &self.runner
+    }
+}
+
+/// True when a subprocess failure is a transient connection problem worth
+/// retrying (spec 8.5): the subprocess timed out, or ssh exited 255
+/// without an authentication/host-key rejection in stderr.
+pub fn is_connection_failure(out: &ProcessOutput) -> bool {
+    if out.timed_out {
+        return true;
+    }
+    if out.exit_code != Some(255) {
+        return false;
+    }
+    let err = out.stderr.to_lowercase();
+    !(err.contains("permission denied") || err.contains("host key verification failed"))
 }
 
 #[async_trait::async_trait]
@@ -394,7 +472,7 @@ impl crate::qemu::GuestControl for SshExecutor {
     }
 }
 
-fn shell_quote(value: &str) -> String {
+pub(crate) fn shell_quote(value: &str) -> String {
     if value
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || "/._-".contains(c))

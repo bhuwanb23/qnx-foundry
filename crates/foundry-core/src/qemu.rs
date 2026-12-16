@@ -156,7 +156,9 @@ impl InstanceStore {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
         {
-            bail!("instance name '{name}' may only contain letters, digits, '-' and '_'");
+            bail!(
+                "Instance name '{name}' is invalid. Use only letters, numbers, hyphens, and underscores."
+            );
         }
         Ok(())
     }
@@ -346,7 +348,7 @@ pub async fn allocate_in_range(range: (u16, u16), reserved: &HashSet<u16>) -> Re
         }
     }
     bail!(
-        "no free port in the managed range {}-{}; stop a running instance or free a port in that range",
+        "No available ports in range {}-{}. Stop some instances with `foundry qemu stop --all`.",
         range.0,
         range.1
     )
@@ -946,35 +948,51 @@ pub async fn qmp_handshake(port: u16) -> bool {
         if attempt == 1 {
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
-        if qmp_handshake_once(port).await {
+        if qmp_execute(port, "qmp_capabilities").await.is_some() {
             return true;
         }
     }
     false
 }
 
-async fn qmp_handshake_once(port: u16) -> bool {
+/// Runs one QMP command: connect (2 s budget), read the greeting, enter
+/// capability mode, execute `command`, and return the response text
+/// (which contains the `"return"` payload on success). `None` on any
+/// failure. Used for `query-status` (spec 8.8) and `system_powerdown`
+/// (spec 8.9).
+pub async fn qmp_command(port: u16, command: &str) -> Option<String> {
+    qmp_execute(port, command).await
+}
+
+async fn qmp_execute(port: u16, command: &str) -> Option<String> {
     let budget = Duration::from_secs(2);
     let mut stream = match tokio::time::timeout(budget, TcpStream::connect(("127.0.0.1", port)))
         .await
     {
         Ok(Ok(stream)) => stream,
-        _ => return false,
+        _ => return None,
     };
-    match read_until_contains(&mut stream, "QMP", budget).await {
-        Some(_) => {}
-        None => return false,
-    }
-    if stream
-        .write_all(b"{\"execute\":\"qmp_capabilities\"}\n")
-        .await
-        .is_err()
-    {
-        return false;
-    }
-    read_until_contains(&mut stream, "\"return\"", budget)
-        .await
-        .is_some()
+    read_until_contains(&mut stream, "QMP", budget).await?;
+    let caps = format!("{{\"execute\":\"qmp_capabilities\"}}\n");
+    stream.write_all(caps.as_bytes()).await.ok()?;
+    read_until_contains(&mut stream, "\"return\"", budget).await?;
+    let request = format!("{{\"execute\":\"{command}\"}}\n");
+    stream.write_all(request.as_bytes()).await.ok()?;
+    read_until_contains(&mut stream, "\"return\"", budget).await
+}
+
+/// Extracts a QMP `"status"` string value from a response text
+/// (loose scan; QMP responses are small and this avoids a full parse of
+/// greeting+response concatenations).
+pub fn qmp_status_of(response: &str) -> Option<String> {
+    let key = "\"status\"";
+    let at = response.find(key)? + key.len();
+    let rest = &response[at..];
+    let colon = rest.find(':')? + 1;
+    let rest = rest[colon..].trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
 }
 
 async fn read_until_contains(
@@ -1027,13 +1045,112 @@ impl Default for WaitPolicy {
     }
 }
 
-/// Result of [`QemuManager::stop`].
+/// One verified row of [`QemuManager::status_report`] (spec 8.8).
+#[derive(Debug, Clone, PartialEq)]
+pub struct InstanceStatusEntry {
+    /// Instance name (file stem for corrupt entries).
+    pub name: String,
+    /// Parsed state, when the file was readable and valid.
+    pub state: Option<InstanceState>,
+    /// True when the state file exists but does not parse.
+    pub corrupt: bool,
+    /// QEMU process liveness at report time.
+    pub alive: bool,
+    /// Single 500 ms TCP probe result for STARTING/READY+alive instances.
+    pub ssh_verified: Option<bool>,
+    /// Live QMP `query-status` string (`running`, `paused`, ...), when available.
+    pub qmp_status: Option<String>,
+}
+
+impl InstanceStatusEntry {
+    /// Short machine status (`READY`, `STOPPED`, `UNKNOWN`).
+    pub fn short_status(&self) -> String {
+        if self.corrupt {
+            return "UNKNOWN".to_string();
+        }
+        match &self.state {
+            Some(s) => s.status.as_str().to_string(),
+            None => "UNKNOWN".to_string(),
+        }
+    }
+
+    /// Human display status for the single-instance report, including
+    /// verification detail (`READY (verified)` etc., spec 8.8 step 4).
+    pub fn display_status(&self) -> String {
+        if self.corrupt {
+            return "UNKNOWN (corrupt state file)".to_string();
+        }
+        match &self.state {
+            Some(s) if s.status == InstanceStatus::Ready && self.alive => match self.ssh_verified {
+                Some(true) => "READY (verified)".to_string(),
+                Some(false) => "READY (unverified — SSH unreachable)".to_string(),
+                None => "READY".to_string(),
+            },
+            Some(s) => s.status.as_str().to_string(),
+            None => "UNKNOWN".to_string(),
+        }
+    }
+}
+
+/// How [`QemuManager::stop`] brought the process down (spec 8.9 stages).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StopOutcome {
-    /// Process was stopped.
-    Stopped,
-    /// Process was already gone; the state file now records STOPPED.
+pub enum StopMethod {
+    /// QMP `system_powerdown` was accepted and the process exited.
+    QmpPowerdown,
+    /// The configured guest shutdown command succeeded.
+    GuestShutdown,
+    /// `terminate(pid, false)` (SIGTERM / taskkill without `/F`).
+    Sigterm,
+    /// `terminate(pid, true)` (SIGKILL / `taskkill /F`), including `--force`.
+    Sigkill,
+    /// The process was already gone when stop was requested.
     AlreadyStopped,
+}
+
+impl StopMethod {
+    /// Short label for CLI output.
+    pub fn label(&self) -> &'static str {
+        match self {
+            StopMethod::QmpPowerdown => "QMP system_powerdown",
+            StopMethod::GuestShutdown => "guest shutdown",
+            StopMethod::Sigterm => "SIGTERM",
+            StopMethod::Sigkill => "SIGKILL",
+            StopMethod::AlreadyStopped => "already stopped",
+        }
+    }
+}
+
+/// Options for [`QemuManager::stop`] (spec 8.9 flags). The graceful
+/// `timeout` budget splits into a QMP window (2/3) and a SIGTERM-side
+/// window (1/3); the final SIGKILL gets a short fixed window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StopOptions {
+    /// `--force`: skip graceful stages, SIGKILL immediately.
+    pub force: bool,
+    /// `--timeout`: total graceful budget (default 15 s).
+    pub timeout: Duration,
+}
+
+impl Default for StopOptions {
+    fn default() -> Self {
+        Self {
+            force: false,
+            timeout: Duration::from_secs(15),
+        }
+    }
+}
+
+/// Result of [`QemuManager::stop`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StopOutcome {
+    /// Which stage ended the process.
+    pub method: StopMethod,
+    /// Wall time from the stop request to a confirmed exit.
+    pub duration: Duration,
+    /// Status recorded before STOPPING was written.
+    pub was_status: InstanceStatus,
+    /// Guest uptime at stop time, from `boot_time_utc`.
+    pub uptime_secs: u64,
 }
 
 /// Options for [`QemuManager::boot`] (spec 8.4 flags, resolved by the CLI:
@@ -1071,6 +1188,19 @@ impl Default for BootOptions {
             extra_flags: Vec::new(),
         }
     }
+}
+
+/// Everything [`QemuManager::boot`] and [`QemuManager::dry_run`] resolved
+/// during preflight, before ports are allocated or anything is spawned.
+#[derive(Debug, Clone)]
+struct ResolvedLaunch {
+    image: PathBuf,
+    format: ImageFormat,
+    arch: Arch,
+    binary: PathBuf,
+    accel: Accel,
+    bios: Option<PathBuf>,
+    warnings: Vec<String>,
 }
 
 /// Successful boot: the persisted READY state plus non-fatal warnings
@@ -1161,115 +1291,52 @@ impl QemuManager {
     /// reachable is retried with fresh ports up to 3 attempts (port-race
     /// window, spec 8.2); on exhaustion the state records ERROR.
     pub async fn boot(&self, name: &str, opts: &BootOptions) -> Result<BootOutcome> {
-        InstanceStore::validate_name(name)?;
-        let mut warnings: Vec<String> = Vec::new();
-
-        // --- Preflight (spec 8.4 step 1); no state file written yet. ---
-        if let Some(existing) = self.store.load(name)? {
-            let running = existing
-                .pid
-                .map(|pid| self.backend.is_running(pid))
-                .unwrap_or(false);
-            if running
-                && matches!(
-                    existing.status,
-                    InstanceStatus::Starting | InstanceStatus::Ready
-                )
-            {
-                return Err(PreflightError(format!(
-                    "instance '{name}' is already running (pid {}, port {}); stop it first with `foundry qemu stop {name}`",
-                    existing.pid.unwrap_or_default(),
-                    existing.ssh_port
-                ))
-                .into());
-            }
-        }
-        if opts.memory_mb < 256 {
-            return Err(PreflightError(format!(
-                "--memory must be at least 256 MiB (got {}); the QNX kernel needs a minimum of 256 MiB RAM",
-                opts.memory_mb
-            ))
-            .into());
-        }
-        if opts.timeout.is_zero() {
-            return Err(PreflightError("--timeout must be at least 1 second".into()).into());
-        }
-        let image = preflight(
-            opts.image
-                .clone()
-                .or_else(|| self.config.qemu.image.clone())
-                .with_context(|| {
-                    "no image given: pass --image or set qemu.image in the config"
-                }),
-        )?;
-        let info = preflight(sniff_image(&image))?;
-        let arch = opts
-            .arch
-            .or(info.arch)
-            .or(self.config.qemu.default_arch)
-            .unwrap_or_default();
-        let binary = preflight(resolve_qemu_binary(&self.config, arch))?;
-        let accel = detect_accel(arch, opts.no_accel);
-        let bios = if arch == Arch::Aarch64 {
-            let resolved = preflight(resolve_bios(
-                opts.bios.as_deref(),
-                self.config.qemu.aarch64_bios_path.as_deref(),
-            ))?;
-            if resolved.is_none() {
-                let what = if opts.bios.is_some() || self.config.qemu.aarch64_bios_path.is_some() {
-                    "the configured aarch64 firmware path does not exist"
-                } else {
-                    "no aarch64 UEFI firmware (EDK2) found in the usual locations"
-                };
-                warnings.push(format!(
-                    "{what}; continuing without -bios (install edk2-aarch64, set qemu.aarch64_bios_path, or pass --bios)"
-                ));
-            }
-            resolved
-        } else {
-            if opts.bios.is_some() {
-                // Validate an explicit --bios even on x86_64: fail fast on
-                // a typo rather than silently ignoring the flag.
-                let _ = preflight(resolve_bios(opts.bios.as_deref(), None))?;
-            }
-            None
-        };
-        if let Some(version) = probe_qemu_version(&binary) {
-            if version_lt(&version, "7.0.0") {
-                warnings.push(format!(
-                    "QEMU {version} is older than 7.0.0; some options may be unsupported"
-                ));
-            }
-        }
+        let ResolvedLaunch {
+            image,
+            format,
+            arch,
+            binary,
+            accel,
+            bios,
+            mut warnings,
+        } = self.resolve_launch(name, opts, true)?;
 
         // --- Allocate, write STARTING, spawn, poll (steps 2-8). ---
         let mut last_pid = 0u32;
         for attempt in 0..3 {
-            let ssh_port = allocate_ssh_port(&self.store).await?;
-            let qmp_port = allocate_qmp_port(&self.store).await?;
-            if qmp_port.is_none() && attempt == 0 {
-                warnings.push(format!(
-                    "QMP port range {}-{} exhausted; continuing without QMP (stop will use signals)",
-                    QMP_PORT_RANGE.0, QMP_PORT_RANGE.1
-                ));
-            }
-            let mut state = InstanceState {
-                name: name.to_string(),
-                status: InstanceStatus::Starting,
-                pid: None,
-                ssh_port,
-                qmp_port,
-                arch,
-                image_path: image.clone(),
-                boot_time_utc: iso_now(),
-                last_active_utc: iso_now(),
-                kvm_enabled: accel != Accel::Tcg,
-                memory_mb: opts.memory_mb,
-                extra_flags: opts.extra_flags.clone(),
-                foundry_version: env!("CARGO_PKG_VERSION").to_string(),
+            // Hold the store-wide allocation lock across
+            // reserve-read -> allocate -> STARTING-write so two concurrent
+            // boots can never hand out the same ports (spec 8.10).
+            let mut state = {
+                let _alloc_lock = InstanceLock::acquire(self.store.dir(), ".alloc")?;
+                let reserved = reserved_ports(&self.store)?;
+                let ssh_port = allocate_in_range(SSH_PORT_RANGE, &reserved).await?;
+                let qmp_port = allocate_in_range(QMP_PORT_RANGE, &reserved).await.ok();
+                if qmp_port.is_none() && attempt == 0 {
+                    warnings.push(format!(
+                        "QMP port range {}-{} exhausted; continuing without QMP (stop will use signals)",
+                        QMP_PORT_RANGE.0, QMP_PORT_RANGE.1
+                    ));
+                }
+                let state = InstanceState {
+                    name: name.to_string(),
+                    status: InstanceStatus::Starting,
+                    pid: None,
+                    ssh_port,
+                    qmp_port,
+                    arch,
+                    image_path: image.clone(),
+                    boot_time_utc: iso_now(),
+                    last_active_utc: iso_now(),
+                    kvm_enabled: accel != Accel::Tcg,
+                    memory_mb: opts.memory_mb,
+                    extra_flags: opts.extra_flags.clone(),
+                    foundry_version: env!("CARGO_PKG_VERSION").to_string(),
+                };
+                self.store.save(&state)?;
+                state
             };
-            self.store.save(&state)?;
-
+            let ssh_port = state.ssh_port;
             let serial_log = self.store.dir().join(format!("{name}-serial.log"));
             let launch = LaunchSpec {
                 binary: binary.clone(),
@@ -1278,9 +1345,9 @@ impl QemuManager {
                 accel,
                 memory_mb: opts.memory_mb,
                 image: image.clone(),
-                format: info.format,
+                format,
                 ssh_port,
-                qmp_port,
+                qmp_port: state.qmp_port,
                 bios: bios.clone(),
                 serial: if opts.detach {
                     SerialMode::File(serial_log.clone())
@@ -1377,8 +1444,193 @@ impl QemuManager {
         );
     }
 
+    /// Shared preflight/resolution for [`Self::boot`] and
+    /// [`Self::dry_run`] (spec 8.4 step 1). With `require_binary`, every
+    /// check is enforced (already-running, image exists, binary resolves,
+    /// version probe). Without it (dry-run), a missing image is tolerated
+    /// (sniff falls back to Disk) and the configured binary name is used
+    /// for display without an existence check.
+    fn resolve_launch(
+        &self,
+        name: &str,
+        opts: &BootOptions,
+        require_binary: bool,
+    ) -> Result<ResolvedLaunch> {
+        InstanceStore::validate_name(name)
+            .map_err(|err| anyhow::Error::new(PreflightError(format!("{err:#}"))))?;
+        let mut warnings: Vec<String> = Vec::new();
+
+        if require_binary {
+            if let Some(existing) = self.store.load(name)? {
+                let running = existing
+                    .pid
+                    .map(|pid| self.backend.is_running(pid))
+                    .unwrap_or(false);
+                if running
+                    && matches!(
+                        existing.status,
+                        InstanceStatus::Starting | InstanceStatus::Ready
+                    )
+                {
+                    return Err(PreflightError(format!(
+                        "instance '{name}' is already running (pid {}, port {}); stop it first with `foundry qemu stop {name}`",
+                        existing.pid.unwrap_or_default(),
+                        existing.ssh_port
+                    ))
+                    .into());
+                }
+            }
+        }
+        if opts.memory_mb < 256 {
+            return Err(PreflightError(format!(
+                "--memory must be at least 256 MiB (got {}); the QNX kernel needs a minimum of 256 MiB RAM",
+                opts.memory_mb
+            ))
+            .into());
+        }
+        if opts.timeout.is_zero() {
+            return Err(PreflightError("--timeout must be at least 1 second".into()).into());
+        }
+        let image = preflight(
+            opts.image
+                .clone()
+                .or_else(|| self.config.qemu.image.clone())
+                .with_context(|| {
+                    "no image given: pass --image or set qemu.image in the config"
+                }),
+        )?;
+        if require_binary && !image.is_file() {
+            return Err(PreflightError(format!(
+                "Image not found: '{}'. Check the path or set a default with `foundry qemu boot --image <path>`",
+                image.display()
+            ))
+            .into());
+        }
+        let mut info = match sniff_image(&image) {
+            Ok(info) => info,
+            Err(_) if !require_binary => ImageInfo {
+                format: ImageFormat::Disk,
+                arch: None,
+            },
+            Err(err) => {
+                return Err(anyhow::Error::new(PreflightError(format!("{err:#}"))));
+            }
+        };
+        // A `.ifs` suffix is the mkifs convention; when the magic bytes are
+        // absent (empty/truncated file), still boot it as an IFS kernel.
+        let is_ifs_name = image
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("ifs"))
+            .unwrap_or(false);
+        if info.format == ImageFormat::Disk && is_ifs_name {
+            info.format = ImageFormat::Ifs;
+        }
+        let arch = opts
+            .arch
+            .or(info.arch)
+            .or(self.config.qemu.default_arch)
+            .unwrap_or_default();
+        let binary = if require_binary {
+            preflight(resolve_qemu_binary(&self.config, arch))?
+        } else {
+            self.config.qemu.binary_for(arch).to_path_buf()
+        };
+        let accel = detect_accel(arch, opts.no_accel);
+        let bios = if arch == Arch::Aarch64 {
+            let resolved = preflight(resolve_bios(
+                opts.bios.as_deref(),
+                self.config.qemu.aarch64_bios_path.as_deref(),
+            ))?;
+            if resolved.is_none() {
+                let what = if opts.bios.is_some() || self.config.qemu.aarch64_bios_path.is_some()
+                {
+                    "the configured aarch64 firmware path does not exist"
+                } else {
+                    "no aarch64 UEFI firmware (EDK2) found in the usual locations"
+                };
+                warnings.push(format!(
+                    "{what}; continuing without -bios (install edk2-aarch64, set qemu.aarch64_bios_path, or pass --bios)"
+                ));
+            }
+            resolved
+        } else {
+            if opts.bios.is_some() {
+                // Validate an explicit --bios even on x86_64: fail fast on
+                // a typo rather than silently ignoring the flag.
+                let _ = preflight(resolve_bios(opts.bios.as_deref(), None))?;
+            }
+            None
+        };
+        if require_binary {
+            if let Some(version) = probe_qemu_version(&binary) {
+                if version_lt(&version, "7.0.0") {
+                    warnings.push(format!(
+                        "QEMU {version} is older than 7.0.0; some options may be unsupported"
+                    ));
+                }
+            }
+        }
+        Ok(ResolvedLaunch {
+            image,
+            format: info.format,
+            arch,
+            binary,
+            accel,
+            bios,
+            warnings,
+        })
+    }
+
+    /// Dry-run (Definition of Done): builds the exact QEMU command line
+    /// `boot` would launch, without spawning, writing state, or requiring
+    /// the binary/image to exist. Ports are really allocated (probe-only;
+    /// nothing is reserved). Returns the display line plus warnings.
+    pub async fn dry_run(
+        &self,
+        name: &str,
+        opts: &BootOptions,
+    ) -> Result<(String, Vec<String>)> {
+        let resolved = self.resolve_launch(name, opts, false)?;
+        let mut warnings = resolved.warnings;
+        let reserved = reserved_ports(&self.store)?;
+        let ssh_port = allocate_in_range(SSH_PORT_RANGE, &reserved).await?;
+        let qmp_port = allocate_in_range(QMP_PORT_RANGE, &reserved).await.ok();
+        if qmp_port.is_none() {
+            warnings.push(format!(
+                "QMP port range {}-{} exhausted; a real boot would continue without QMP",
+                QMP_PORT_RANGE.0, QMP_PORT_RANGE.1
+            ));
+        }
+        let serial_log = self.store.dir().join(format!("{name}-serial.log"));
+        let launch = LaunchSpec {
+            binary: resolved.binary,
+            name: name.to_string(),
+            arch: resolved.arch,
+            accel: resolved.accel,
+            memory_mb: opts.memory_mb,
+            image: resolved.image,
+            format: resolved.format,
+            ssh_port,
+            qmp_port,
+            bios: resolved.bios,
+            serial: if opts.detach {
+                SerialMode::File(serial_log)
+            } else {
+                SerialMode::Attached
+            },
+            extra_flags: opts.extra_flags.clone(),
+        };
+        let spec = build_qemu_command(&launch);
+        let mut parts = vec![crate::ssh::shell_quote(&spec.program.to_string_lossy())];
+        parts.extend(spec.args.iter().map(|a| crate::ssh::shell_quote(a)));
+        Ok((parts.join(" "), warnings))
+    }
+
     /// Polls SSH readiness with spec backoff (1s, 2s, 4s, 4s...) while
-    /// watching for early process exit and Ctrl+C.
+    /// watching for early process exit and Ctrl+C. Sleeps happen in
+    /// ≤250 ms slices so a process death is noticed within ~250 ms rather
+    /// than only at the next probe (Definition of Done).
     async fn poll_ready(&self, pid: u32, ssh_port: u16, timeout: Duration) -> PollOutcome {
         tokio::time::sleep(self.policy.initial_delay).await;
         let mut waited = self.policy.initial_delay;
@@ -1400,48 +1652,101 @@ impl QemuManager {
                 .or_else(|| self.policy.delays.last())
                 .copied()
                 .unwrap_or(Duration::from_secs(1));
-            tokio::select! {
-                _ = tokio::time::sleep(delay) => {}
-                ctrl = tokio::signal::ctrl_c() => {
-                    if ctrl.is_ok() {
-                        let _ = self.backend.terminate(pid, false).await;
-                        return PollOutcome::Interrupted;
+            let mut remaining = delay;
+            while remaining > Duration::ZERO {
+                let step = remaining.min(Duration::from_millis(250));
+                tokio::select! {
+                    _ = tokio::time::sleep(step) => {}
+                    ctrl = tokio::signal::ctrl_c() => {
+                        if ctrl.is_ok() {
+                            let _ = self.backend.terminate(pid, false).await;
+                            return PollOutcome::Interrupted;
+                        }
                     }
                 }
+                if !self.backend.is_running(pid) {
+                    return PollOutcome::ExitedEarly;
+                }
+                remaining -= step;
             }
             waited += delay;
             index += 1;
         }
     }
 
-    /// Stops an instance: graceful first, forced after `stop_grace`.
-    /// The state file is kept and marked STOPPED (spec 8.1).
-    pub async fn stop(&self, name: &str) -> Result<StopOutcome> {
+    /// Stops an instance through the spec 8.9 stages: STOPPING is written,
+    /// then (unless `--force`) QMP `system_powerdown` gets 2/3 of the
+    /// `--timeout` budget, an optional guest-shutdown command runs, SIGTERM
+    /// gets the remaining 1/3, and SIGKILL finishes. A process that survives
+    /// SIGKILL leaves the state at STOPPING and returns an error. On success
+    /// the record ends STOPPED with pid, qmp_port and boot_time_utc cleared.
+    pub async fn stop(&self, name: &str, opts: &StopOptions) -> Result<StopOutcome> {
+        let started_at = Instant::now();
         let Some(mut state) = self.store.load(name)? else {
-            bail!("no QEMU instance named '{name}'");
+            return Err(PreflightError(format!(
+                "no QEMU instance named '{name}'. Start one with `foundry qemu boot {name}`"
+            ))
+            .into());
         };
+        let was_status = state.status;
+        let uptime_secs = state.uptime_secs();
+        let outcome = |method: StopMethod| StopOutcome {
+            method,
+            duration: started_at.elapsed(),
+            was_status,
+            uptime_secs,
+        };
+
         let Some(pid) = state.pid else {
-            state.status = InstanceStatus::Stopped;
-            state.touch();
-            self.store.save(&state)?;
-            return Ok(StopOutcome::AlreadyStopped);
+            return self.finish_stop(&mut state, outcome(StopMethod::AlreadyStopped));
         };
         if !self.backend.is_running(pid) {
-            state.status = InstanceStatus::Stopped;
-            state.pid = None;
-            state.touch();
-            self.store.save(&state)?;
-            return Ok(StopOutcome::AlreadyStopped);
+            return self.finish_stop(&mut state, outcome(StopMethod::AlreadyStopped));
         }
 
-        // Graceful path: ask the guest OS to shut down, then wait for the
-        // QEMU process to exit on its own. A clean exit keeps the disk image
-        // consistent.
-        let mut guest_asked = false;
-        if state.status == InstanceStatus::Ready {
+        // Stage 0: record STOPPING (pid kept so status can still see it).
+        state.status = InstanceStatus::Stopping;
+        state.touch();
+        self.store.save(&state)?;
+
+        if opts.force {
+            self.backend.terminate(pid, true).await?;
+            if !self.wait_for_exit(pid, Duration::from_secs(2)).await {
+                bail!(
+                    "process {pid} did not exit after SIGKILL; \
+                     instance '{name}' left in STOPPING"
+                );
+            }
+            return self.finish_stop(&mut state, outcome(StopMethod::Sigkill));
+        }
+
+        let qmp_budget = opts.timeout * 2 / 3;
+        let term_budget = opts.timeout - qmp_budget;
+
+        // Stage 1: QMP system_powerdown (ACPI button), best effort.
+        if let Some(qmp) = state.qmp_port {
+            if qmp_command(qmp, "system_powerdown").await.is_some()
+                && self.wait_for_exit(pid, qmp_budget).await
+            {
+                return self.finish_stop(&mut state, outcome(StopMethod::QmpPowerdown));
+            }
+            tracing::debug!(
+                instance = name,
+                "QMP powerdown unavailable or ignored; falling back to signals"
+            );
+        }
+
+        // Stage 1.5: guest shutdown command, when one is configured. The
+        // CLI never configures one, so CLI behavior is QMP -> signals.
+        if was_status == InstanceStatus::Ready {
             if let Some(guest) = &self.guest {
                 match guest.shutdown_guest().await {
-                    Ok(()) => guest_asked = true,
+                    Ok(()) => {
+                        if self.wait_for_exit(pid, term_budget).await {
+                            return self
+                                .finish_stop(&mut state, outcome(StopMethod::GuestShutdown));
+                        }
+                    }
                     Err(err) => tracing::debug!(
                         error = %err,
                         "guest shutdown command failed; using signals"
@@ -1449,37 +1754,87 @@ impl QemuManager {
                 }
             }
         }
-        if guest_asked && self.wait_for_exit(pid, self.policy.stop_grace).await {
-            return self.finish_stop(&mut state);
+
+        // Stage 2: SIGTERM.
+        self.backend.terminate(pid, false).await?;
+        if self.wait_for_exit(pid, term_budget).await {
+            return self.finish_stop(&mut state, outcome(StopMethod::Sigterm));
         }
 
-        // Forced path: SIGTERM, wait 5s, then SIGKILL.
-        self.backend.terminate(pid, false).await?;
-        if self.wait_for_exit(pid, Duration::from_secs(5)).await {
-            return self.finish_stop(&mut state);
-        }
+        // Stage 3: SIGKILL.
         self.backend.terminate(pid, true).await?;
-        if !self.wait_for_exit(pid, Duration::from_secs(5)).await {
-            tracing::warn!(
-                pid,
-                "QEMU did not exit after a forced kill; marking the instance STOPPED anyway"
+        if !self.wait_for_exit(pid, Duration::from_secs(2)).await {
+            bail!(
+                "process {pid} did not exit after SIGKILL; \
+                 instance '{name}' left in STOPPING"
             );
         }
-        self.finish_stop(&mut state)
+        self.finish_stop(&mut state, outcome(StopMethod::Sigkill))
     }
 
-    /// Records STOPPED (pid cleared) and returns the outcome.
-    fn finish_stop(&self, state: &mut InstanceState) -> Result<StopOutcome> {
+    /// Stops every STARTING/READY instance concurrently (spec 8.9 `--all`).
+    /// Results are sorted by instance name.
+    pub async fn stop_all(
+        self: &Arc<Self>,
+        opts: &StopOptions,
+    ) -> Vec<(String, Result<StopOutcome>)> {
+        let names: Vec<String> = self
+            .store
+            .list()
+            .unwrap_or_default()
+            .iter()
+            .filter(|s| {
+                matches!(
+                    s.status,
+                    InstanceStatus::Starting | InstanceStatus::Ready
+                )
+            })
+            .map(|s| s.name.clone())
+            .collect();
+        let mut set = tokio::task::JoinSet::new();
+        for name in names {
+            let mgr = Arc::clone(self);
+            let opts = *opts;
+            set.spawn(async move {
+                let result = mgr.stop(&name, &opts).await;
+                (name, result)
+            });
+        }
+        let mut out = Vec::new();
+        while let Some(joined) = set.join_next().await {
+            match joined {
+                Ok(pair) => out.push(pair),
+                Err(err) => out.push((
+                    "<unknown>".to_string(),
+                    Err(anyhow::Error::from(err)),
+                )),
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    /// Records STOPPED with pid, qmp_port and boot_time_utc cleared
+    /// (spec 8.9 step 4) and returns the outcome.
+    fn finish_stop(
+        &self,
+        state: &mut InstanceState,
+        outcome: StopOutcome,
+    ) -> Result<StopOutcome> {
         state.status = InstanceStatus::Stopped;
         state.pid = None;
+        state.qmp_port = None;
+        state.boot_time_utc.clear();
         state.touch();
         self.store.save(state)?;
-        Ok(StopOutcome::Stopped)
+        Ok(outcome)
     }
 
     /// Waits until the process is gone, returning true when it exited.
+    /// Polls every 100 ms (finer than the spec's 500 ms step; noted as a
+    /// deviation in the Phase 8 audit).
     async fn wait_for_exit(&self, pid: u32, limit: Duration) -> bool {
-        let step = Duration::from_millis(250);
+        let step = Duration::from_millis(100);
         let mut waited = Duration::ZERO;
         loop {
             if !self.backend.is_running(pid) {
@@ -1520,6 +1875,104 @@ impl QemuManager {
         }
         Ok(out)
     }
+
+    /// Verified status report for one instance or all of them (spec 8.8):
+    /// corrupt files surface as UNKNOWN entries; a STARTING/READY instance
+    /// whose process died is persisted as STOPPED (pid cleared); live
+    /// instances get a single 500 ms TCP SSH probe and a best-effort QMP
+    /// `query-status`.
+    pub async fn status_report(
+        &self,
+        name: Option<&str>,
+    ) -> Result<Vec<InstanceStatusEntry>> {
+        let dir = self.store.dir();
+        let mut files: Vec<PathBuf> = Vec::new();
+        if let Some(want) = name {
+            let path = self.store.path_for(want)?;
+            if !path.is_file() {
+                return Err(PreflightError(format!(
+                    "No instance named '{want}'. Start one with `foundry qemu boot {want}`"
+                ))
+                .into());
+            }
+            files.push(path);
+        } else if dir.is_dir() {
+            for entry in std::fs::read_dir(dir)? {
+                let path = entry?.path();
+                if path.extension().and_then(|e| e.to_str()) == Some("json") {
+                    files.push(path);
+                }
+            }
+            files.sort();
+        }
+
+        let mut out = Vec::new();
+        for path in files {
+            let stem = path
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let parsed = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|text| serde_json::from_str::<InstanceState>(&text).ok());
+            let entry = match parsed {
+                Some(mut state) => {
+                    let mut alive = false;
+                    let mut ssh_verified = None;
+                    let mut qmp_status = None;
+                    if matches!(
+                        state.status,
+                        InstanceStatus::Starting | InstanceStatus::Ready
+                    ) {
+                        alive = state
+                            .pid
+                            .map(|pid| self.backend.is_running(pid))
+                            .unwrap_or(false);
+                        if alive {
+                            let connected = matches!(
+                                tokio::time::timeout(
+                                    Duration::from_millis(500),
+                                    TcpStream::connect(("127.0.0.1", state.ssh_port))
+                                )
+                                .await,
+                                Ok(Ok(_))
+                            );
+                            ssh_verified = Some(connected);
+                            if let Some(qmp) = state.qmp_port {
+                                if let Some(resp) = qmp_command(qmp, "query-status").await {
+                                    qmp_status = qmp_status_of(&resp);
+                                }
+                            }
+                        } else {
+                            state.status = InstanceStatus::Stopped;
+                            state.pid = None;
+                            state.touch();
+                            self.store.save(&state)?;
+                        }
+                    }
+                    InstanceStatusEntry {
+                        name: state.name.clone(),
+                        state: Some(state),
+                        corrupt: false,
+                        alive,
+                        ssh_verified,
+                        qmp_status,
+                    }
+                }
+                None => InstanceStatusEntry {
+                    name: stem,
+                    state: None,
+                    corrupt: true,
+                    alive: false,
+                    ssh_verified: None,
+                    qmp_status: None,
+                },
+            };
+            out.push(entry);
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(out)
+    }
 }
 
 #[cfg(test)]
@@ -1535,6 +1988,8 @@ mod tests {
         /// Number of upcoming starts that exit immediately (no running pid).
         exit_immediately: Mutex<u32>,
         next_pid: Mutex<u32>,
+        /// When true, SIGTERM does not end the process (SIGKILL still does).
+        ignore_term: Mutex<bool>,
     }
 
     #[async_trait]
@@ -1563,6 +2018,9 @@ mod tests {
 
         async fn terminate(&self, pid: u32, force: bool) -> Result<()> {
             self.terminated.lock().unwrap().push((pid, force));
+            if !force && *self.ignore_term.lock().unwrap() {
+                return Ok(());
+            }
             self.running.lock().unwrap().retain(|p| *p != pid);
             Ok(())
         }
@@ -1812,7 +2270,7 @@ mod tests {
         let reserved = HashSet::from([busy]);
         let err = allocate_in_range((busy, busy), &reserved).await.unwrap_err();
         assert!(err.to_string().contains(&busy.to_string()));
-        assert!(err.to_string().contains("no free port"));
+        assert!(err.to_string().contains("No available ports"));
     }
 
     #[tokio::test]
@@ -2111,7 +2569,7 @@ mod tests {
     async fn boot_without_image_fails_early() {
         let h = harness(false, 0);
         let err = h.manager.boot("default", &opts()).await.unwrap_err();
-        assert!(err.to_string().contains("could not read image"), "{err}");
+        assert!(err.to_string().contains("Image not found"), "{err}");
         assert!(h.backend.started.lock().unwrap().is_empty());
     }
 
@@ -2126,15 +2584,36 @@ mod tests {
         assert!(h.manager.store().load("default").unwrap().is_none());
     }
 
+    fn fast_stop() -> StopOptions {
+        StopOptions {
+            force: false,
+            timeout: Duration::from_millis(300),
+        }
+    }
+
+    /// Crafted READY state whose pid the fake backend considers alive.
+    fn running_state(h: &Harness, name: &str) -> InstanceState {
+        let mut state = test_state(name, InstanceStatus::Ready);
+        state.pid = Some(4242);
+        state.image_path = h.image.clone();
+        h.manager.store().save(&state).unwrap();
+        h.backend.running.lock().unwrap().push(4242);
+        state
+    }
+
     #[tokio::test]
     async fn stop_running_instance_records_stopped() {
         let h = harness(true, 0);
         h.manager.boot("default", &opts()).await.unwrap();
-        let outcome = h.manager.stop("default").await.unwrap();
-        assert_eq!(outcome, StopOutcome::Stopped);
+        let outcome = h.manager.stop("default", &fast_stop()).await.unwrap();
+        // Boot recorded no QMP port against the fake, so SIGTERM ends it.
+        assert_eq!(outcome.method, StopMethod::Sigterm);
+        assert_eq!(outcome.was_status, InstanceStatus::Ready);
         let saved = h.manager.store().load("default").unwrap().unwrap();
         assert_eq!(saved.status, InstanceStatus::Stopped);
         assert_eq!(saved.pid, None);
+        assert_eq!(saved.qmp_port, None);
+        assert!(saved.boot_time_utc.is_empty());
     }
 
     #[tokio::test]
@@ -2148,8 +2627,8 @@ mod tests {
         });
         let h = with_guest(h, guest.clone());
 
-        let outcome = h.manager.stop("default").await.unwrap();
-        assert_eq!(outcome, StopOutcome::Stopped);
+        let outcome = h.manager.stop("default", &fast_stop()).await.unwrap();
+        assert_eq!(outcome.method, StopMethod::GuestShutdown);
         assert_eq!(*guest.calls.lock().unwrap(), 1, "guest was not asked");
         assert!(
             h.backend.terminated.lock().unwrap().is_empty(),
@@ -2170,8 +2649,8 @@ mod tests {
         });
         let h = with_guest(h, guest.clone());
 
-        let outcome = h.manager.stop("default").await.unwrap();
-        assert_eq!(outcome, StopOutcome::Stopped);
+        let outcome = h.manager.stop("default", &fast_stop()).await.unwrap();
+        assert_eq!(outcome.method, StopMethod::Sigterm);
         assert_eq!(*guest.calls.lock().unwrap(), 1);
         assert_eq!(
             h.backend.terminated.lock().unwrap().as_slice(),
@@ -2187,8 +2666,8 @@ mod tests {
         stale.pid = Some(777);
         stale.image_path = h.image.clone();
         h.manager.store().save(&stale).unwrap();
-        let outcome = h.manager.stop("gone").await.unwrap();
-        assert_eq!(outcome, StopOutcome::AlreadyStopped);
+        let outcome = h.manager.stop("gone", &fast_stop()).await.unwrap();
+        assert_eq!(outcome.method, StopMethod::AlreadyStopped);
         let saved = h.manager.store().load("gone").unwrap().unwrap();
         assert_eq!(saved.status, InstanceStatus::Stopped);
         assert_eq!(saved.pid, None);
@@ -2197,8 +2676,111 @@ mod tests {
     #[tokio::test]
     async fn stop_unknown_instance_is_a_clear_error() {
         let h = harness(true, 0);
-        let err = h.manager.stop("nope").await.unwrap_err();
+        let err = h.manager.stop("nope", &fast_stop()).await.unwrap_err();
         assert!(err.to_string().contains("no QEMU instance named"));
+        assert!(
+            err.downcast_ref::<PreflightError>().is_some(),
+            "unknown instance should be a preflight (exit 2) error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_via_qmp_powerdown() {
+        let h = harness(true, 0);
+        let mut state = running_state(&h, "default");
+        // Stub QMP server: caps handshake, then records the powerdown and
+        // makes the fake process exit shortly after.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let qmp_port = listener.local_addr().unwrap().port();
+        state.qmp_port = Some(qmp_port);
+        h.manager.store().save(&state).unwrap();
+        let backend = h.backend.clone();
+        std::thread::spawn(move || {
+            use std::io::{BufRead as _, BufReader, Write as _};
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.write_all(b"{\"QMP\": {\"version\": {}, \"capabilities\": []}}\n");
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line); // qmp_capabilities
+                let _ = stream.write_all(b"{\"return\": {}}\n");
+                let _ = reader.read_line(&mut line); // system_powerdown
+                assert!(
+                    line.contains("system_powerdown"),
+                    "stub got unexpected command: {line}"
+                );
+                let _ = stream.write_all(b"{\"return\": {}}\n");
+                std::thread::sleep(Duration::from_millis(200));
+                backend.running.lock().unwrap().retain(|p| *p != 4242);
+            }
+        });
+
+        let opts = StopOptions {
+            force: false,
+            timeout: Duration::from_secs(3),
+        };
+        let outcome = h.manager.stop("default", &opts).await.unwrap();
+        assert_eq!(outcome.method, StopMethod::QmpPowerdown);
+        assert!(
+            h.backend.terminated.lock().unwrap().is_empty(),
+            "signals were used even though QMP powerdown worked"
+        );
+        let saved = h.manager.store().load("default").unwrap().unwrap();
+        assert_eq!(saved.status, InstanceStatus::Stopped);
+        assert_eq!(saved.pid, None);
+        assert_eq!(saved.qmp_port, None);
+        assert!(saved.boot_time_utc.is_empty());
+    }
+
+    #[tokio::test]
+    async fn stop_force_kills_immediately() {
+        let h = harness(true, 0);
+        let mut state = running_state(&h, "default");
+        state.qmp_port = Some(19999); // would be tried gracefully; force skips it
+        h.manager.store().save(&state).unwrap();
+        let opts = StopOptions {
+            force: true,
+            timeout: Duration::from_secs(15),
+        };
+        let outcome = h.manager.stop("default", &opts).await.unwrap();
+        assert_eq!(outcome.method, StopMethod::Sigkill);
+        assert_eq!(
+            h.backend.terminated.lock().unwrap().as_slice(),
+            &[(4242, true)],
+            "force must go straight to SIGKILL"
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_escalates_sigterm_to_sigkill() {
+        let h = harness(true, 0);
+        *h.backend.ignore_term.lock().unwrap() = true;
+        running_state(&h, "default");
+        let outcome = h.manager.stop("default", &fast_stop()).await.unwrap();
+        assert_eq!(outcome.method, StopMethod::Sigkill);
+        assert_eq!(
+            h.backend.terminated.lock().unwrap().as_slice(),
+            &[(4242, false), (4242, true)]
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_all_stops_every_running_instance() {
+        let h = harness(true, 0);
+        h.manager.boot("a", &opts()).await.unwrap();
+        h.manager.boot("b", &opts()).await.unwrap();
+        let store_dir = h.manager.store().dir().to_path_buf();
+        let manager = Arc::new(h.manager);
+        let results = manager.stop_all(&fast_stop()).await;
+        assert_eq!(results.len(), 2);
+        for (name, result) in &results {
+            assert!(result.is_ok(), "stop {name} failed: {:?}", result.as_ref().err());
+        }
+        let store = InstanceStore::new(store_dir);
+        for n in ["a", "b"] {
+            let saved = store.load(n).unwrap().unwrap();
+            assert_eq!(saved.status, InstanceStatus::Stopped, "{n}");
+            assert_eq!(saved.pid, None, "{n}");
+        }
     }
 
     #[tokio::test]
@@ -2227,5 +2809,322 @@ mod tests {
         let mut state = test_state("a", InstanceStatus::Ready);
         state.ssh_port = 2323;
         assert_eq!(state.ssh_hint("root"), "ssh -p 2323 root@127.0.0.1");
+    }
+
+    #[test]
+    fn wait_policy_defaults_match_spec_backoff() {
+        let policy = WaitPolicy::default();
+        assert_eq!(
+            policy.delays,
+            vec![
+                Duration::from_secs(1),
+                Duration::from_secs(2),
+                Duration::from_secs(4)
+            ]
+        );
+        assert_eq!(policy.total, Duration::from_secs(60));
+    }
+
+    #[tokio::test]
+    async fn dry_run_x86_64_prints_kernel_command_without_state() {
+        let h = harness(true, 0);
+        let mut o = opts();
+        o.image = Some(PathBuf::from("fake.ifs"));
+        o.memory_mb = 512;
+        let (line, _warnings) = h.manager.dry_run("default", &o).await.unwrap();
+        assert!(line.contains("-machine q35"), "{line}");
+        assert!(line.contains("-cpu max"), "{line}");
+        assert!(line.contains("-m 512M"), "{line}");
+        assert!(line.contains("-kernel fake.ifs"), "{line}");
+        assert!(line.contains("hostfwd=tcp:127.0.0.1:10022-:22"), "{line}");
+        assert!(line.contains("-display none"), "{line}");
+        assert!(
+            h.manager.store().load("default").unwrap().is_none(),
+            "dry-run must not write state"
+        );
+        assert!(h.backend.started.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn dry_run_aarch64_and_config_driven_defaults() {
+        let h = harness(true, 0);
+        let mut o = opts();
+        o.arch = Some(Arch::Aarch64);
+        o.image = Some(PathBuf::from("fake.ifs"));
+        let (line, warnings) = h.manager.dry_run("arm", &o).await.unwrap();
+        assert!(line.contains("virt,gic-version=3"), "{line}");
+        assert!(line.contains("cortex-a53"), "{line}");
+        assert!(
+            warnings.iter().any(|w| w.contains("UEFI firmware")),
+            "expected bios warning: {warnings:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dry_run_respects_config_default_arch_and_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("qnx.img");
+        std::fs::write(&image, b"img").unwrap();
+        let mut config = Config::default();
+        config.qemu.default_arch = Some(Arch::Aarch64);
+        config.qemu.default_memory_mb = Some(1024);
+        config.qemu.image = Some(image);
+        let manager = QemuManager::new(
+            config,
+            InstanceStore::new(dir.path().join("instances")),
+            Arc::new(FakeBackend::default()),
+            Arc::new(FakeProbe {
+                failures_left: Mutex::new(0),
+            }),
+            fast_policy(),
+        );
+        let mut o = opts();
+        o.memory_mb = 1024;
+        let (line, _) = manager.dry_run("cfg", &o).await.unwrap();
+        assert!(line.contains("cortex-a53"), "config default_arch ignored: {line}");
+        assert!(line.contains("-m 1024M"), "config default_memory_mb ignored: {line}");
+        // Explicit --arch beats config.
+        let mut o2 = opts();
+        o2.arch = Some(Arch::X86_64);
+        o2.memory_mb = 1024;
+        let (line2, _) = manager.dry_run("cfg", &o2).await.unwrap();
+        assert!(line2.contains("-machine q35"), "--arch must win: {line2}");
+    }
+
+    #[tokio::test]
+    async fn poll_detects_early_exit_within_a_long_delay() {
+        let h = harness(true, 1_000);
+        h.backend.running.lock().unwrap().push(4242);
+        let manager = QemuManager::new(
+            Config::default(),
+            h.manager.store().clone(),
+            h.backend.clone(),
+            Arc::new(FakeProbe {
+                failures_left: Mutex::new(1_000),
+            }),
+            WaitPolicy {
+                initial_delay: Duration::from_millis(5),
+                delays: vec![Duration::from_secs(5)],
+                total: Duration::from_secs(30),
+                stop_grace: Duration::from_millis(100),
+            },
+        );
+        let backend = h.backend.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            backend.running.lock().unwrap().clear();
+        });
+        let started = Instant::now();
+        let outcome = manager
+            .poll_ready(4242, 10022, Duration::from_secs(30))
+            .await;
+        assert_eq!(outcome, PollOutcome::ExitedEarly);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "early exit took {:?} to notice (delay was 5s)",
+            started.elapsed()
+        );
+    }
+
+    struct TimingProbe {
+        failures_left: Mutex<u32>,
+        calls: Mutex<Vec<Instant>>,
+    }
+
+    #[async_trait]
+    impl HealthProbe for TimingProbe {
+        async fn probe(&self, _ssh_port: u16) -> bool {
+            self.calls.lock().unwrap().push(Instant::now());
+            let mut left = self.failures_left.lock().unwrap();
+            if *left > 0 {
+                *left -= 1;
+                false
+            } else {
+                true
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn poll_backoff_schedule_scales_with_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("qnx.img");
+        std::fs::write(&image, b"img").unwrap();
+        let fake_binary = dir.path().join("qemu-system-x86_64");
+        std::fs::write(&fake_binary, b"#!fake\n").unwrap();
+        let mut config = Config::default();
+        config.qemu.image = Some(image);
+        config.qemu.qemu_x86_64 = fake_binary;
+        let probe = Arc::new(TimingProbe {
+            failures_left: Mutex::new(3),
+            calls: Mutex::new(Vec::new()),
+        });
+        let manager = QemuManager::new(
+            config,
+            InstanceStore::new(dir.path().join("instances")),
+            Arc::new(FakeBackend::default()),
+            probe.clone(),
+            WaitPolicy {
+                initial_delay: Duration::from_millis(100),
+                delays: vec![Duration::from_millis(200), Duration::from_millis(400)],
+                total: Duration::from_secs(30),
+                stop_grace: Duration::from_millis(100),
+            },
+        );
+        let mut o = opts();
+        o.timeout = Duration::from_secs(30);
+        manager.boot("default", &o).await.unwrap();
+        let calls = probe.calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 4, "expected 3 failures + 1 success");
+        let gaps: Vec<Duration> = calls.windows(2).map(|w| w[1] - w[0]).collect();
+        // Nominal 200ms, 400ms, 400ms (last delay repeats). Wide bounds for CI load.
+        assert!(
+            gaps[0] >= Duration::from_millis(150) && gaps[0] <= Duration::from_millis(700),
+            "gap1 {:?}",
+            gaps[0]
+        );
+        assert!(
+            gaps[1] >= Duration::from_millis(300) && gaps[1] <= Duration::from_millis(1100),
+            "gap2 {:?}",
+            gaps[1]
+        );
+        assert!(gaps[2] >= gaps[1] * 3 / 5, "gap3 {:?} should repeat ~400ms", gaps[2]);
+    }
+
+    #[tokio::test]
+    async fn parallel_boots_get_distinct_ports() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("qnx.img");
+        std::fs::write(&image, b"img").unwrap();
+        let fake_binary = dir.path().join("qemu-system-x86_64");
+        std::fs::write(&fake_binary, b"#!fake\n").unwrap();
+        let store_dir = dir.path().join("instances");
+        let make_manager = || {
+            let mut config = Config::default();
+            config.qemu.image = Some(image.clone());
+            config.qemu.qemu_x86_64 = fake_binary.clone();
+            QemuManager::new(
+                config,
+                InstanceStore::new(store_dir.clone()),
+                Arc::new(FakeBackend::default()),
+                Arc::new(FakeProbe {
+                    failures_left: Mutex::new(0),
+                }),
+                fast_policy(),
+            )
+        };
+        let m1 = make_manager();
+        let m2 = make_manager();
+        let o1 = opts();
+        let o2 = opts();
+        let (r1, r2) = tokio::join!(m1.boot("alpha", &o1), m2.boot("beta", &o2));
+        let s1 = r1.unwrap().state;
+        let s2 = r2.unwrap().state;
+        assert_ne!(s1.ssh_port, s2.ssh_port, "parallel boots shared an SSH port");
+        assert!(
+            (SSH_PORT_RANGE.0..=SSH_PORT_RANGE.1).contains(&s1.ssh_port)
+                && (SSH_PORT_RANGE.0..=SSH_PORT_RANGE.1).contains(&s2.ssh_port)
+        );
+    }
+
+    #[tokio::test]
+    async fn status_report_marks_dead_ready_as_stopped() {
+        let h = harness(true, 0);
+        let mut state = test_state("default", InstanceStatus::Ready);
+        state.pid = Some(4242); // not in FakeBackend.running -> dead
+        state.image_path = h.image.clone();
+        h.manager.store().save(&state).unwrap();
+        let entries = h.manager.status_report(None).await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].short_status(), "STOPPED");
+        assert!(!entries[0].alive);
+        let saved = h.manager.store().load("default").unwrap().unwrap();
+        assert_eq!(saved.status, InstanceStatus::Stopped);
+        assert_eq!(saved.pid, None);
+    }
+
+    #[tokio::test]
+    async fn status_report_verifies_ssh_and_reads_qmp() {
+        let h = harness(true, 0);
+        // SSH listener held open -> TCP probe connects.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let ssh_port = listener.local_addr().unwrap().port();
+        // Stub QMP server speaking just enough protocol.
+        let qmp_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let qmp_port = qmp_listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            use std::io::{BufRead as _, BufReader, Write as _};
+            if let Ok((mut stream, _)) = qmp_listener.accept() {
+                let _ = stream.write_all(b"{\"QMP\": {\"version\": {\"qemu\": {\"major\": 8}}, \"capabilities\": []}}\n");
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line); // qmp_capabilities
+                let _ = stream.write_all(b"{\"return\": {}}\n");
+                let _ = reader.read_line(&mut line); // query-status
+                assert!(line.contains("query-status"), "stub got: {line}");
+                let _ = stream
+                    .write_all(b"{\"return\": {\"status\": \"running\", \"running\": true}}\n");
+            }
+        });
+        let mut state = test_state("default", InstanceStatus::Ready);
+        state.pid = Some(4242);
+        state.ssh_port = ssh_port;
+        state.qmp_port = Some(qmp_port);
+        state.image_path = h.image.clone();
+        h.manager.store().save(&state).unwrap();
+        h.backend.running.lock().unwrap().push(4242);
+
+        let entries = h.manager.status_report(Some("default")).await.unwrap();
+        assert_eq!(entries.len(), 1);
+        let e = &entries[0];
+        assert!(e.alive);
+        assert_eq!(e.ssh_verified, Some(true));
+        assert_eq!(e.qmp_status.as_deref(), Some("running"));
+        assert_eq!(e.display_status(), "READY (verified)");
+    }
+
+    #[tokio::test]
+    async fn status_report_unverified_when_ssh_refused() {
+        let h = harness(true, 0);
+        let probe_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = probe_listener.local_addr().unwrap().port();
+        drop(probe_listener);
+        let mut state = test_state("default", InstanceStatus::Ready);
+        state.pid = Some(4242);
+        state.ssh_port = closed_port;
+        state.image_path = h.image.clone();
+        h.manager.store().save(&state).unwrap();
+        h.backend.running.lock().unwrap().push(4242);
+        let entries = h.manager.status_report(None).await.unwrap();
+        assert_eq!(entries[0].ssh_verified, Some(false));
+        assert_eq!(
+            entries[0].display_status(),
+            "READY (unverified — SSH unreachable)"
+        );
+    }
+
+    #[tokio::test]
+    async fn status_report_corrupt_file_is_unknown() {
+        let h = harness(true, 0);
+        std::fs::create_dir_all(h.manager.store().dir()).unwrap();
+        std::fs::write(
+            h.manager.store().dir().join("broken.json"),
+            "{not json",
+        )
+        .unwrap();
+        let entries = h.manager.status_report(None).await.unwrap();
+        let broken = entries.iter().find(|e| e.name == "broken").unwrap();
+        assert!(broken.corrupt);
+        assert_eq!(broken.short_status(), "UNKNOWN");
+    }
+
+    #[test]
+    fn qmp_status_extraction() {
+        assert_eq!(
+            qmp_status_of("{\"return\": {\"status\": \"paused\", \"running\": false}}")
+                .as_deref(),
+            Some("paused")
+        );
+        assert_eq!(qmp_status_of("{\"return\": {}}"), None);
     }
 }

@@ -141,6 +141,10 @@ impl ProcessOutput {
 /// Receives output lines while a process still runs.
 pub type LineSink<'a> = &'a mut (dyn FnMut(&str) + Send);
 
+/// Receives output lines tagged by stream (`true` = stderr, `false` =
+/// stdout) while a process still runs.
+pub type TaggedLineSink<'a> = &'a mut (dyn FnMut(bool, &str) + Send);
+
 /// Runs child processes. The single seam for all external programs.
 #[async_trait]
 pub trait Runner: Send + Sync {
@@ -155,6 +159,26 @@ pub trait Runner: Send + Sync {
         let output = self.run(spec).await?;
         for line in output.stdout.lines().chain(output.stderr.lines()) {
             sink(line);
+        }
+        Ok(output)
+    }
+
+    /// Runs `spec`, passing each line to `sink` tagged with its stream.
+    ///
+    /// The default implementation replays captured output after the run
+    /// (stdout lines first, then stderr); real runners override to stream
+    /// live with correct tagging and interleaving.
+    async fn run_streaming_tagged(
+        &self,
+        spec: &CommandSpec,
+        sink: TaggedLineSink<'_>,
+    ) -> Result<ProcessOutput> {
+        let output = self.run(spec).await?;
+        for line in output.stdout.lines() {
+            sink(false, line);
+        }
+        for line in output.stderr.lines() {
+            sink(true, line);
         }
         Ok(output)
     }
@@ -182,8 +206,13 @@ where
     buf
 }
 
-/// Reads whole lines, sends each one to `tx`, and returns the full text.
-async fn read_lines<R>(pipe: Option<R>, tx: tokio::sync::mpsc::UnboundedSender<String>) -> String
+/// Reads whole lines, sends each one to `tx` tagged with its stream, and
+/// returns the full text.
+async fn read_lines<R>(
+    pipe: Option<R>,
+    is_stderr: bool,
+    tx: tokio::sync::mpsc::UnboundedSender<(bool, String)>,
+) -> String
 where
     R: tokio::io::AsyncRead + Unpin,
 {
@@ -197,7 +226,7 @@ where
     while let Ok(Some(line)) = lines.next_line().await {
         all.push_str(&line);
         all.push('\n');
-        let _ = tx.send(line);
+        let _ = tx.send((is_stderr, line));
     }
     all
 }
@@ -255,46 +284,63 @@ impl Runner for SystemRunner {
     }
 
     async fn run_streaming(&self, spec: &CommandSpec, sink: LineSink<'_>) -> Result<ProcessOutput> {
-        let started = Instant::now();
-        let mut child = spawn_child(spec)?;
-
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-        let stdout_task = tokio::spawn(read_lines(child.stdout.take(), tx.clone()));
-        let stderr_task = tokio::spawn(read_lines(child.stderr.take(), tx.clone()));
-        drop(tx);
-
-        let deadline = Instant::now() + Duration::from_secs(spec.timeout_secs);
-        let mut lines_open = true;
-        let (exit_code, timed_out) = loop {
-            tokio::select! {
-                line = rx.recv(), if lines_open => match line {
-                    Some(line) => sink(&line),
-                    None => lines_open = false,
-                },
-                status = child.wait() => {
-                    let code = status.ok().and_then(|s| s.code());
-                    break (code, false);
-                }
-                _ = tokio::time::sleep_until(deadline.into()) => {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
-                    break (None, true);
-                }
-            }
-        };
-
-        // The line readers return the full text as String.
-        let stdout = stdout_task.await.unwrap_or_default();
-        let stderr = stderr_task.await.unwrap_or_default();
-
-        Ok(ProcessOutput {
-            exit_code,
-            stdout,
-            stderr,
-            duration_ms: started.elapsed().as_millis() as u64,
-            timed_out,
-        })
+        stream_child(spec, |_, line| sink(line)).await
     }
+
+    async fn run_streaming_tagged(
+        &self,
+        spec: &CommandSpec,
+        sink: TaggedLineSink<'_>,
+    ) -> Result<ProcessOutput> {
+        stream_child(spec, |is_stderr, line| sink(is_stderr, line)).await
+    }
+}
+
+/// Runs a child, forwarding tagged lines to `sink` as they arrive and
+/// enforcing `spec.timeout_secs` (kill on expiry, `timed_out` reported).
+async fn stream_child<F>(spec: &CommandSpec, mut sink: F) -> Result<ProcessOutput>
+where
+    F: FnMut(bool, &str),
+{
+    let started = Instant::now();
+    let mut child = spawn_child(spec)?;
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(bool, String)>();
+    let stdout_task = tokio::spawn(read_lines(child.stdout.take(), false, tx.clone()));
+    let stderr_task = tokio::spawn(read_lines(child.stderr.take(), true, tx.clone()));
+    drop(tx);
+
+    let deadline = Instant::now() + Duration::from_secs(spec.timeout_secs);
+    let mut lines_open = true;
+    let (exit_code, timed_out) = loop {
+        tokio::select! {
+            line = rx.recv(), if lines_open => match line {
+                Some((is_stderr, line)) => sink(is_stderr, &line),
+                None => lines_open = false,
+            },
+            status = child.wait() => {
+                let code = status.ok().and_then(|s| s.code());
+                break (code, false);
+            }
+            _ = tokio::time::sleep_until(deadline.into()) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                break (None, true);
+            }
+        }
+    };
+
+    // The line readers return the full text as String.
+    let stdout = stdout_task.await.unwrap_or_default();
+    let stderr = stderr_task.await.unwrap_or_default();
+
+    Ok(ProcessOutput {
+        exit_code,
+        stdout,
+        stderr,
+        duration_ms: started.elapsed().as_millis() as u64,
+        timed_out,
+    })
 }
 
 #[cfg(test)]

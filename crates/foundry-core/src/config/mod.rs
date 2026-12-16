@@ -266,11 +266,13 @@ impl Default for QnxConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct QemuConfig {
     /// x86_64 emulator binary.
+    #[serde(alias = "x86_64_binary")]
     pub qemu_x86_64: PathBuf,
     /// aarch64 emulator binary.
+    #[serde(alias = "aarch64_binary")]
     pub qemu_aarch64: PathBuf,
     /// Default disk image.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(alias = "default_image", skip_serializing_if = "Option::is_none")]
     pub image: Option<PathBuf>,
     /// RAM per instance, in MB.
     pub memory_mb: u32,
@@ -286,6 +288,27 @@ pub struct QemuConfig {
     /// (Phase 8, spec 8.3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aarch64_bios_path: Option<PathBuf>,
+    /// Default RAM in MiB for `foundry qemu boot` when `--memory` is
+    /// absent (Phase 8, spec 8.13). Falls back to 512 MiB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_memory_mb: Option<u32>,
+    /// Default SSH-readiness timeout in seconds for `qemu boot` when
+    /// `--timeout` is absent (spec 8.13). Falls back to 60.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_timeout_s: Option<u64>,
+    /// Default SSH username for guest operations when `--user` is absent
+    /// (spec 8.13). Falls back to `ssh.user`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_user: Option<String>,
+    /// Extra QEMU flags appended to every boot command, after the
+    /// computed flags and before `--qemu-flag` values (spec 8.13).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_flags: Vec<String>,
+    /// Shared with the log analyzer: default error burst threshold for
+    /// `foundry analyze logs` when `--burst-threshold` is absent
+    /// (spec 8.13). Falls back to 10.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub burst_threshold: Option<u32>,
 }
 
 impl Default for QemuConfig {
@@ -299,6 +322,11 @@ impl Default for QemuConfig {
             headless: true,
             default_arch: None,
             aarch64_bios_path: None,
+            default_memory_mb: None,
+            default_timeout_s: None,
+            default_user: None,
+            extra_flags: Vec::new(),
+            burst_threshold: None,
         }
     }
 }
@@ -1023,6 +1051,36 @@ mod tests {
             .source
             .env_overrides
             .contains(&"qemu.memory_mb".to_string()));
+    }
+
+    #[test]
+    fn spec13_qemu_keys_and_aliases_parse() {
+        let (config, _dir) = resolve_with(
+            Some(
+                "[qemu]\n\
+                 default_image = \"img.qcow2\"\n\
+                 x86_64_binary = \"/opt/qemu/bin/qemu-system-x86_64\"\n\
+                 default_memory_mb = 1024\n\
+                 default_timeout_s = 90\n\
+                 default_user = \"qnx\"\n\
+                 burst_threshold = 25\n\
+                 extra_flags = [\"-snapshot\"]\n",
+            ),
+            &[],
+        );
+        assert_eq!(
+            config.qemu.image.as_deref(),
+            Some(std::path::Path::new("img.qcow2"))
+        );
+        assert_eq!(
+            config.qemu.qemu_x86_64,
+            std::path::PathBuf::from("/opt/qemu/bin/qemu-system-x86_64")
+        );
+        assert_eq!(config.qemu.default_memory_mb, Some(1024));
+        assert_eq!(config.qemu.default_timeout_s, Some(90));
+        assert_eq!(config.qemu.default_user.as_deref(), Some("qnx"));
+        assert_eq!(config.qemu.burst_threshold, Some(25));
+        assert_eq!(config.qemu.extra_flags, vec!["-snapshot".to_string()]);
     }
 
     #[test]

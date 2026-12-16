@@ -18,6 +18,7 @@ pub mod config;
 pub mod diagnostics;
 pub mod doctor;
 pub mod git;
+pub mod guest;
 pub mod logging;
 pub mod paths;
 pub mod proc;

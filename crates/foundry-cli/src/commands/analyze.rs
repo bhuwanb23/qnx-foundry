@@ -464,10 +464,12 @@ fn run_logs(args: &LogsArgs, ctx: &Context) -> Result<i32> {
         Ok(v) => v,
         Err(code) => return Ok(code),
     };
-    let burst_threshold = match parse_flag_u64(&args.burst_threshold, 10, "burst-threshold", 1) {
-        Ok(v) => v as usize,
-        Err(code) => return Ok(code),
-    };
+    let burst_default = ctx.config.qemu.burst_threshold.map(u64::from).unwrap_or(10);
+    let burst_threshold =
+        match parse_flag_u64(&args.burst_threshold, burst_default, "burst-threshold", 1) {
+            Ok(v) => v as usize,
+            Err(code) => return Ok(code),
+        };
     let critical_threshold =
         match parse_flag_u64(&args.critical_threshold, 1, "critical-threshold", 1) {
             Ok(v) => v as usize,
