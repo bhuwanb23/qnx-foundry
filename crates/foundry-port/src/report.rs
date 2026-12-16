@@ -70,6 +70,9 @@ pub struct UnresolvedItem {
     pub guidance: String,
     /// Include chain that led here, when captured.
     pub include_chain: Vec<String>,
+    /// Template root call site `file:line`, when this is a
+    /// template-instantiation error (§5.17.4).
+    pub instantiation_root: Option<String>,
 }
 
 /// Build history for one iteration (§5.14.1 §4).
@@ -370,6 +373,9 @@ pub fn build_report(state: &PortState) -> PortReport {
                     assessment,
                     guidance,
                     include_chain: diag.include_chain.clone(),
+                    instantiation_root: diag
+                        .template_root()
+                        .map(|(file, line)| format!("{file}:{line}")),
                 }
             })
             .collect(),
@@ -479,6 +485,11 @@ pub fn render_markdown(report: &PortReport) -> String {
             out.push_str(&format!(
                 "  - Include chain: {}\n",
                 item.include_chain.join(" ← ")
+            ));
+        }
+        if let Some(root) = &item.instantiation_root {
+            out.push_str(&format!(
+                "  - Template root call site: `{root}` (fix there, not in the template definition)\n"
             ));
         }
     }

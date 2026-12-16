@@ -125,6 +125,9 @@ pub struct DetectionReport {
     /// repo-relative, when one was identified.
     #[serde(default)]
     pub main_header: Option<String>,
+    /// Files already mentioning QNX support (§5.17.3), capped at 10.
+    #[serde(default)]
+    pub existing_qnx_files: Vec<String>,
 }
 
 impl DetectionReport {
@@ -362,18 +365,211 @@ pub fn detect_build_systems(root: &Path) -> DetectionReport {
     let alternatives: Vec<DetectedBuildSystem> =
         iter.filter(|c| c.confidence > 70).collect();
 
+    let (header_only, main_header) = classify_header_only(root, &primary);
+
     DetectionReport {
         primary,
         alternatives,
         nested: scan_nested(root),
-        header_only: false,
-        main_header: None,
+        header_only,
+        main_header,
+        existing_qnx_files: scan_existing_qnx(root),
         cmake_analysis: if cmake_present {
             Some(analyze_cmake_lists(&root.join("CMakeLists.txt")))
         } else {
             None
         },
     }
+}
+
+/// Public headers directly under `include/` (repo-relative, sorted).
+/// Used by the header-only compile check (§5.17.1).
+pub fn public_headers(root: &Path) -> Vec<String> {
+    let include = root.join("include");
+    let mut out = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&include) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let is_header = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| matches!(e, "h" | "hh" | "hpp" | "hxx"));
+            if is_header {
+                if let Ok(rel) = path.strip_prefix(root) {
+                    out.push(rel.display().to_string().replace('\\', "/"));
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+fn cmake_has_compiled_targets(text: &str) -> bool {
+    // True when any add_executable/add_library command names a
+    // compilable source (.c/.cpp/.cc/.cxx/.C) before its close paren.
+    let bytes = text.as_bytes();
+    let mut search_from = 0usize;
+    while let Some(rel) = text[search_from..].find("add_executable").or_else(|| text[search_from..].find("add_library")) {
+        let start = search_from + rel;
+        let Some(open) = text[start..].find('(') else {
+            break;
+        };
+        let open = start + open;
+        let mut depth = 0i32;
+        let mut end = text.len();
+        for (i, &b) in bytes.iter().enumerate().skip(open) {
+            match b {
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = i;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let body = &text[open..end];
+        for ext in [".cpp", ".cxx", ".cc", ".c", ".C"] {
+            if body.contains(ext) {
+                return true;
+            }
+        }
+        search_from = end;
+    }
+    false
+}
+
+/// Header-only classification (§5.17.1): CMake without compiled
+/// targets, or a Direct fallback with no loose sources but with
+/// public headers.
+fn classify_header_only(root: &Path, primary: &DetectedBuildSystem) -> (bool, Option<String>) {
+    let headers = public_headers(root);
+    let header_only = match primary.system {
+        BuildSystem::Cmake => {
+            let text = read_lossy(&root.join("CMakeLists.txt"));
+            !cmake_has_compiled_targets(&text)
+        }
+        BuildSystem::Direct => primary.sources.is_empty() && !headers.is_empty(),
+        _ => false,
+    };
+    if !header_only {
+        return (false, None);
+    }
+    // Main header preference: include/<project>/*.h* (single),
+    // else a header whose stem matches the CMake project name,
+    // else the sole public header, else None (build falls back to
+    // including every public header).
+    let project = cmake_project_name(root);
+    let mut main_header: Option<String> = None;
+    if let Some(project) = &project {
+        let dir = root.join("include").join(project);
+        let mut nested: Vec<String> = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file()
+                    && path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| matches!(e, "h" | "hh" | "hpp" | "hxx"))
+                {
+                    if let Ok(rel) = path.strip_prefix(root) {
+                        nested.push(rel.display().to_string().replace('\\', "/"));
+                    }
+                }
+            }
+        }
+        nested.sort();
+        if nested.len() == 1 {
+            main_header = nested.into_iter().next();
+        }
+    }
+    if main_header.is_none() {
+        if let Some(project) = &project {
+            main_header = headers
+                .iter()
+                .find(|h| {
+                    Path::new(h)
+                        .file_stem()
+                        .is_some_and(|s| s.to_string_lossy() == *project)
+                })
+                .cloned();
+        }
+    }
+    if main_header.is_none() && headers.len() == 1 {
+        main_header = headers.into_iter().next();
+    }
+    (true, main_header)
+}
+
+fn cmake_project_name(root: &Path) -> Option<String> {
+    let text = read_lossy(&root.join("CMakeLists.txt"));
+    let pos = text.find("project(")?;
+    let rest = &text[pos + "project(".len()..];
+    let end = rest.find(|c: char| c.is_whitespace() || c == ')')?;
+    let name = rest[..end].trim();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+const QNX_MARKERS: [&str; 4] = ["__QNX__", "__QNXNTO__", "_QNX_SOURCE", "nto-qnx"];
+
+/// Bounded scan for existing QNX support (§5.17.3): source and CI
+/// files mentioning any QNX marker. Returns up to 10 repo-relative
+/// example paths, sorted.
+fn scan_existing_qnx(root: &Path) -> Vec<String> {
+    fn walk(dir: &Path, depth: usize, checked: &mut usize, out: &mut Vec<PathBuf>) {
+        if depth > 3 || out.len() >= 10 || *checked >= 400 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') && name != ".github" {
+                continue;
+            }
+            if path.is_dir() {
+                if name != ".git" && name != "build" {
+                    walk(&path, depth + 1, checked, out);
+                }
+                continue;
+            }
+            let is_source = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| matches!(e, "c" | "cc" | "cpp" | "cxx" | "h" | "hh" | "hpp" | "yml" | "yaml" | "cmake"));
+            if !is_source && name != "CMakeLists.txt" {
+                continue;
+            }
+            *checked += 1;
+            if QNX_MARKERS.iter().any(|m| read_lossy(&path).contains(m)) {
+                out.push(path);
+                if out.len() >= 10 {
+                    return;
+                }
+            }
+        }
+    }
+    let mut found: Vec<PathBuf> = Vec::new();
+    let mut checked = 0usize;
+    walk(root, 0, &mut checked, &mut found);
+    let mut rel: Vec<String> = found
+        .iter()
+        .map(|p| match p.strip_prefix(root) {
+            Ok(r) => r.display().to_string().replace('\\', "/"),
+            Err(_) => p.display().to_string(),
+        })
+        .collect();
+    rel.sort();
+    rel
 }
 
 /// §5.6.5 Makefile injection risks: patterns that may ignore the
@@ -637,6 +833,60 @@ mod tests {
         let report = detect_build_systems(tmp.path());
         assert_eq!(report.primary.system, BuildSystem::Direct);
         assert_eq!(report.primary.sources.len(), 2);
+    }
+
+    #[test]
+    fn header_only_nlohmann_shape_detected_with_main_header() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            tmp.path(),
+            "CMakeLists.txt",
+            "cmake_minimum_required(VERSION 3.21)\nproject(myjson)\nfind_package(nlohmann_json REQUIRED)\n",
+        );
+        write(
+            tmp.path(),
+            "include/nlohmann/json.hpp",
+            "#pragma once\nnamespace nlohmann { class json {}; }\n",
+        );
+        write(tmp.path(), "include/nlohmann/json_fwd.hpp", "#pragma once\n");
+        let report = detect_build_systems(tmp.path());
+        assert!(report.header_only, "{:?}", report);
+        assert_eq!(
+            report.main_header.as_deref(),
+            None,
+            "two headers in include/<project> -> no single main"
+        );
+
+        // Single-header project dir -> that header is the main one.
+        let tmp2 = tempfile::tempdir().unwrap();
+        write(
+            tmp2.path(),
+            "CMakeLists.txt",
+            "project(fmtx)\nadd_library(fmtx INTERFACE)\n",
+        );
+        write(tmp2.path(), "include/fmtx/core.hpp", "#pragma once\n");
+        let report2 = detect_build_systems(tmp2.path());
+        assert!(report2.header_only);
+        assert_eq!(report2.main_header.as_deref(), Some("include/fmtx/core.hpp"));
+    }
+
+    #[test]
+    fn existing_qnx_support_scanned() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            tmp.path(),
+            "CMakeLists.txt",
+            "project(demo)\nadd_executable(demo main.c)\n",
+        );
+        write(tmp.path(), "main.c", "int main(void){return 0;}\n");
+        write(
+            tmp.path(),
+            "src/platform.c",
+            "#if defined(__QNX__) || defined(__QNXNTO__)\n#endif\n",
+        );
+        let report = detect_build_systems(tmp.path());
+        assert_eq!(report.existing_qnx_files, vec!["src/platform.c".to_string()]);
+        assert!(!report.header_only);
     }
 
     #[test]

@@ -316,6 +316,7 @@ pub async fn run_pipeline(state: &mut PortState, svc: &PipelineServices<'_>) -> 
         &workspace,
         source,
         state.options.full_clone,
+        state.options.submodules,
         svc.runner,
         progress,
     )
@@ -471,7 +472,7 @@ pub async fn run_pipeline(state: &mut PortState, svc: &PipelineServices<'_>) -> 
     }
 
     // ---------------- Stages 6–9: auto-fix loop (§5.11) ----------------
-    let engine = crate::patch::PureRustFixEngine;
+    let engine = crate::patch::PureRustFixEngine::new();
     let mut rebuild_env = tool_outcome.environment.clone();
     let mut current_output = execution.output.clone();
     let mut consecutive_regressions: u32 = 0;

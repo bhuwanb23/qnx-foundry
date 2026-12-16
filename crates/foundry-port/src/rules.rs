@@ -1013,10 +1013,37 @@ fn resolve_conflicts(items: &mut Vec<FixPlanItem>, rules: &[Rule]) -> Vec<u32> {
 /// `repo` is the clone root; file texts are read for context checks
 /// (already-fixed probes, rules 23/24). Diagnostics should arrive in
 /// priority order (§5.8.5); the plan preserves cascade roots first.
-pub fn match_diagnostics(
+/// Cross-iteration cache of per-diagnostic winners (§5.16.2):
+/// keyed by (diagnostic id, file content hash, strategy). Only
+/// the message-match step is cached; probes, cascade suppression,
+/// conflict resolution, and ordering are recomputed every call
+/// (they depend on the whole diagnostic set / current files).
+#[derive(Debug, Default)]
+pub struct MatchCache {
+    map: HashMap<(u64, u64, u8), Option<(u32, HashMap<String, String>)>>,
+}
+
+fn strategy_key(strategy: FixStrategy) -> u8 {
+    match strategy {
+        FixStrategy::Patch => 0,
+        FixStrategy::Shim => 1,
+    }
+}
+
+fn text_hash(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Matches with an explicit cache (the pipeline reuses one cache
+/// across loop iterations, §5.16.2).
+pub fn match_diagnostics_cached(
     diagnostics: &[PortDiagnostic],
     repo: &Path,
     strategy: FixStrategy,
+    cache: &mut MatchCache,
 ) -> FixPlan {
     let rules = all_rules();
     let rule23 = rules.iter().find(|r| r.id == 23).unwrap();
@@ -1029,9 +1056,24 @@ pub fn match_diagnostics(
             .clone()
     };
 
-    // Per-diagnostic best match: (rule, captures).
+    // Per-diagnostic best match: (rule, captures), memoized (§5.16.2).
+    let rule_by_id: HashMap<u32, &Rule> =
+        rules.iter().map(|r| (u32::from(r.id), r)).collect();
     let mut best: Vec<Option<(&Rule, HashMap<String, String>)>> = vec![None; diagnostics.len()];
     for (idx, diag) in diagnostics.iter().enumerate() {
+        let hash = if diag.file == "<linker>" {
+            0
+        } else {
+            let text = file_text(&diag.file, &mut texts);
+            text_hash(&text)
+        };
+        let key = (diag.id, hash, strategy_key(strategy));
+        if let Some(cached) = cache.map.get(&key) {
+            best[idx] = cached
+                .as_ref()
+                .and_then(|(rule_id, captures)| rule_by_id.get(rule_id).map(|r| (*r, captures.clone())));
+            continue;
+        }
         let mut winner: Option<(&Rule, HashMap<String, String>)> = None;
         for rule in &rules {
             if rule.patterns.is_empty() {
@@ -1059,6 +1101,12 @@ pub fn match_diagnostics(
                 }
             }
         }
+        cache.map.insert(
+            key,
+            winner
+                .as_ref()
+                .map(|(rule, captures)| (u32::from(rule.id), captures.clone())),
+        );
         best[idx] = winner;
     }
 
@@ -1206,6 +1254,15 @@ pub fn match_diagnostics(
         suppressed,
         conflicts_dropped,
     }
+}
+
+/// One-shot matching with a fresh cache (tests, embedders).
+pub fn match_diagnostics(
+    diagnostics: &[PortDiagnostic],
+    repo: &Path,
+    strategy: FixStrategy,
+) -> FixPlan {
+    match_diagnostics_cached(diagnostics, repo, strategy, &mut MatchCache::default())
 }
 
 fn diag_message(diagnostics: &[PortDiagnostic], id: u64) -> &str {
@@ -1566,5 +1623,41 @@ mod tests {
         assert_eq!(dropped, vec![93]);
         // No real catalog rule declares conflicts today (§5.9.2 audit).
         assert!(all_rules().iter().all(|r| r.conflicts_with.is_empty()));
+    }
+
+    #[test]
+    fn perf_match_1000_diagnostics_cached_second_pass() {
+        // §5.16.3 target: <2s for 1000 diagnostics × 37 rules on an
+        // SDP host; debug-build bound here is 10× looser.
+        let tmp = tempfile::tempdir().unwrap();
+        let messages = [
+            "'accept4' was not declared in this scope",
+            "sys/epoll.h: No such file or directory",
+            "'SOCK_NONBLOCK' was not declared in this scope",
+            "'getrandom' was not declared in this scope",
+        ];
+        let diags: Vec<PortDiagnostic> = (0..1000)
+            .map(|i| {
+                let mut d = diag("src/x.c", messages[i % messages.len()]);
+                d.line = (i % 500) as u32 + 1;
+                d
+            })
+            .collect();
+        let mut cache = MatchCache::default();
+        let start = std::time::Instant::now();
+        let first = match_diagnostics_cached(&diags, tmp.path(), FixStrategy::Patch, &mut cache);
+        let first_elapsed = start.elapsed();
+        let start = std::time::Instant::now();
+        let second = match_diagnostics_cached(&diags, tmp.path(), FixStrategy::Patch, &mut cache);
+        let second_elapsed = start.elapsed();
+        assert_eq!(first.items.len(), second.items.len());
+        assert!(
+            first_elapsed.as_secs() < 15,
+            "first match pass took {first_elapsed:?}"
+        );
+        assert!(
+            second_elapsed.as_secs() < 15,
+            "cached match pass took {second_elapsed:?}"
+        );
     }
 }

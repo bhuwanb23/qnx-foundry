@@ -85,6 +85,10 @@ pub struct PortDiagnostic {
     pub continuations: Vec<String>,
     /// Undefined symbol for linker errors (§5.8.3 pass 5).
     pub symbol: Option<String>,
+    /// Template instantiation sites (`required from here` notes),
+    /// first = original call site (§5.17.4). Empty for plain errors.
+    #[serde(default)]
+    pub instantiation_sites: Vec<(String, u32)>,
     /// Identity hash over (file, line, first message line) — the same
     /// fingerprint the convergence check uses (§5.2.3), so iteration
     /// comparisons and dedup agree.
@@ -95,6 +99,12 @@ impl PortDiagnostic {
     /// First line of the message (continuations live separately).
     pub fn first_line(&self) -> &str {
         self.message.lines().next().unwrap_or("")
+    }
+
+    /// Original call site for template-instantiation errors
+    /// (§5.17.4): the first `required from here` location.
+    pub fn template_root(&self) -> Option<&(String, u32)> {
+        self.instantiation_sites.first()
     }
 
     /// Builds a diagnostic, computing `id` from the fingerprint inputs.
@@ -126,6 +136,7 @@ impl PortDiagnostic {
             include_chain,
             continuations,
             symbol,
+            instantiation_sites: Vec::new(),
             id,
         }
     }
@@ -222,6 +233,9 @@ pub fn priority_order(diagnostics: &[PortDiagnostic]) -> Vec<PortDiagnostic> {
     fn rank(diag: &PortDiagnostic) -> u8 {
         match categorize(diag) {
             DiagCategory::MissingHeader(_) => 0,
+            // Template-instantiation errors (§5.17.4) come right
+            // after plain cascade roots, at the linker tier.
+            _ if !diag.instantiation_sites.is_empty() => 1,
             DiagCategory::LinkerError | DiagCategory::UndefinedSymbol(_) => 1,
             _ if diag.severity == DiagSeverity::FatalError => 2,
             _ => 3,
@@ -285,7 +299,7 @@ fn code_suffix_re() -> &'static Regex {
 fn include_context_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"^(?:In file included from|from)\s+(?P<loc>.+?):\d+(?::\d+)?:\s*$").unwrap()
+        Regex::new(r"^(?:In file included from|from)\s+(?P<loc>.+?):\d+(?::\d+)?\s*,?:?\s*$").unwrap()
     })
 }
 
@@ -460,7 +474,32 @@ pub fn parse_diagnostics(output: &str, repo_root: &Path) -> Vec<PortDiagnostic> 
             }
         }
     }
+    // Template chains (§5.17.4): pull `required from here` sites out
+    // of the grouped continuations.
+    for diag in &mut diagnostics {
+        diag.instantiation_sites = extract_instantiation_sites(&diag.continuations, repo_root);
+    }
     diagnostics
+}
+
+/// Extracts `required from here` locations from continuation lines
+/// (§5.17.4), outermost call site first.
+fn extract_instantiation_sites(continuations: &[String], repo_root: &Path) -> Vec<(String, u32)> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"^(?P<file>.+?):(?P<line>\d+)(?::\d+)?:.*required from here").unwrap()
+    });
+    let mut sites = Vec::new();
+    for line in continuations {
+        if let Some(caps) = re.captures(line.trim()) {
+            let file = normalize_path(caps["file"].trim(), repo_root);
+            let line_no: u32 = caps["line"].parse().unwrap_or(0);
+            if !sites.contains(&(file.clone(), line_no)) {
+                sites.push((file, line_no));
+            }
+        }
+    }
+    sites
 }
 
 #[cfg(test)]
@@ -614,6 +653,70 @@ src/other.c:1:1: error: something else\n";
         assert_eq!(
             fingerprint_set(&diags),
             HashSet::from([diags[0].id])
+        );
+    }
+
+    #[test]
+    fn perf_parse_1000_diagnostics() {
+        // §5.16.3 target: <1s for 1000 diagnostics on an SDP host;
+        // debug-build bound here is 10× looser.
+        let mut out = String::new();
+        for i in 0..1000 {
+            out.push_str(&format!(
+                "src/f{}.c:{}:5: error: 'sym{i}' was not declared in this scope\n",
+                i % 50,
+                i + 1
+            ));
+        }
+        let start = std::time::Instant::now();
+        let diags = parse_diagnostics(&out, &root());
+        let elapsed = start.elapsed();
+        assert_eq!(diags.len(), 1000);
+        assert!(elapsed.as_secs() < 10, "parse took {elapsed:?}");
+    }
+
+    #[test]
+    fn template_chain_extracts_instantiation_sites() {
+        // §5.17.4: gcc-style chain — error at the template
+        // definition, `required from here` notes down to the call.
+        let out = "\
+include/wrap.hpp:42:9: error: no matching function for call to 'boost(value)'\n\
+include/wrap.hpp: In instantiation of 'wrapper<T>::run()':\n\
+src/main.cpp:17:3: note:   required from here\n\
+src/main.cpp:23:5: note:   required from here\n";
+        let diags = parse_diagnostics(out, &root());
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        let diag = &diags[0];
+        assert_eq!(diag.file, "include/wrap.hpp");
+        assert_eq!(
+            diag.template_root(),
+            Some(&("src/main.cpp".to_string(), 17)),
+            "{diag:?}"
+        );
+        assert_eq!(diag.instantiation_sites.len(), 2);
+    }
+
+    #[test]
+    fn circular_include_chain_is_recorded_in_order() {
+        // §5.17.5: a.h includes b.h includes a.h; the fatal error's
+        // chain must preserve outermost-first order.
+        let out = "\
+In file included from src/a.h:3,\n\
+                 from src/b.h:7,\n\
+                 from src/main.c:1:\n\
+src/b.h:2:10: fatal error: sys/epoll.h: No such file or directory\n";
+        let diags = parse_diagnostics(out, &root());
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].file, "src/b.h");
+        assert_eq!(
+            diags[0].include_chain,
+            vec![
+                "src/a.h".to_string(),
+                "src/b.h".to_string(),
+                "src/main.c".to_string()
+            ],
+            "{:?}",
+            diags[0]
         );
     }
 }

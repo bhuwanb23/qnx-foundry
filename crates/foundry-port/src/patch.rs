@@ -1499,7 +1499,7 @@ fn apply_to_file(
         }
     }
     if accepted.is_empty() {
-        return;
+        return report;
     }
 
     // Apply bottom-up on the in-memory text.
@@ -1518,7 +1518,7 @@ fn apply_to_file(
                 reason: format!("patched text failed structural validation: {reason}"),
             });
         }
-        return;
+        return report;
     }
 
     if let Err(e) = std::fs::write(&path, &new_text) {
@@ -1529,7 +1529,7 @@ fn apply_to_file(
                 reason: format!("could not write file: {e}"),
             });
         }
-        return;
+        return report;
     }
 
     report.modified_files.push(path);
@@ -1540,6 +1540,7 @@ fn apply_to_file(
             description: describe(item),
         });
     }
+    report
 }
 
 // ---------------------------------------------------------------------
@@ -1953,7 +1954,7 @@ mod tests {
             suppressed: Vec::new(),
             conflicts_dropped: Vec::new(),
         };
-        PureRustFixEngine.apply(repo, &plan, &ctx)
+        PureRustFixEngine::new().apply(repo, &plan, &ctx)
     }
 
     fn write(dir: &Path, rel: &str, contents: &str) {
@@ -2130,6 +2131,32 @@ mod tests {
     }
 
     #[test]
+    fn elif_qnx_branch_not_duplicated_when_already_present() {
+        // §5.17.3: a file that already has QNX support must not
+        // gain a second `#elif defined(__QNX__)` branch.
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            tmp.path(),
+            "src/a.c",
+            "#if defined(__linux__)\nint l(void){return 1;}\n#elif defined(__QNX__)\nint l(void){return 2;}\n#else\nint l(void){return 0;}\n#endif\n",
+        );
+        let report = apply(
+            tmp.path(),
+            vec![item(24, "src/a.c", 1, FixAction::AddElifQnxBranch)],
+            FixStrategy::Patch,
+        );
+        let text = read(tmp.path(), "src/a.c");
+        assert_eq!(
+            text.matches("#elif defined(__QNX__)").count(),
+            1,
+            "duplicate QNX branch inserted: {text}"
+        );
+        // The existing branch is untouched (item may apply as a
+        // no-op edit or be rejected — either way exactly one).
+        let _ = report;
+    }
+
+    #[test]
     fn shim_mode_adds_include_and_leaves_calls() {
         let tmp = tempfile::tempdir().unwrap();
         write(
@@ -2280,5 +2307,46 @@ mod tests {
         assert!(FixAction::AddLinkFlag("-lsocket".into()).is_link_action());
         assert!(!FixAction::AddElifQnxBranch.is_link_action());
         let _ = RuleCategory::Linker; // keep import honest in tests
+    }
+
+    #[test]
+    fn perf_apply_100_items_across_50_files_parallel() {
+        // §5.16.3 target: <5s for 100 patches across 50 files on an
+        // SDP host; debug-build bound here is 4× looser.
+        let tmp = tempfile::tempdir().unwrap();
+        let mut items = Vec::new();
+        for i in 0..50 {
+            let file = format!("src/f{i}.c");
+            write(
+                tmp.path(),
+                &file,
+                &format!(
+                    "#include <sys/socket.h>\nint f{i}(void){{ int fd = accept4(s, 0, 0, SOCK_NONBLOCK); return fd; }}\n"
+                ),
+            );
+            items.push(item(
+                15,
+                &file,
+                2,
+                FixAction::ReplaceCall {
+                    kind: CallReplacement::Accept4,
+                },
+            ));
+            items.push(item(
+                17,
+                &file,
+                2,
+                FixAction::InsertDefineGuard {
+                    name: "SOCK_NONBLOCK".into(),
+                    value: "0".into(),
+                },
+            ));
+        }
+        let start = std::time::Instant::now();
+        let report = apply(tmp.path(), items, FixStrategy::Patch);
+        let elapsed = start.elapsed();
+        assert_eq!(report.modified_files.len(), 50, "{report:?}");
+        assert!(report.applied.len() >= 50, "{report:?}");
+        assert!(elapsed.as_secs() < 20, "apply took {elapsed:?}");
     }
 }

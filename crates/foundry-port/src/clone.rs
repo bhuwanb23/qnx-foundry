@@ -81,6 +81,7 @@ pub async fn clone_repository(
     workspace: &Path,
     source_url: &str,
     full_clone: bool,
+    submodules: bool,
     runner: &dyn Runner,
     progress: &dyn ProgressReporter,
 ) -> Result<CloneOutcome, CloneError> {
@@ -139,6 +140,42 @@ pub async fn clone_repository(
                 }
             };
             return Err(CloneError::Failed(detail));
+        }
+
+        // Submodules (§5.17.2): initialize after cloning so the
+        // port sees the full tree. Local-path/file sources need
+        // the file-protocol allowance; network sources do not.
+        if submodules && dest.join(".gitmodules").is_file() {
+            progress.note("Initializing git submodules…");
+            let local_source =
+                Path::new(source_url).exists() || source_url.starts_with("file://");
+            let mut spec = CommandSpec::new("git");
+            if local_source {
+                spec = spec.arg("-c").arg("protocol.file.allow=always");
+            }
+            let spec = spec
+                .arg("submodule")
+                .arg("update")
+                .arg("--init")
+                .cwd(&dest)
+                .timeout_secs(1800);
+            let output = runner
+                .run(&spec)
+                .await
+                .map_err(|e| CloneError::Failed(e.to_string()))?;
+            if !output.success() {
+                let detail = {
+                    let stderr = output.stderr.trim();
+                    if stderr.is_empty() {
+                        output.stdout.trim().to_string()
+                    } else {
+                        stderr.to_string()
+                    }
+                };
+                return Err(CloneError::Failed(format!(
+                    "submodule initialization failed: {detail}"
+                )));
+            }
         }
     }
 
@@ -230,6 +267,7 @@ mod tests {
             &workspace,
             src.to_str().unwrap(),
             false,
+            true,
             &SystemRunner,
             &progress,
         )
@@ -260,6 +298,7 @@ mod tests {
             &workspace,
             src.to_str().unwrap(),
             true,
+            true,
             &SystemRunner,
             &progress,
         )
@@ -280,6 +319,7 @@ mod tests {
             &workspace,
             src.to_str().unwrap(),
             false,
+            true,
             &SystemRunner,
             &progress,
         )
@@ -289,6 +329,7 @@ mod tests {
             &workspace,
             src.to_str().unwrap(),
             false,
+            true,
             &SystemRunner,
             &progress,
         )
@@ -306,6 +347,7 @@ mod tests {
             &workspace,
             src.to_str().unwrap(),
             false,
+            true,
             &SystemRunner,
             &progress,
         )
@@ -331,12 +373,82 @@ mod tests {
             &workspace,
             src.to_str().unwrap(),
             false,
+            true,
             &SystemRunner,
             &progress,
         )
         .await
         .unwrap_err();
         assert_eq!(err, CloneError::EmptyRepository);
+    }
+
+    fn git_cmd(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[tokio::test]
+    async fn submodules_initialized_unless_opted_out() {
+        let tmp = tempfile::tempdir().unwrap();
+        let inner = make_fixture(&tmp.path().join("inner"), 1);
+        let outer_dir = tmp.path().join("outer");
+        let git = Git::with_bin("git");
+        git.init(&outer_dir).unwrap();
+        std::fs::write(outer_dir.join("app.c"), "int main(void){return 0;}\n").unwrap();
+        git_cmd(
+            &outer_dir,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                inner.to_str().unwrap(),
+                "vendor/inner",
+            ],
+        );
+        git.stage(&outer_dir, &[outer_dir.join("app.c"), outer_dir.join(".gitmodules")])
+            .unwrap();
+        git.commit(&outer_dir, "outer with submodule", Some(("Test", "t@example.com")))
+            .unwrap();
+
+        // Default: initialised.
+        let progress = PlainProgress::new(false);
+        let ws1 = tmp.path().join("ws1");
+        std::fs::create_dir_all(&ws1).unwrap();
+        let outcome = clone_repository(
+            &ws1,
+            outer_dir.to_str().unwrap(),
+            false,
+            true,
+            &SystemRunner,
+            &progress,
+        )
+        .await
+        .unwrap();
+        assert!(outcome.repo_path.join("vendor/inner/file0.c").is_file());
+
+        // --no-submodules: skipped.
+        let ws2 = tmp.path().join("ws2");
+        std::fs::create_dir_all(&ws2).unwrap();
+        let outcome2 = clone_repository(
+            &ws2,
+            outer_dir.to_str().unwrap(),
+            false,
+            false,
+            &SystemRunner,
+            &progress,
+        )
+        .await
+        .unwrap();
+        assert!(!outcome2.repo_path.join("vendor/inner/file0.c").is_file());
     }
 
     #[test]
