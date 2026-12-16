@@ -65,7 +65,10 @@ enum Commands {
         action: Option<commands::analyze::AnalyzeAction>,
     },
     /// Boot, deploy to, and stop QNX QEMU instances (Phase 8).
-    Qemu,
+    Qemu {
+        #[command(subcommand)]
+        action: Option<commands::qemu::QemuAction>,
+    },
     /// Capture and summarize a QNX tracelogger trace (Phase 9).
     Trace,
     /// Live terminal dashboard (Phase 10).

@@ -1,65 +1,97 @@
 //! QEMU instance lifecycle.
 //!
-//! One JSON state file per named instance records the PID, the SSH port,
-//! and the boot status. Every command reads that file instead of scanning
-//! the process table, so a second terminal sees the same truth.
+//! Phase 8 (spec 8.1-8.4) evolved the Phase 5 manager: instances are
+//! recorded as one JSON state file per named instance in a per-user state
+//! directory, written by every command and read by every other command, so
+//! a second terminal always sees the same truth. Writes are serialized by
+//! a per-instance advisory lock and applied by temp-file + atomic rename.
 //!
 //! The manager takes injectable [`VmBackend`] and [`HealthProbe`] traits,
 //! so the whole lifecycle (boot, wait, timeout, stop) is tested without
 //! QEMU or a QNX image.
 
+use std::collections::HashSet;
+use std::fs::OpenOptions;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use tokio::net::TcpListener;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
 
 use crate::config::{Arch, Config};
 use crate::proc::CommandSpec;
 
-/// Lifecycle state stored on disk.
+/// Lifecycle state stored on disk (spec 8.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum InstanceStatus {
-    /// Process started, SSH not confirmed yet.
-    Booting,
+    /// Boot in progress; SSH not confirmed yet. Legacy Phase 5 state
+    /// files used `BOOTING`, accepted as an alias on read.
+    #[serde(alias = "BOOTING")]
+    Starting,
     /// SSH answered; safe to deploy.
     Ready,
+    /// Shutdown requested; the process is being stopped.
+    Stopping,
     /// Process is gone.
     Stopped,
+    /// Boot failed unrecoverably.
+    Error,
 }
 
 impl InstanceStatus {
     /// Uppercase name used in state files.
     pub fn as_str(self) -> &'static str {
         match self {
-            InstanceStatus::Booting => "BOOTING",
+            InstanceStatus::Starting => "STARTING",
             InstanceStatus::Ready => "READY",
+            InstanceStatus::Stopping => "STOPPING",
             InstanceStatus::Stopped => "STOPPED",
+            InstanceStatus::Error => "ERROR",
         }
     }
 }
 
-/// Contents of one instance state file.
+/// Contents of one instance state file (spec 8.1). Every field is always
+/// emitted; unavailable values are JSON `null`, never omitted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstanceState {
-    /// Logical name, unique per machine.
+    /// Logical instance name, unique per machine.
     pub name: String,
-    /// QEMU process id.
-    pub pid: u32,
-    /// Target architecture of the VM.
-    pub arch: Arch,
+    /// Current lifecycle status.
+    pub status: InstanceStatus,
+    /// QEMU process id; `null` when stopped or errored.
+    pub pid: Option<u32>,
     /// Host port forwarded to guest port 22.
     pub ssh_port: u16,
-    /// Disk image that was booted.
-    pub image: PathBuf,
-    /// Boot time, seconds since the Unix epoch.
-    pub booted_at_unix: u64,
-    /// Current status.
-    pub status: InstanceStatus,
+    /// QMP monitor port; `null` when QMP is unavailable.
+    pub qmp_port: Option<u16>,
+    /// Target architecture of the VM.
+    pub arch: Arch,
+    /// Disk or IFS image that was booted.
+    pub image_path: PathBuf,
+    /// When the boot completed (ISO 8601 UTC); set from the STARTING write.
+    pub boot_time_utc: String,
+    /// Last state-file write (ISO 8601 UTC).
+    pub last_active_utc: String,
+    /// True when a hardware accelerator (KVM/HVF/WHPX) was enabled.
+    pub kvm_enabled: bool,
+    /// RAM given to the instance, in MiB.
+    pub memory_mb: u32,
+    /// Extra flags passed through `--qemu-flag`.
+    pub extra_flags: Vec<String>,
+    /// Version of the `foundry` binary that wrote this file.
+    pub foundry_version: String,
+}
+
+/// Current UTC time formatted as ISO 8601 (`2026-12-16T11:34:00Z`).
+fn iso_now() -> String {
+    chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
 impl InstanceState {
@@ -68,13 +100,20 @@ impl InstanceState {
         format!("ssh -p {} {}@127.0.0.1", self.ssh_port, user)
     }
 
-    /// Seconds since boot at `now`.
-    pub fn uptime_secs(&self, now: SystemTime) -> u64 {
-        let now = now
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        now.saturating_sub(self.booted_at_unix)
+    /// Seconds since `boot_time_utc`, or 0 when it is missing/unparseable.
+    pub fn uptime_secs(&self) -> u64 {
+        match chrono::DateTime::parse_from_rfc3339(&self.boot_time_utc) {
+            Ok(boot) => chrono::Utc::now()
+                .signed_duration_since(boot.with_timezone(&chrono::Utc))
+                .num_seconds()
+                .max(0) as u64,
+            Err(_) => 0,
+        }
+    }
+
+    /// Stamps `last_active_utc` with the current time. Call before saving.
+    pub fn touch(&mut self) {
+        self.last_active_utc = iso_now();
     }
 }
 
@@ -90,7 +129,17 @@ impl InstanceStore {
         Self { dir: dir.into() }
     }
 
-    /// Directory that holds the state files.
+    /// Default state directory: `<data>/qnx-foundry/instances` under the
+    /// OS data dir (Linux `~/.local/share`, macOS `~/Library/Application
+    /// Support`, Windows `%APPDATA%`, spec 8.1).
+    pub fn default_dir() -> PathBuf {
+        match dirs::data_dir() {
+            Some(base) => base.join("qnx-foundry").join("instances"),
+            None => PathBuf::from(".local/share/qnx-foundry/instances"),
+        }
+    }
+
+    /// Directory holding the state files.
     pub fn dir(&self) -> &Path {
         &self.dir
     }
@@ -118,16 +167,37 @@ impl InstanceStore {
         Ok(self.dir.join(format!("{name}.json")))
     }
 
+    /// Path of the advisory lock file for `name`.
+    pub fn lock_path(&self, name: &str) -> Result<PathBuf> {
+        Self::validate_name(name)?;
+        Ok(self.dir.join(format!("{name}.lock")))
+    }
+
     /// Writes (or replaces) the state file.
+    ///
+    /// The write is serialized with other writers of the same instance via
+    /// an exclusive advisory lock on `<name>.lock` (spec 8.1), then applied
+    /// by writing a temp file in the same directory and atomically renaming
+    /// it over the target, so lock-free readers never see a torn file.
     pub fn save(&self, state: &InstanceState) -> Result<()> {
         let path = self.path_for(&state.name)?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("could not create {}", parent.display()))?;
         }
+        let _lock = InstanceLock::acquire(&self.dir, &state.name)?;
         let text = serde_json::to_string_pretty(state)?;
-        std::fs::write(&path, text)
-            .with_context(|| format!("could not write {}", path.display()))?;
+        let tmp = self.dir.join(format!(
+            "{}.json.tmp.{}",
+            state.name,
+            std::process::id()
+        ));
+        std::fs::write(&tmp, &text)
+            .with_context(|| format!("could not write {}", tmp.display()))?;
+        if let Err(err) = std::fs::rename(&tmp, &path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err).with_context(|| format!("could not replace {}", path.display()));
+        }
         Ok(())
     }
 
@@ -155,6 +225,9 @@ impl InstanceStore {
     }
 
     /// Reads every state file in the directory, sorted by name.
+    ///
+    /// Termination states (STOPPED/ERROR) are reported, not pruned: per
+    /// spec 8.1 those files persist until the next boot of the same name.
     pub fn list(&self) -> Result<Vec<InstanceState>> {
         if !self.dir.is_dir() {
             return Ok(Vec::new());
@@ -175,100 +248,508 @@ impl InstanceStore {
     }
 }
 
-/// Picks a free TCP port at or above `start`.
+/// Exclusive advisory lock on `<name>.lock`, held only during a write.
 ///
-/// Tries `attempts` consecutive ports. Binding is the only reliable test
-/// for "free" that works the same on Linux, macOS, and Windows.
-pub async fn allocate_port(start: u16, attempts: u16) -> Result<u16> {
-    let attempts = attempts.max(1);
-    for offset in 0..attempts {
-        let Some(port) = start.checked_add(offset) else {
-            break;
-        };
-        if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)).await {
-            drop(listener);
+/// Implemented with an atomic `create_new` spin (plus stale reclaim after
+/// 10 s, since a held lock takes milliseconds): a portable std-only
+/// stand-in for POSIX `flock` / Windows `LockFileEx` with the same
+/// observable behavior for this single-user, single-host state directory.
+/// A half-written state file is impossible regardless, because writes go
+/// through temp file + atomic rename and reads never take the lock.
+struct InstanceLock {
+    path: PathBuf,
+}
+
+impl InstanceLock {
+    fn acquire(dir: &Path, name: &str) -> Result<Self> {
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("could not create {}", dir.display()))?;
+        let path = dir.join(format!("{name}.lock"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut file) => {
+                    let _ = writeln!(file, "{}", std::process::id());
+                    return Ok(Self { path });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if lock_is_stale(&path) {
+                        let _ = std::fs::remove_file(&path);
+                        continue;
+                    }
+                    if Instant::now() >= deadline {
+                        bail!(
+                            "timed out waiting for the lock on instance '{name}' ({})",
+                            path.display()
+                        );
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => {
+                    return Err(err)
+                        .with_context(|| format!("could not lock {}", path.display()));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// True when the lock file is older than the reclaim threshold (a writer
+/// crashed while holding it; live writes take milliseconds).
+fn lock_is_stale(path: &Path) -> bool {
+    match std::fs::metadata(path).and_then(|m| m.modified()) {
+        Ok(modified) => modified
+            .elapsed()
+            .map(|age| age > Duration::from_secs(10))
+            .unwrap_or(false),
+        Err(_) => false,
+    }
+}
+
+/// SSH host-port range managed by foundry (spec 8.2).
+pub const SSH_PORT_RANGE: (u16, u16) = (10022, 10122);
+/// QMP host-port range managed by foundry (spec 8.2).
+pub const QMP_PORT_RANGE: (u16, u16) = (10222, 10322);
+
+/// Ports reserved by instances that are starting or ready: their SSH and
+/// QMP ports must not be handed to a new instance (spec 8.2).
+pub fn reserved_ports(store: &InstanceStore) -> Result<HashSet<u16>> {
+    let mut reserved = HashSet::new();
+    for state in store.list()? {
+        if matches!(state.status, InstanceStatus::Starting | InstanceStatus::Ready) {
+            reserved.insert(state.ssh_port);
+            if let Some(qmp) = state.qmp_port {
+                reserved.insert(qmp);
+            }
+        }
+    }
+    Ok(reserved)
+}
+
+/// Picks the lowest port in `range` that is neither reserved nor currently
+/// bound on 127.0.0.1. The probe listener is closed immediately; the race
+/// window before QEMU binds is accepted by the spec and covered by the
+/// boot retry loop.
+pub async fn allocate_in_range(range: (u16, u16), reserved: &HashSet<u16>) -> Result<u16> {
+    for port in range.0..=range.1 {
+        if reserved.contains(&port) {
+            continue;
+        }
+        if TcpListener::bind(("127.0.0.1", port)).await.is_ok() {
             return Ok(port);
         }
     }
     bail!(
-        "no free SSH port found in {}..{}; stop a running instance or set qemu.ssh_port",
-        start,
-        start.saturating_add(attempts - 1)
+        "no free port in the managed range {}-{}; stop a running instance or free a port in that range",
+        range.0,
+        range.1
     )
 }
 
-/// Builds the QEMU command for one instance. Pure: no process is started.
-pub fn build_qemu_command(
-    config: &Config,
-    name: &str,
-    arch: Arch,
-    image: &Path,
-    ssh_port: u16,
-) -> CommandSpec {
-    let memory = config.qemu.memory_mb;
-    let mut spec = CommandSpec::new(config.qemu.binary_for(arch))
-        .arg("-name")
-        .arg(format!("foundry-{name}"))
-        .arg("-m")
-        .arg(format!("{memory}M"))
-        .arg("-smp")
-        .arg("2");
-
-    match arch {
-        Arch::X86_64 => {
-            spec = spec.arg("-machine").arg("q35");
-        }
-        Arch::Aarch64 => {
-            spec = spec
-                .arg("-machine")
-                .arg("virt")
-                .arg("-cpu")
-                .arg("cortex-a57");
-        }
-    }
-
-    if use_kvm(arch) {
-        spec = spec.arg("-accel").arg("kvm");
-    }
-
-    spec = spec
-        .arg("-drive")
-        .arg(format!("file={},if=virtio,format=qcow2", image.display()))
-        .arg("-netdev")
-        .arg(format!("user,id=n0,hostfwd=tcp:127.0.0.1:{ssh_port}-:22"))
-        .arg("-device")
-        .arg("virtio-net-pci,netdev=n0");
-
-    if config.qemu.headless {
-        spec = spec.arg("-nographic");
-    } else {
-        spec = spec
-            .arg("-display")
-            .arg("default")
-            .arg("-serial")
-            .arg("mon:stdio");
-    }
-
-    spec
+/// Allocates the SSH host port for a new instance (spec 8.2). Exhaustion
+/// is an error naming the range.
+pub async fn allocate_ssh_port(store: &InstanceStore) -> Result<u16> {
+    let reserved = reserved_ports(store)?;
+    allocate_in_range(SSH_PORT_RANGE, &reserved).await
 }
 
-/// True when KVM can be used for `arch` on this host.
-pub fn use_kvm(arch: Arch) -> bool {
-    if !cfg!(target_os = "linux") {
+/// Allocates the QMP host port for a new instance (spec 8.2). Exhaustion
+/// degrades to `None`: QMP is optional and stop falls back to signals.
+pub async fn allocate_qmp_port(store: &InstanceStore) -> Result<Option<u16>> {
+    let reserved = reserved_ports(store)?;
+    Ok(allocate_in_range(QMP_PORT_RANGE, &reserved).await.ok())
+}
+
+/// Boot format of a QNX image, as sniffed from its first bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageFormat {
+    /// QNX IFS image (magic `EB 7E 57 49`): booted with `-kernel`.
+    Ifs,
+    /// ELF executable (magic `7F 45 4C 46`): booted with `-kernel`.
+    Elf,
+    /// Anything else: treated as a raw disk image (`-drive ...,format=raw`).
+    Disk,
+}
+
+/// Result of sniffing an image file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageInfo {
+    /// Detected format.
+    pub format: ImageFormat,
+    /// Architecture from the ELF header, when determinable. IFS images
+    /// carry their CPU type at an offset the Phase 8 spec does not pin
+    /// down, so IFS sniffing reports the format only (documented
+    /// deviation; arch resolution falls through to config).
+    pub arch: Option<Arch>,
+}
+
+/// Pure sniffing over a byte prefix (unit-testable without files).
+pub fn sniff_bytes(bytes: &[u8]) -> ImageInfo {
+    if bytes.len() >= 4 && bytes[..4] == [0xeb, 0x7e, 0x57, 0x49] {
+        return ImageInfo {
+            format: ImageFormat::Ifs,
+            arch: None,
+        };
+    }
+    if bytes.len() >= 19 && bytes[..4] == [0x7f, b'E', b'L', b'F'] {
+        // e_machine, little-endian low byte at offset 18.
+        let arch = match bytes[18] {
+            0x3e => Some(Arch::X86_64),
+            0xb7 => Some(Arch::Aarch64),
+            _ => None,
+        };
+        return ImageInfo {
+            format: ImageFormat::Elf,
+            arch,
+        };
+    }
+    ImageInfo {
+        format: ImageFormat::Disk,
+        arch: None,
+    }
+}
+
+/// Sniffs an image file's first bytes. Also serves as the preflight
+/// readability check: an unreadable image is an error here.
+pub fn sniff_image(path: &Path) -> Result<ImageInfo> {
+    let mut file = std::fs::File::open(path)
+        .with_context(|| format!("could not read image {}", path.display()))?;
+    let mut head = [0u8; 64];
+    let n = file
+        .read(&mut head)
+        .with_context(|| format!("could not read image {}", path.display()))?;
+    Ok(sniff_bytes(&head[..n]))
+}
+
+/// Hardware acceleration mode for the QEMU command line (spec 8.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Accel {
+    /// Linux KVM.
+    Kvm,
+    /// macOS Hypervisor.framework.
+    Hvf,
+    /// Windows Hypervisor Platform (WHPX).
+    Whpx,
+    /// Software emulation (TCG).
+    Tcg,
+}
+
+impl Accel {
+    /// Value for QEMU's `-accel` option.
+    pub fn qemu_arg(self) -> &'static str {
+        match self {
+            Accel::Kvm => "kvm",
+            Accel::Hvf => "hvf",
+            Accel::Whpx => "whpx",
+            Accel::Tcg => "tcg,tb-size=512",
+        }
+    }
+
+    /// Short name for display.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Accel::Kvm => "kvm",
+            Accel::Hvf => "hvf",
+            Accel::Whpx => "whpx",
+            Accel::Tcg => "tcg",
+        }
+    }
+}
+
+/// Detects the best acceleration for `arch` on this host (spec 8.3).
+/// `disable` (`--no-kvm`) forces TCG.
+pub fn detect_accel(arch: Arch, disable: bool) -> Accel {
+    #[cfg(not(target_os = "linux"))]
+    let _ = arch; // only the Linux KVM probe compares architectures
+    if disable {
+        return Accel::Tcg;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if host_arch() == Some(arch) && kvm_accessible() {
+            return Accel::Kvm;
+        }
+    }
+    #[cfg(windows)]
+    {
+        if whpx_available() {
+            return Accel::Whpx;
+        }
+    }
+    // macOS HVF: no framework probe is available in the locked dependency
+    // set, so this pass degrades to TCG (documented deviation).
+    Accel::Tcg
+}
+
+#[cfg(target_os = "linux")]
+fn host_arch() -> Option<Arch> {
+    match std::env::consts::ARCH {
+        "x86_64" => Some(Arch::X86_64),
+        "aarch64" => Some(Arch::Aarch64),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn kvm_accessible() -> bool {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/kvm")
+        .is_ok()
+}
+
+/// WHPX presence probe: the spec-named registry key must open. (The key's
+/// mere presence is the documented detection call; NOT VERIFIED against a
+/// WHPX host in this environment.)
+#[cfg(windows)]
+fn whpx_available() -> bool {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, HKEY_LOCAL_MACHINE, KEY_READ,
+    };
+    let subkey: Vec<u16> = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Virtualization"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut hkey = std::ptr::null_mut();
+    let rc = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey.as_ptr(), 0, KEY_READ, &mut hkey) };
+    if rc != 0 {
         return false;
     }
-    let host_matches = matches!(
-        (arch, std::env::consts::ARCH),
-        (Arch::X86_64, "x86_64") | (Arch::Aarch64, "aarch64")
-    );
-    host_matches && Path::new("/dev/kvm").exists()
+    unsafe {
+        RegCloseKey(hkey);
+    }
+    true
+}
+
+/// Resolves the QEMU binary for `arch` (spec 8.3): a configured path must
+/// exist; a bare program name is looked up on PATH.
+pub fn resolve_qemu_binary(config: &Config, arch: Arch) -> Result<PathBuf> {
+    let binary = config.qemu.binary_for(arch);
+    if binary.components().count() > 1 {
+        if binary.is_file() {
+            return Ok(binary.to_path_buf());
+        }
+        bail!(
+            "QEMU binary '{}' (qemu.qemu_{}) does not exist; install QEMU or fix the configured path",
+            binary.display(),
+            arch.as_str()
+        );
+    }
+    crate::paths::find_in_path(&binary.to_string_lossy()).with_context(|| {
+        format!(
+            "QEMU binary '{}' not found on PATH; install QEMU or set qemu.qemu_{} to its path",
+            binary.display(),
+            arch.as_str()
+        )
+    })
+}
+
+/// Extracts the `x.y.z` version from `qemu-system-* --version` output.
+/// Returns `None` when no dotted-numeric token is present.
+pub fn parse_qemu_version(text: &str) -> Option<String> {
+    for token in text.split_whitespace() {
+        let token = token.trim_matches(|c: char| !(c.is_ascii_digit() || c == '.'));
+        let parts: Vec<&str> = token.split('.').collect();
+        if parts.len() >= 3
+            && parts[..3]
+                .iter()
+                .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+        {
+            return Some(parts[..3].join("."));
+        }
+    }
+    None
+}
+
+fn version_tuple(v: &str) -> (u32, u32, u32) {
+    let mut it = v.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
+    (
+        it.next().unwrap_or(0),
+        it.next().unwrap_or(0),
+        it.next().unwrap_or(0),
+    )
+}
+
+/// True when `v` sorts below `other` as a dotted version.
+pub fn version_lt(v: &str, other: &str) -> bool {
+    version_tuple(v) < version_tuple(other)
+}
+
+/// Runs `<binary> --version` and parses the result; `None` when the probe
+/// cannot run or parse (the caller warns, never fails, on old versions).
+pub fn probe_qemu_version(binary: &Path) -> Option<String> {
+    let out = std::process::Command::new(binary)
+        .arg("--version")
+        .output()
+        .ok()?;
+    parse_qemu_version(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Usual EDK2 firmware locations for aarch64 (spec 8.3), tried in order.
+pub const AARCH64_BIOS_CANDIDATES: &[&str] = &[
+    "/usr/share/qemu/edk2-aarch64-code.fd",
+    "/usr/share/AAVMF/AAVMF_CODE.fd",
+    "/usr/share/qemu-efi-aarch64/QEMU_EFI.fd",
+];
+
+/// Resolves the aarch64 `-bios` firmware (spec 8.3): explicit `--bios`
+/// must exist (error otherwise); a configured path that exists wins;
+/// otherwise the usual EDK2 locations are probed. `None` means "boot
+/// without `-bios`" (the caller warns and continues).
+pub fn resolve_bios(explicit: Option<&Path>, configured: Option<&Path>) -> Result<Option<PathBuf>> {
+    if let Some(path) = explicit {
+        if path.is_file() {
+            return Ok(Some(path.to_path_buf()));
+        }
+        bail!("--bios firmware not found: {}", path.display());
+    }
+    if let Some(path) = configured {
+        if path.is_file() {
+            return Ok(Some(path.to_path_buf()));
+        }
+        return Ok(None);
+    }
+    for candidate in AARCH64_BIOS_CANDIDATES {
+        let path = Path::new(candidate);
+        if path.is_file() {
+            return Ok(Some(path.to_path_buf()));
+        }
+    }
+    Ok(None)
+}
+
+/// How QEMU's serial console is attached (spec 8.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SerialMode {
+    /// Interactive console on the terminal (`-serial mon:stdio`).
+    Attached,
+    /// Serial output appended to a log file (`-serial file:<path>`).
+    File(PathBuf),
+}
+
+/// Everything needed to build one QEMU command line (spec 8.3).
+#[derive(Debug, Clone)]
+pub struct LaunchSpec {
+    /// QEMU binary (already resolved).
+    pub binary: PathBuf,
+    /// Instance name (becomes `-name foundry-<name>`).
+    pub name: String,
+    /// Guest architecture.
+    pub arch: Arch,
+    /// Acceleration mode.
+    pub accel: Accel,
+    /// RAM in MiB.
+    pub memory_mb: u32,
+    /// Disk or IFS image.
+    pub image: PathBuf,
+    /// Sniffed image format; selects `-kernel` vs `-drive`.
+    pub format: ImageFormat,
+    /// Host SSH forwarding port.
+    pub ssh_port: u16,
+    /// QMP monitor port, when allocated.
+    pub qmp_port: Option<u16>,
+    /// aarch64 UEFI firmware, when resolved.
+    pub bios: Option<PathBuf>,
+    /// Serial console attachment.
+    pub serial: SerialMode,
+    /// Extra flags appended verbatim (`--qemu-flag`).
+    pub extra_flags: Vec<String>,
+}
+
+/// Builds the QEMU command for one instance. Pure: no process is started.
+/// Argument groups follow spec 8.3 order.
+pub fn build_qemu_command(spec: &LaunchSpec) -> CommandSpec {
+    let mut cmd = CommandSpec::new(spec.binary.clone())
+        .arg("-name")
+        .arg(format!("foundry-{}", spec.name));
+    match spec.arch {
+        Arch::X86_64 => {
+            cmd = cmd.arg("-machine").arg("q35").arg("-cpu").arg("max");
+        }
+        Arch::Aarch64 => {
+            cmd = cmd
+                .arg("-machine")
+                .arg("virt,gic-version=3")
+                .arg("-cpu")
+                .arg("cortex-a53");
+        }
+    }
+    cmd = cmd
+        .arg("-accel")
+        .arg(spec.accel.qemu_arg())
+        .arg("-m")
+        .arg(format!("{}M", spec.memory_mb));
+    if let Some(bios) = &spec.bios {
+        cmd = cmd.arg("-bios").arg_path(bios);
+    }
+    match spec.format {
+        ImageFormat::Disk => {
+            cmd = cmd
+                .arg("-drive")
+                .arg(format!("file={},format=raw,if=virtio", spec.image.display()));
+        }
+        ImageFormat::Ifs | ImageFormat::Elf => {
+            cmd = cmd.arg("-kernel").arg_path(&spec.image);
+        }
+    }
+    cmd = cmd
+        .arg("-netdev")
+        .arg(format!(
+            "user,id=net0,hostfwd=tcp:127.0.0.1:{}-:22",
+            spec.ssh_port
+        ))
+        .arg("-device")
+        .arg("virtio-net-pci,netdev=net0");
+    match &spec.serial {
+        SerialMode::Attached => {
+            cmd = cmd.arg("-serial").arg("mon:stdio");
+        }
+        SerialMode::File(path) => {
+            cmd = cmd
+                .arg("-serial")
+                .arg(format!("file:{}", path.display()));
+        }
+    }
+    if let Some(qmp) = spec.qmp_port {
+        cmd = cmd
+            .arg("-qmp")
+            .arg(format!("tcp:127.0.0.1:{qmp},server=on,wait=off"));
+    }
+    cmd = cmd
+        .arg("-display")
+        .arg("none")
+        .arg("-usb")
+        .arg("-device")
+        .arg("usb-tablet");
+    for flag in &spec.extra_flags {
+        cmd = cmd.arg(flag);
+    }
+    cmd
+}
+
+/// How a started QEMU process is attached to this terminal (spec 8.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpawnMode {
+    /// Foreground: stdin inherited, stdout forwarded, stderr lines
+    /// prefixed with `[qemu] `.
+    Attached,
+    /// Background: stdin from null, stdout/stderr to the given log file,
+    /// in its own process group so it survives this terminal.
+    Detached(PathBuf),
 }
 
 /// Starts and stops VM processes.
 #[async_trait]
 pub trait VmBackend: Send + Sync {
     /// Starts the process and returns its PID.
-    async fn start(&self, spec: &CommandSpec) -> Result<u32>;
+    async fn start(&self, spec: &CommandSpec, mode: SpawnMode) -> Result<u32>;
     /// True when the process is still alive.
     fn is_running(&self, pid: u32) -> bool;
     /// Sends a stop signal; `force` means do not wait for a clean exit.
@@ -292,24 +773,88 @@ pub trait GuestControl: Send + Sync {
     async fn shutdown_guest(&self) -> Result<()>;
 }
 
-/// Real backend: detached QEMU process, signals via `kill`/`taskkill`.
+/// Real health probe: true when a bare TCP connect to the forwarded SSH
+/// port succeeds (spec 8.4 step 7).
+#[derive(Debug, Clone)]
+pub struct TcpHealthProbe {
+    /// How long one connect attempt may take.
+    pub timeout: Duration,
+}
+
+impl Default for TcpHealthProbe {
+    fn default() -> Self {
+        Self {
+            timeout: Duration::from_millis(500),
+        }
+    }
+}
+
+#[async_trait]
+impl HealthProbe for TcpHealthProbe {
+    async fn probe(&self, ssh_port: u16) -> bool {
+        matches!(
+            tokio::time::timeout(self.timeout, TcpStream::connect(("127.0.0.1", ssh_port)))
+                .await,
+            Ok(Ok(_))
+        )
+    }
+}
+
+/// Real backend: QEMU child process, signals via `kill`/`taskkill`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SystemBackend;
 
 #[async_trait]
 impl VmBackend for SystemBackend {
-    async fn start(&self, spec: &CommandSpec) -> Result<u32> {
-        let mut cmd = tokio::process::Command::new(&spec.program);
-        cmd.args(&spec.args)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        let child = cmd
+    async fn start(&self, spec: &CommandSpec, mode: SpawnMode) -> Result<u32> {
+        let mut cmd = std::process::Command::new(&spec.program);
+        cmd.args(&spec.args);
+        match &mode {
+            SpawnMode::Detached(log_path) => {
+                let log = OpenOptions::new()
+                    .create(true)
+                    .truncate(true)
+                    .write(true)
+                    .open(log_path)
+                    .with_context(|| format!("could not open {}", log_path.display()))?;
+                let err_log = log
+                    .try_clone()
+                    .with_context(|| format!("could not open {}", log_path.display()))?;
+                cmd.stdin(std::process::Stdio::null())
+                    .stdout(log)
+                    .stderr(err_log);
+                // Own process group: the guest outlives this terminal.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::process::CommandExt;
+                    cmd.process_group(0);
+                }
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+                    cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
+                }
+            }
+            SpawnMode::Attached => {
+                // No process-group separation: the terminal's Ctrl+C must
+                // reach QEMU (and our own handler stops it gracefully).
+                cmd.stdin(std::process::Stdio::inherit())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped());
+            }
+        }
+        let mut child = tokio::process::Command::from(cmd)
+            .kill_on_drop(false)
             .spawn()
             .with_context(|| format!("could not start {}", spec.program.display()))?;
         let pid = child
             .id()
             .with_context(|| "QEMU started but reported no process id")?;
+        if matches!(mode, SpawnMode::Attached) {
+            forward_stream(child.stdout.take(), false);
+            forward_stream(child.stderr.take(), true);
+        }
         Ok(pid)
     }
 
@@ -336,6 +881,31 @@ impl VmBackend for SystemBackend {
             Err(err) => Err(err).with_context(|| format!("could not stop process {pid}")),
         }
     }
+}
+
+/// Forwards one QEMU stdio stream to ours, optionally prefixing lines
+/// with `[qemu] ` (stderr, spec 8.4 step 5).
+fn forward_stream<R>(stream: Option<R>, stderr: bool)
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    let Some(stream) = stream else {
+        return;
+    };
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(stream).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if stderr {
+                let _ = tokio::io::stderr()
+                    .write_all(format!("[qemu] {line}\n").as_bytes())
+                    .await;
+            } else {
+                let _ = tokio::io::stdout()
+                    .write_all(format!("{line}\n").as_bytes())
+                    .await;
+            }
+        }
+    });
 }
 
 #[cfg(target_os = "linux")]
@@ -367,12 +937,74 @@ fn pid_alive(pid: u32) -> bool {
     }
 }
 
+/// Minimal QMP handshake (spec 8.4 step 6): connect (2 s budget), read the
+/// greeting, send `qmp_capabilities`, await the `return` response. One
+/// retry after 500 ms. Any failure is non-fatal: the caller records
+/// `qmp_port: null` and stop falls back to signals.
+pub async fn qmp_handshake(port: u16) -> bool {
+    for attempt in 0..2 {
+        if attempt == 1 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        if qmp_handshake_once(port).await {
+            return true;
+        }
+    }
+    false
+}
+
+async fn qmp_handshake_once(port: u16) -> bool {
+    let budget = Duration::from_secs(2);
+    let mut stream = match tokio::time::timeout(budget, TcpStream::connect(("127.0.0.1", port)))
+        .await
+    {
+        Ok(Ok(stream)) => stream,
+        _ => return false,
+    };
+    match read_until_contains(&mut stream, "QMP", budget).await {
+        Some(_) => {}
+        None => return false,
+    }
+    if stream
+        .write_all(b"{\"execute\":\"qmp_capabilities\"}\n")
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    read_until_contains(&mut stream, "\"return\"", budget)
+        .await
+        .is_some()
+}
+
+async fn read_until_contains(
+    stream: &mut TcpStream,
+    needle: &str,
+    budget: Duration,
+) -> Option<String> {
+    let deadline = Instant::now() + budget;
+    let mut acc = String::new();
+    let mut buf = [0u8; 1024];
+    loop {
+        if acc.contains(needle) {
+            return Some(acc);
+        }
+        let remain = deadline.checked_duration_since(Instant::now())?;
+        match tokio::time::timeout(remain, stream.read(&mut buf)).await {
+            Ok(Ok(0)) => return acc.contains(needle).then_some(acc),
+            Ok(Ok(n)) => acc.push_str(&String::from_utf8_lossy(&buf[..n])),
+            _ => return None,
+        }
+    }
+}
+
 /// Timing knobs for boot waiting and shutdown.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WaitPolicy {
     /// Delay before the first probe, to let QEMU start.
     pub initial_delay: Duration,
-    /// Poll delays after each failed probe. The last value repeats.
+    /// Poll delays after each failed probe. The last value repeats
+    /// (default: 1s, 2s, 4s, 4s... per spec 8.4 step 7).
     pub delays: Vec<Duration>,
     /// Total time to wait for SSH before giving up.
     pub total: Duration,
@@ -400,8 +1032,84 @@ impl Default for WaitPolicy {
 pub enum StopOutcome {
     /// Process was stopped.
     Stopped,
-    /// Process was already gone; the stale state file was removed.
+    /// Process was already gone; the state file now records STOPPED.
     AlreadyStopped,
+}
+
+/// Options for [`QemuManager::boot`] (spec 8.4 flags, resolved by the CLI:
+/// `--memory` defaults to 512, `--timeout` to 60s).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BootOptions {
+    /// `--arch`; when `None`, arch comes from the image, then config.
+    pub arch: Option<Arch>,
+    /// `--image`; when `None`, config `qemu.image` is used.
+    pub image: Option<PathBuf>,
+    /// RAM in MiB; must be at least 256.
+    pub memory_mb: u32,
+    /// `--bios`; only meaningful for aarch64.
+    pub bios: Option<PathBuf>,
+    /// Run detached (serial log file, own process group).
+    pub detach: bool,
+    /// Total SSH readiness budget.
+    pub timeout: Duration,
+    /// `--no-kvm`: force TCG.
+    pub no_accel: bool,
+    /// `--qemu-flag` values, appended to the command line verbatim.
+    pub extra_flags: Vec<String>,
+}
+
+impl Default for BootOptions {
+    fn default() -> Self {
+        Self {
+            arch: None,
+            image: None,
+            memory_mb: 0,
+            bios: None,
+            detach: false,
+            timeout: Duration::from_secs(60),
+            no_accel: false,
+            extra_flags: Vec::new(),
+        }
+    }
+}
+
+/// Successful boot: the persisted READY state plus non-fatal warnings
+/// gathered along the way (old QEMU, missing firmware, QMP unavailable).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BootOutcome {
+    /// The instance state as written to disk.
+    pub state: InstanceState,
+    /// Non-fatal problems worth showing the user.
+    pub warnings: Vec<String>,
+    /// Acceleration mode the instance runs with.
+    pub accel: Accel,
+}
+
+/// How the readiness poll ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PollOutcome {
+    Ready,
+    TimedOut,
+    ExitedEarly,
+    Interrupted,
+}
+
+/// A boot failure detected during preflight (spec 8.4 step 1): no state
+/// file was written. The CLI maps this to exit code 2; runtime failures
+/// (spawn errors, timeouts, early exits) exit 1.
+#[derive(Debug)]
+pub struct PreflightError(pub String);
+
+impl std::fmt::Display for PreflightError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for PreflightError {}
+
+fn preflight<T>(result: Result<T>) -> Result<T> {
+    result.map_err(|err| anyhow::Error::new(PreflightError(format!("{err:#}"))))
 }
 
 /// Boots, inspects, and stops named instances.
@@ -445,98 +1153,245 @@ impl QemuManager {
         &self.store
     }
 
-    /// Boots a new instance and waits until SSH answers.
+    /// Boots a new instance and waits until SSH answers (spec 8.4).
     ///
-    /// Fails when the instance already runs, when the image or emulator is
-    /// missing, when no port is free, or when the wait times out.
-    pub async fn boot(&self, name: &str, arch: Option<Arch>) -> Result<InstanceState> {
+    /// Preflight failures (missing binary/image, memory below 256 MiB,
+    /// explicit `--bios` missing, instance already running) return before
+    /// any state file is written. A QEMU process that exits before SSH is
+    /// reachable is retried with fresh ports up to 3 attempts (port-race
+    /// window, spec 8.2); on exhaustion the state records ERROR.
+    pub async fn boot(&self, name: &str, opts: &BootOptions) -> Result<BootOutcome> {
         InstanceStore::validate_name(name)?;
+        let mut warnings: Vec<String> = Vec::new();
 
+        // --- Preflight (spec 8.4 step 1); no state file written yet. ---
         if let Some(existing) = self.store.load(name)? {
-            if self.backend.is_running(existing.pid) {
-                bail!(
-                    "instance '{name}' is already running (pid {}, port {}); stop it first with `foundry qemu stop --instance {name}`",
-                    existing.pid,
-                    existing.ssh_port
-                );
-            }
-            self.store.delete(name)?;
-        }
-
-        let image = self
-            .config
-            .qemu
-            .image
-            .clone()
-            .with_context(|| "qemu.image is not set; set it in the config or pass --image")?;
-        if !image.is_file() {
-            bail!("disk image not found: {}", image.display());
-        }
-
-        let arch = arch.unwrap_or(self.config.qnx.arch);
-        let binary = self.config.qemu.binary_for(arch).to_path_buf();
-        let resolved = if binary.components().count() > 1 {
-            binary.clone()
-        } else {
-            crate::paths::find_in_path(&binary.to_string_lossy()).with_context(|| {
-                format!(
-                    "QEMU binary '{}' not found on PATH; install QEMU or set qemu.qemu_{}",
-                    binary.display(),
-                    arch.as_str()
+            let running = existing
+                .pid
+                .map(|pid| self.backend.is_running(pid))
+                .unwrap_or(false);
+            if running
+                && matches!(
+                    existing.status,
+                    InstanceStatus::Starting | InstanceStatus::Ready
                 )
-            })?
-        };
-
-        let ssh_port = allocate_port(self.config.qemu.ssh_port, 20).await?;
-        let mut spec = build_qemu_command(&self.config, name, arch, &image, ssh_port);
-        spec.program = resolved;
-
-        let pid = self.backend.start(&spec).await?;
-
-        let booted_at_unix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let mut state = InstanceState {
-            name: name.to_string(),
-            pid,
-            arch,
-            ssh_port,
-            image,
-            booted_at_unix,
-            status: InstanceStatus::Booting,
-        };
-        // Written before waiting so a second terminal sees the instance.
-        self.store.save(&state)?;
-
-        match self.wait_ready(ssh_port).await {
-            Ok(()) => {
-                state.status = InstanceStatus::Ready;
-                self.store.save(&state)?;
-                Ok(state)
-            }
-            Err(err) => {
-                let _ = self.backend.terminate(pid, true).await;
-                let _ = self.store.delete(name);
-                Err(err)
+            {
+                return Err(PreflightError(format!(
+                    "instance '{name}' is already running (pid {}, port {}); stop it first with `foundry qemu stop {name}`",
+                    existing.pid.unwrap_or_default(),
+                    existing.ssh_port
+                ))
+                .into());
             }
         }
+        if opts.memory_mb < 256 {
+            return Err(PreflightError(format!(
+                "--memory must be at least 256 MiB (got {}); the QNX kernel needs a minimum of 256 MiB RAM",
+                opts.memory_mb
+            ))
+            .into());
+        }
+        if opts.timeout.is_zero() {
+            return Err(PreflightError("--timeout must be at least 1 second".into()).into());
+        }
+        let image = preflight(
+            opts.image
+                .clone()
+                .or_else(|| self.config.qemu.image.clone())
+                .with_context(|| {
+                    "no image given: pass --image or set qemu.image in the config"
+                }),
+        )?;
+        let info = preflight(sniff_image(&image))?;
+        let arch = opts
+            .arch
+            .or(info.arch)
+            .or(self.config.qemu.default_arch)
+            .unwrap_or_default();
+        let binary = preflight(resolve_qemu_binary(&self.config, arch))?;
+        let accel = detect_accel(arch, opts.no_accel);
+        let bios = if arch == Arch::Aarch64 {
+            let resolved = preflight(resolve_bios(
+                opts.bios.as_deref(),
+                self.config.qemu.aarch64_bios_path.as_deref(),
+            ))?;
+            if resolved.is_none() {
+                let what = if opts.bios.is_some() || self.config.qemu.aarch64_bios_path.is_some() {
+                    "the configured aarch64 firmware path does not exist"
+                } else {
+                    "no aarch64 UEFI firmware (EDK2) found in the usual locations"
+                };
+                warnings.push(format!(
+                    "{what}; continuing without -bios (install edk2-aarch64, set qemu.aarch64_bios_path, or pass --bios)"
+                ));
+            }
+            resolved
+        } else {
+            if opts.bios.is_some() {
+                // Validate an explicit --bios even on x86_64: fail fast on
+                // a typo rather than silently ignoring the flag.
+                let _ = preflight(resolve_bios(opts.bios.as_deref(), None))?;
+            }
+            None
+        };
+        if let Some(version) = probe_qemu_version(&binary) {
+            if version_lt(&version, "7.0.0") {
+                warnings.push(format!(
+                    "QEMU {version} is older than 7.0.0; some options may be unsupported"
+                ));
+            }
+        }
+
+        // --- Allocate, write STARTING, spawn, poll (steps 2-8). ---
+        let mut last_pid = 0u32;
+        for attempt in 0..3 {
+            let ssh_port = allocate_ssh_port(&self.store).await?;
+            let qmp_port = allocate_qmp_port(&self.store).await?;
+            if qmp_port.is_none() && attempt == 0 {
+                warnings.push(format!(
+                    "QMP port range {}-{} exhausted; continuing without QMP (stop will use signals)",
+                    QMP_PORT_RANGE.0, QMP_PORT_RANGE.1
+                ));
+            }
+            let mut state = InstanceState {
+                name: name.to_string(),
+                status: InstanceStatus::Starting,
+                pid: None,
+                ssh_port,
+                qmp_port,
+                arch,
+                image_path: image.clone(),
+                boot_time_utc: iso_now(),
+                last_active_utc: iso_now(),
+                kvm_enabled: accel != Accel::Tcg,
+                memory_mb: opts.memory_mb,
+                extra_flags: opts.extra_flags.clone(),
+                foundry_version: env!("CARGO_PKG_VERSION").to_string(),
+            };
+            self.store.save(&state)?;
+
+            let serial_log = self.store.dir().join(format!("{name}-serial.log"));
+            let launch = LaunchSpec {
+                binary: binary.clone(),
+                name: name.to_string(),
+                arch,
+                accel,
+                memory_mb: opts.memory_mb,
+                image: image.clone(),
+                format: info.format,
+                ssh_port,
+                qmp_port,
+                bios: bios.clone(),
+                serial: if opts.detach {
+                    SerialMode::File(serial_log.clone())
+                } else {
+                    SerialMode::Attached
+                },
+                extra_flags: opts.extra_flags.clone(),
+            };
+            let spec = build_qemu_command(&launch);
+            let mode = if opts.detach {
+                SpawnMode::Detached(serial_log)
+            } else {
+                SpawnMode::Attached
+            };
+            let pid = match self.backend.start(&spec, mode).await {
+                Ok(pid) => pid,
+                Err(err) => {
+                    state.status = InstanceStatus::Error;
+                    state.touch();
+                    let _ = self.store.save(&state);
+                    return Err(err);
+                }
+            };
+            last_pid = pid;
+            state.pid = Some(pid);
+            state.touch();
+            self.store.save(&state)?;
+
+            // QMP is best-effort (step 6): failure nulls the port.
+            if let Some(qmp) = state.qmp_port {
+                if !qmp_handshake(qmp).await {
+                    state.qmp_port = None;
+                    state.touch();
+                    self.store.save(&state)?;
+                    warnings.push(format!(
+                        "QMP handshake on port {qmp} failed; continuing without QMP (stop will use signals)"
+                    ));
+                }
+            }
+
+            match self.poll_ready(pid, ssh_port, opts.timeout).await {
+                PollOutcome::Ready => {
+                    state.status = InstanceStatus::Ready;
+                    state.boot_time_utc = iso_now();
+                    state.touch();
+                    self.store.save(&state)?;
+                    return Ok(BootOutcome {
+                        state,
+                        warnings,
+                        accel,
+                    });
+                }
+                PollOutcome::ExitedEarly => {
+                    if attempt < 2 {
+                        continue;
+                    }
+                    state.status = InstanceStatus::Error;
+                    state.pid = None;
+                    state.touch();
+                    self.store.save(&state)?;
+                    bail!(
+                        "QEMU exited early (pid {pid}) before SSH became reachable on port {ssh_port} after 3 attempts; check the QEMU binary and image (the serial log is at {})",
+                        self.store.dir().join(format!("{name}-serial.log")).display()
+                    );
+                }
+                PollOutcome::Interrupted => {
+                    state.status = InstanceStatus::Stopped;
+                    state.pid = None;
+                    state.touch();
+                    self.store.save(&state)?;
+                    bail!("boot interrupted (Ctrl+C); the QEMU process (pid {pid}) was stopped");
+                }
+                PollOutcome::TimedOut => {
+                    state.status = InstanceStatus::Error;
+                    state.pid = None;
+                    state.touch();
+                    self.store.save(&state)?;
+                    if opts.detach {
+                        let _ = self.backend.terminate(pid, true).await;
+                        bail!(
+                            "instance '{name}' did not become ready within {}s; the detached QEMU process was stopped",
+                            opts.timeout.as_secs()
+                        );
+                    }
+                    bail!(
+                        "instance '{name}' did not become ready within {}s; QEMU (pid {pid}) was left running — stop it with `foundry qemu stop {name}` or kill {pid} manually",
+                        opts.timeout.as_secs()
+                    );
+                }
+            }
+        }
+        bail!(
+            "QEMU exited early (pid {last_pid}) before SSH became reachable after 3 attempts"
+        );
     }
 
-    async fn wait_ready(&self, ssh_port: u16) -> Result<()> {
+    /// Polls SSH readiness with spec backoff (1s, 2s, 4s, 4s...) while
+    /// watching for early process exit and Ctrl+C.
+    async fn poll_ready(&self, pid: u32, ssh_port: u16, timeout: Duration) -> PollOutcome {
         tokio::time::sleep(self.policy.initial_delay).await;
         let mut waited = self.policy.initial_delay;
         let mut index = 0usize;
-
         loop {
-            if self.probe.probe(ssh_port).await {
-                return Ok(());
+            if !self.backend.is_running(pid) {
+                return PollOutcome::ExitedEarly;
             }
-            if waited >= self.policy.total {
-                bail!(
-                    "instance did not become ready within {}s; the QEMU process was stopped",
-                    self.policy.total.as_secs()
-                );
+            if self.probe.probe(ssh_port).await {
+                return PollOutcome::Ready;
+            }
+            if waited >= timeout {
+                return PollOutcome::TimedOut;
             }
             let delay = self
                 .policy
@@ -545,20 +1400,37 @@ impl QemuManager {
                 .or_else(|| self.policy.delays.last())
                 .copied()
                 .unwrap_or(Duration::from_secs(1));
-            tokio::time::sleep(delay).await;
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {}
+                ctrl = tokio::signal::ctrl_c() => {
+                    if ctrl.is_ok() {
+                        let _ = self.backend.terminate(pid, false).await;
+                        return PollOutcome::Interrupted;
+                    }
+                }
+            }
             waited += delay;
             index += 1;
         }
     }
 
     /// Stops an instance: graceful first, forced after `stop_grace`.
+    /// The state file is kept and marked STOPPED (spec 8.1).
     pub async fn stop(&self, name: &str) -> Result<StopOutcome> {
-        let Some(state) = self.store.load(name)? else {
+        let Some(mut state) = self.store.load(name)? else {
             bail!("no QEMU instance named '{name}'");
         };
-
-        if !self.backend.is_running(state.pid) {
-            self.store.delete(name)?;
+        let Some(pid) = state.pid else {
+            state.status = InstanceStatus::Stopped;
+            state.touch();
+            self.store.save(&state)?;
+            return Ok(StopOutcome::AlreadyStopped);
+        };
+        if !self.backend.is_running(pid) {
+            state.status = InstanceStatus::Stopped;
+            state.pid = None;
+            state.touch();
+            self.store.save(&state)?;
             return Ok(StopOutcome::AlreadyStopped);
         }
 
@@ -577,25 +1449,31 @@ impl QemuManager {
                 }
             }
         }
-        if guest_asked && self.wait_for_exit(state.pid, self.policy.stop_grace).await {
-            self.store.delete(name)?;
-            return Ok(StopOutcome::Stopped);
+        if guest_asked && self.wait_for_exit(pid, self.policy.stop_grace).await {
+            return self.finish_stop(&mut state);
         }
 
         // Forced path: SIGTERM, wait 5s, then SIGKILL.
-        self.backend.terminate(state.pid, false).await?;
-        if self.wait_for_exit(state.pid, Duration::from_secs(5)).await {
-            self.store.delete(name)?;
-            return Ok(StopOutcome::Stopped);
+        self.backend.terminate(pid, false).await?;
+        if self.wait_for_exit(pid, Duration::from_secs(5)).await {
+            return self.finish_stop(&mut state);
         }
-        self.backend.terminate(state.pid, true).await?;
-        if !self.wait_for_exit(state.pid, Duration::from_secs(5)).await {
+        self.backend.terminate(pid, true).await?;
+        if !self.wait_for_exit(pid, Duration::from_secs(5)).await {
             tracing::warn!(
-                pid = state.pid,
-                "QEMU did not exit after a forced kill; the state file was removed"
+                pid,
+                "QEMU did not exit after a forced kill; marking the instance STOPPED anyway"
             );
         }
-        self.store.delete(name)?;
+        self.finish_stop(&mut state)
+    }
+
+    /// Records STOPPED (pid cleared) and returns the outcome.
+    fn finish_stop(&self, state: &mut InstanceState) -> Result<StopOutcome> {
+        state.status = InstanceStatus::Stopped;
+        state.pid = None;
+        state.touch();
+        self.store.save(state)?;
         Ok(StopOutcome::Stopped)
     }
 
@@ -619,21 +1497,25 @@ impl QemuManager {
     pub fn status(&self, name: &str) -> Result<Option<(InstanceState, bool)>> {
         match self.store.load(name)? {
             Some(state) => {
-                let alive = self.backend.is_running(state.pid);
+                let alive = state
+                    .pid
+                    .map(|pid| self.backend.is_running(pid))
+                    .unwrap_or(false);
                 Ok(Some((state, alive)))
             }
             None => Ok(None),
         }
     }
 
-    /// Lists every state file with liveness, removing stale files.
+    /// Lists every state file with liveness. Files are not deleted:
+    /// STOPPED/ERROR records persist per spec 8.1.
     pub fn list(&self) -> Result<Vec<(InstanceState, bool)>> {
         let mut out = Vec::new();
         for state in self.store.list()? {
-            let alive = self.backend.is_running(state.pid);
-            if !alive {
-                let _ = self.store.delete(&state.name);
-            }
+            let alive = state
+                .pid
+                .map(|pid| self.backend.is_running(pid))
+                .unwrap_or(false);
             out.push((state, alive));
         }
         Ok(out)
@@ -648,16 +1530,31 @@ mod tests {
     #[derive(Debug, Default)]
     struct FakeBackend {
         running: Mutex<Vec<u32>>,
-        started: Mutex<Vec<CommandSpec>>,
+        started: Mutex<Vec<(CommandSpec, SpawnMode)>>,
         terminated: Mutex<Vec<(u32, bool)>>,
+        /// Number of upcoming starts that exit immediately (no running pid).
+        exit_immediately: Mutex<u32>,
+        next_pid: Mutex<u32>,
     }
 
     #[async_trait]
     impl VmBackend for FakeBackend {
-        async fn start(&self, spec: &CommandSpec) -> Result<u32> {
-            self.started.lock().unwrap().push(spec.clone());
-            self.running.lock().unwrap().push(4242);
-            Ok(4242)
+        async fn start(&self, spec: &CommandSpec, mode: SpawnMode) -> Result<u32> {
+            self.started.lock().unwrap().push((spec.clone(), mode));
+            let mut next = self.next_pid.lock().unwrap();
+            if *next == 0 {
+                *next = 4242;
+            }
+            let pid = *next;
+            *next += 1;
+            drop(next);
+            let mut exits = self.exit_immediately.lock().unwrap();
+            if *exits > 0 {
+                *exits -= 1;
+                return Ok(pid);
+            }
+            self.running.lock().unwrap().push(pid);
+            Ok(pid)
         }
 
         fn is_running(&self, pid: u32) -> bool {
@@ -720,6 +1617,14 @@ mod tests {
         }
     }
 
+    fn opts() -> BootOptions {
+        BootOptions {
+            memory_mb: 512,
+            timeout: Duration::from_millis(120),
+            ..BootOptions::default()
+        }
+    }
+
     struct Harness {
         _dir: tempfile::TempDir,
         manager: QemuManager,
@@ -740,7 +1645,8 @@ mod tests {
 
         let mut config = Config::default();
         config.qemu.image = Some(image.clone());
-        config.qemu.qemu_x86_64 = fake_binary;
+        config.qemu.qemu_x86_64 = fake_binary.clone();
+        config.qemu.qemu_aarch64 = fake_binary;
 
         let backend = Arc::new(FakeBackend::default());
         let probe = Arc::new(FakeProbe {
@@ -761,19 +1667,29 @@ mod tests {
         }
     }
 
+    fn test_state(name: &str, status: InstanceStatus) -> InstanceState {
+        InstanceState {
+            name: name.into(),
+            status,
+            pid: Some(1),
+            ssh_port: 2222,
+            qmp_port: None,
+            arch: Arch::X86_64,
+            image_path: PathBuf::from("/tmp/qnx.qcow2"),
+            boot_time_utc: "2026-01-01T00:00:00Z".into(),
+            last_active_utc: "2026-01-01T00:00:00Z".into(),
+            kvm_enabled: false,
+            memory_mb: 512,
+            extra_flags: Vec::new(),
+            foundry_version: "0.1.0".into(),
+        }
+    }
+
     #[test]
     fn state_file_round_trips() {
         let dir = tempfile::tempdir().unwrap();
         let store = InstanceStore::new(dir.path());
-        let state = InstanceState {
-            name: "default".into(),
-            pid: 4321,
-            arch: Arch::X86_64,
-            ssh_port: 2222,
-            image: PathBuf::from("/tmp/qnx.qcow2"),
-            booted_at_unix: 1_700_000_000,
-            status: InstanceStatus::Ready,
-        };
+        let state = test_state("default", InstanceStatus::Ready);
         store.save(&state).unwrap();
         let loaded = store.load("default").unwrap().unwrap();
         assert_eq!(loaded, state);
@@ -783,21 +1699,67 @@ mod tests {
     }
 
     #[test]
+    fn state_file_emits_all_fields_with_nulls() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = InstanceStore::new(dir.path());
+        let mut state = test_state("a", InstanceStatus::Stopped);
+        state.pid = None;
+        store.save(&state).unwrap();
+        let text = std::fs::read_to_string(store.path_for("a").unwrap()).unwrap();
+        for key in [
+            "\"name\"",
+            "\"status\"",
+            "\"pid\"",
+            "\"ssh_port\"",
+            "\"qmp_port\"",
+            "\"arch\"",
+            "\"image_path\"",
+            "\"boot_time_utc\"",
+            "\"last_active_utc\"",
+            "\"kvm_enabled\"",
+            "\"memory_mb\"",
+            "\"extra_flags\"",
+            "\"foundry_version\"",
+        ] {
+            assert!(text.contains(key), "state JSON missing {key}:\n{text}");
+        }
+        assert!(text.contains("\"pid\": null"), "pid must be null:\n{text}");
+        assert!(text.contains("\"qmp_port\": null"));
+        assert!(text.contains("\"STOPPED\""));
+    }
+
+    #[test]
     fn state_file_status_is_uppercase_json() {
         let dir = tempfile::tempdir().unwrap();
         let store = InstanceStore::new(dir.path());
-        let state = InstanceState {
-            name: "a".into(),
-            pid: 1,
-            arch: Arch::Aarch64,
-            ssh_port: 2222,
-            image: PathBuf::from("/tmp/i"),
-            booted_at_unix: 0,
-            status: InstanceStatus::Booting,
-        };
-        store.save(&state).unwrap();
+        store
+            .save(&test_state("a", InstanceStatus::Starting))
+            .unwrap();
         let text = std::fs::read_to_string(store.path_for("a").unwrap()).unwrap();
-        assert!(text.contains("\"BOOTING\""));
+        assert!(text.contains("\"STARTING\""));
+    }
+
+    #[test]
+    fn legacy_booting_status_aliases_to_starting() {
+        // Phase 5 state files wrote "BOOTING"; the alias keeps a new-schema
+        // file carrying the old name readable. (Full Phase 5 schema
+        // migration is out of scope: old fields fail loudly as corrupt.)
+        let aliased = serde_json::from_str::<InstanceStatus>(r#""BOOTING""#).unwrap();
+        assert_eq!(aliased, InstanceStatus::Starting);
+    }
+
+    #[test]
+    fn save_leaves_no_temp_or_lock_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = InstanceStore::new(dir.path());
+        store
+            .save(&test_state("a", InstanceStatus::Ready))
+            .unwrap();
+        let names: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["a.json".to_string()], "{names:?}");
     }
 
     #[test]
@@ -822,76 +1784,255 @@ mod tests {
         let store = InstanceStore::new(dir.path());
         std::fs::write(dir.path().join("notes.txt"), "x").unwrap();
         for name in ["b", "a"] {
-            store
-                .save(&InstanceState {
-                    name: name.into(),
-                    pid: 1,
-                    arch: Arch::X86_64,
-                    ssh_port: 2222,
-                    image: PathBuf::from("/tmp/i"),
-                    booted_at_unix: 0,
-                    status: InstanceStatus::Ready,
-                })
-                .unwrap();
+            store.save(&test_state(name, InstanceStatus::Ready)).unwrap();
         }
         let names: Vec<String> = store.list().unwrap().into_iter().map(|s| s.name).collect();
         assert_eq!(names, vec!["a".to_string(), "b".to_string()]);
     }
 
     #[tokio::test]
-    async fn port_allocator_finds_a_free_port() {
-        let port = allocate_port(34_500, 20).await.unwrap();
-        assert!(port >= 34_500);
+    async fn allocator_skips_reserved_and_busy_ports() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = InstanceStore::new(dir.path());
+        let (lo, _) = SSH_PORT_RANGE;
+        // Instance "holder" reserves the first two ports in the range.
+        let mut a = test_state("holder", InstanceStatus::Ready);
+        a.ssh_port = lo;
+        a.qmp_port = Some(lo + 1);
+        store.save(&a).unwrap();
+        let chosen = allocate_ssh_port(&store).await.unwrap();
+        assert!(chosen >= lo + 2, "reserved ports leaked: {chosen}");
     }
 
     #[tokio::test]
-    async fn port_allocator_skips_a_busy_port() {
+    async fn allocator_reports_exhaustion_with_range() {
+        // Occupy every port in a tiny range, then allocate from it.
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let busy = listener.local_addr().unwrap().port();
-        let chosen = allocate_port(busy, 5).await;
-        // Either a later port was free, or all 5 were busy.
-        match chosen {
-            Ok(port) => assert!(port > busy),
-            Err(err) => assert!(err.to_string().contains("no free SSH port")),
+        let reserved = HashSet::from([busy]);
+        let err = allocate_in_range((busy, busy), &reserved).await.unwrap_err();
+        assert!(err.to_string().contains(&busy.to_string()));
+        assert!(err.to_string().contains("no free port"));
+    }
+
+    #[tokio::test]
+    async fn allocator_skips_a_busy_port() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let busy = listener.local_addr().unwrap().port();
+        let chosen = allocate_in_range((busy, busy.saturating_add(4)), &HashSet::new())
+            .await
+            .unwrap();
+        assert!(chosen > busy, "busy port was handed out");
+    }
+
+    #[test]
+    fn sniff_detects_elf_architectures() {
+        let mut x86 = vec![0x7fu8, b'E', b'L', b'F'];
+        x86.resize(19, 0);
+        x86[18] = 0x3e;
+        let info = sniff_bytes(&x86);
+        assert_eq!(info.format, ImageFormat::Elf);
+        assert_eq!(info.arch, Some(Arch::X86_64));
+
+        let mut arm = vec![0x7fu8, b'E', b'L', b'F'];
+        arm.resize(19, 0);
+        arm[18] = 0xb7;
+        let info = sniff_bytes(&arm);
+        assert_eq!(info.format, ImageFormat::Elf);
+        assert_eq!(info.arch, Some(Arch::Aarch64));
+    }
+
+    #[test]
+    fn sniff_detects_ifs_and_disk() {
+        let ifs = sniff_bytes(&[0xeb, 0x7e, 0x57, 0x49, 0, 0]);
+        assert_eq!(ifs.format, ImageFormat::Ifs);
+        assert_eq!(ifs.arch, None);
+        let disk = sniff_bytes(b"not an image at all");
+        assert_eq!(disk.format, ImageFormat::Disk);
+        assert_eq!(disk.arch, None);
+    }
+
+    #[test]
+    fn accel_args_match_spec() {
+        assert_eq!(Accel::Kvm.qemu_arg(), "kvm");
+        assert_eq!(Accel::Hvf.qemu_arg(), "hvf");
+        assert_eq!(Accel::Whpx.qemu_arg(), "whpx");
+        assert_eq!(Accel::Tcg.qemu_arg(), "tcg,tb-size=512");
+        assert_eq!(detect_accel(Arch::X86_64, true), Accel::Tcg);
+    }
+
+    #[test]
+    fn version_parsing() {
+        assert_eq!(
+            parse_qemu_version("qemu-system-x86_64 (QEMU) 8.2.0\nCopyright").as_deref(),
+            Some("8.2.0")
+        );
+        assert_eq!(parse_qemu_version("garbage"), None);
+        assert!(version_lt("6.2.0", "7.0.0"));
+        assert!(!version_lt("7.0.0", "7.0.0"));
+        assert!(!version_lt("10.0.2", "7.0.0"));
+    }
+
+    #[test]
+    fn bios_explicit_must_exist() {
+        let err = resolve_bios(Some(Path::new("/definitely/missing/fw.fd")), None).unwrap_err();
+        assert!(err.to_string().contains("not found"));
+        assert!(resolve_bios(None, Some(Path::new("/definitely/missing/fw.fd")))
+            .unwrap()
+            .is_none());
+    }
+
+    fn launch() -> LaunchSpec {
+        LaunchSpec {
+            binary: PathBuf::from("qemu-system-x86_64"),
+            name: "default".into(),
+            arch: Arch::X86_64,
+            accel: Accel::Tcg,
+            memory_mb: 512,
+            image: PathBuf::from("qnx.ifs"),
+            format: ImageFormat::Ifs,
+            ssh_port: 10022,
+            qmp_port: Some(10222),
+            bios: None,
+            serial: SerialMode::Attached,
+            extra_flags: vec!["-snapshot".into()],
         }
     }
 
     #[test]
-    fn qemu_command_contains_forwarding_and_image() {
-        let mut config = Config::default();
-        config.qemu.memory_mb = 1024;
-        let spec = build_qemu_command(
-            &config,
-            "demo",
-            Arch::X86_64,
-            Path::new("/img/qnx.qcow2"),
-            2222,
+    fn qemu_command_x86_64_matches_spec_order() {
+        let spec = build_qemu_command(&launch());
+        assert_eq!(
+            spec.args,
+            vec![
+                "-name",
+                "foundry-default",
+                "-machine",
+                "q35",
+                "-cpu",
+                "max",
+                "-accel",
+                "tcg,tb-size=512",
+                "-m",
+                "512M",
+                "-kernel",
+                "qnx.ifs",
+                "-netdev",
+                "user,id=net0,hostfwd=tcp:127.0.0.1:10022-:22",
+                "-device",
+                "virtio-net-pci,netdev=net0",
+                "-serial",
+                "mon:stdio",
+                "-qmp",
+                "tcp:127.0.0.1:10222,server=on,wait=off",
+                "-display",
+                "none",
+                "-usb",
+                "-device",
+                "usb-tablet",
+                "-snapshot",
+            ]
         );
-        let line = spec.display();
-        assert!(line.contains("hostfwd=tcp:127.0.0.1:2222-:22"));
-        assert!(line.contains("file=/img/qnx.qcow2"));
-        assert!(line.contains("-m 1024M"));
-        assert!(line.contains("-nographic"));
-        assert!(line.contains("foundry-demo"));
+    }
+
+    #[test]
+    fn qemu_command_aarch64_disk_detached() {
+        let mut l = launch();
+        l.name = "arm1".into();
+        l.arch = Arch::Aarch64;
+        l.accel = Accel::Kvm;
+        l.memory_mb = 2048;
+        l.image = PathBuf::from("disk.img");
+        l.format = ImageFormat::Disk;
+        l.ssh_port = 10031;
+        l.qmp_port = None;
+        l.bios = Some(PathBuf::from("edk2.fd"));
+        l.serial = SerialMode::File(PathBuf::from("arm1-serial.log"));
+        l.extra_flags = Vec::new();
+        let spec = build_qemu_command(&l);
+        assert_eq!(
+            spec.args,
+            vec![
+                "-name",
+                "foundry-arm1",
+                "-machine",
+                "virt,gic-version=3",
+                "-cpu",
+                "cortex-a53",
+                "-accel",
+                "kvm",
+                "-m",
+                "2048M",
+                "-bios",
+                "edk2.fd",
+                "-drive",
+                "file=disk.img,format=raw,if=virtio",
+                "-netdev",
+                "user,id=net0,hostfwd=tcp:127.0.0.1:10031-:22",
+                "-device",
+                "virtio-net-pci,netdev=net0",
+                "-serial",
+                "file:arm1-serial.log",
+                "-display",
+                "none",
+                "-usb",
+                "-device",
+                "usb-tablet",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn qmp_handshake_succeeds_against_a_talking_stub() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader, Write as _};
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.write_all(b"{\"QMP\": {\"version\": {\"qemu\": {\"major\": 8}}, \"capabilities\": []}}\n");
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line);
+                assert!(line.contains("qmp_capabilities"), "stub got: {line}");
+                let _ = stream.write_all(b"{\"return\": {}}\n");
+            }
+        });
+        assert!(qmp_handshake(port).await);
+    }
+
+    #[tokio::test]
+    async fn qmp_handshake_fails_fast_on_a_closed_port() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        assert!(!qmp_handshake(port).await);
     }
 
     #[tokio::test]
     async fn boot_then_reach_ready_state() {
         let h = harness(true, 1);
-        let state = h.manager.boot("default", None).await.unwrap();
-        assert_eq!(state.status, InstanceStatus::Ready);
-        assert_eq!(state.pid, 4242);
+        let outcome = h.manager.boot("default", &opts()).await.unwrap();
+        assert_eq!(outcome.state.status, InstanceStatus::Ready);
+        assert_eq!(outcome.state.pid, Some(4242));
+        assert_eq!(outcome.state.qmp_port, None, "no QMP listener in harness");
+        assert!(
+            outcome.warnings.iter().any(|w| w.contains("QMP")),
+            "expected a QMP warning: {:?}",
+            outcome.warnings
+        );
         assert_eq!(h.backend.started.lock().unwrap().len(), 1);
         let saved = h.manager.store().load("default").unwrap().unwrap();
         assert_eq!(saved.status, InstanceStatus::Ready);
-        assert_eq!(saved.image, h.image);
+        assert_eq!(saved.image_path, h.image);
+        assert_eq!(saved.memory_mb, 512);
+        assert!(!saved.boot_time_utc.is_empty());
     }
 
     #[tokio::test]
     async fn second_boot_of_a_running_instance_is_rejected() {
         let h = harness(true, 0);
-        h.manager.boot("default", None).await.unwrap();
-        let err = h.manager.boot("default", None).await.unwrap_err();
+        h.manager.boot("default", &opts()).await.unwrap();
+        let err = h.manager.boot("default", &opts()).await.unwrap_err();
         assert!(err.to_string().contains("already running"));
         assert_eq!(h.backend.started.lock().unwrap().len(), 1);
     }
@@ -899,53 +2040,107 @@ mod tests {
     #[tokio::test]
     async fn stale_state_file_allows_a_fresh_boot() {
         let h = harness(true, 0);
-        h.manager
-            .store()
-            .save(&InstanceState {
-                name: "default".into(),
-                pid: 99,
-                arch: Arch::X86_64,
-                ssh_port: 2222,
-                image: h.image.clone(),
-                booted_at_unix: 0,
-                status: InstanceStatus::Ready,
-            })
-            .unwrap();
-        let state = h.manager.boot("default", None).await.unwrap();
-        assert_eq!(state.pid, 4242);
+        let mut stale = test_state("default", InstanceStatus::Ready);
+        stale.pid = Some(99);
+        stale.image_path = h.image.clone();
+        h.manager.store().save(&stale).unwrap();
+        let outcome = h.manager.boot("default", &opts()).await.unwrap();
+        assert_eq!(outcome.state.pid, Some(4242));
     }
 
     #[tokio::test]
-    async fn boot_timeout_cleans_up() {
+    async fn boot_retries_when_qemu_exits_early() {
+        let h = harness(true, 0);
+        *h.backend.exit_immediately.lock().unwrap() = 2;
+        let outcome = h.manager.boot("default", &opts()).await.unwrap();
+        assert_eq!(outcome.state.status, InstanceStatus::Ready);
+        assert_eq!(h.backend.started.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn boot_fails_after_three_early_exits() {
+        let h = harness(true, 0);
+        *h.backend.exit_immediately.lock().unwrap() = 9;
+        let err = h.manager.boot("default", &opts()).await.unwrap_err();
+        assert!(err.to_string().contains("exited early"), "{err}");
+        assert_eq!(h.backend.started.lock().unwrap().len(), 3);
+        let saved = h.manager.store().load("default").unwrap().unwrap();
+        assert_eq!(saved.status, InstanceStatus::Error);
+        assert_eq!(saved.pid, None);
+    }
+
+    #[tokio::test]
+    async fn boot_timeout_detached_kills_and_records_error() {
         let h = harness(true, 1_000);
-        let err = h.manager.boot("slow", None).await.unwrap_err();
+        let mut o = opts();
+        o.detach = true;
+        let err = h.manager.boot("slow", &o).await.unwrap_err();
         assert!(err.to_string().contains("did not become ready"));
-        assert!(h.manager.store().load("slow").unwrap().is_none());
+        let saved = h.manager.store().load("slow").unwrap().unwrap();
+        assert_eq!(saved.status, InstanceStatus::Error);
+        assert_eq!(saved.pid, None);
         let terminated = h.backend.terminated.lock().unwrap();
         assert!(terminated.iter().any(|(pid, force)| *pid == 4242 && *force));
     }
 
     #[tokio::test]
-    async fn boot_without_image_fails_early() {
-        let h = harness(false, 0);
-        let err = h.manager.boot("default", None).await.unwrap_err();
-        assert!(err.to_string().contains("disk image not found"));
+    async fn boot_timeout_attached_leaves_process_running() {
+        let h = harness(true, 1_000);
+        let err = h.manager.boot("slow", &opts()).await.unwrap_err();
+        assert!(err.to_string().contains("left running"), "{err}");
+        let saved = h.manager.store().load("slow").unwrap().unwrap();
+        assert_eq!(saved.status, InstanceStatus::Error);
+        assert!(
+            h.backend.terminated.lock().unwrap().is_empty(),
+            "attached QEMU must not be killed on timeout"
+        );
+    }
+
+    #[tokio::test]
+    async fn boot_below_memory_minimum_fails_before_state_write() {
+        let h = harness(true, 0);
+        let mut o = opts();
+        o.memory_mb = 128;
+        let err = h.manager.boot("default", &o).await.unwrap_err();
+        assert!(err.to_string().contains("256"));
+        assert!(h.manager.store().load("default").unwrap().is_none());
         assert!(h.backend.started.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
-    async fn stop_running_instance_removes_state() {
+    async fn boot_without_image_fails_early() {
+        let h = harness(false, 0);
+        let err = h.manager.boot("default", &opts()).await.unwrap_err();
+        assert!(err.to_string().contains("could not read image"), "{err}");
+        assert!(h.backend.started.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn boot_with_explicit_missing_bios_fails_aarch64_preflight() {
         let h = harness(true, 0);
-        h.manager.boot("default", None).await.unwrap();
+        let mut o = opts();
+        o.arch = Some(Arch::Aarch64);
+        o.bios = Some(PathBuf::from("/definitely/missing/fw.fd"));
+        let err = h.manager.boot("default", &o).await.unwrap_err();
+        assert!(err.to_string().contains("bios"), "{err}");
+        assert!(h.manager.store().load("default").unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn stop_running_instance_records_stopped() {
+        let h = harness(true, 0);
+        h.manager.boot("default", &opts()).await.unwrap();
         let outcome = h.manager.stop("default").await.unwrap();
         assert_eq!(outcome, StopOutcome::Stopped);
-        assert!(h.manager.store().load("default").unwrap().is_none());
+        let saved = h.manager.store().load("default").unwrap().unwrap();
+        assert_eq!(saved.status, InstanceStatus::Stopped);
+        assert_eq!(saved.pid, None);
     }
 
     #[tokio::test]
     async fn stop_asks_a_ready_guest_to_shut_down_first() {
         let h = harness(true, 0);
-        h.manager.boot("default", None).await.unwrap();
+        h.manager.boot("default", &opts()).await.unwrap();
         let guest = Arc::new(FakeGuest {
             backend: h.backend.clone(),
             exits_cleanly: true,
@@ -960,13 +2155,14 @@ mod tests {
             h.backend.terminated.lock().unwrap().is_empty(),
             "signals were used even though the guest exited cleanly"
         );
-        assert!(h.manager.store().load("default").unwrap().is_none());
+        let saved = h.manager.store().load("default").unwrap().unwrap();
+        assert_eq!(saved.status, InstanceStatus::Stopped);
     }
 
     #[tokio::test]
     async fn stop_falls_back_to_signals_when_the_guest_stays_up() {
         let h = harness(true, 0);
-        h.manager.boot("default", None).await.unwrap();
+        h.manager.boot("default", &opts()).await.unwrap();
         let guest = Arc::new(FakeGuest {
             backend: h.backend.clone(),
             exits_cleanly: false,
@@ -987,21 +2183,15 @@ mod tests {
     #[tokio::test]
     async fn stop_reports_already_stopped_for_stale_file() {
         let h = harness(true, 0);
-        h.manager
-            .store()
-            .save(&InstanceState {
-                name: "gone".into(),
-                pid: 777,
-                arch: Arch::X86_64,
-                ssh_port: 2222,
-                image: h.image.clone(),
-                booted_at_unix: 0,
-                status: InstanceStatus::Ready,
-            })
-            .unwrap();
+        let mut stale = test_state("gone", InstanceStatus::Ready);
+        stale.pid = Some(777);
+        stale.image_path = h.image.clone();
+        h.manager.store().save(&stale).unwrap();
         let outcome = h.manager.stop("gone").await.unwrap();
         assert_eq!(outcome, StopOutcome::AlreadyStopped);
-        assert!(h.manager.store().load("gone").unwrap().is_none());
+        let saved = h.manager.store().load("gone").unwrap().unwrap();
+        assert_eq!(saved.status, InstanceStatus::Stopped);
+        assert_eq!(saved.pid, None);
     }
 
     #[tokio::test]
@@ -1012,40 +2202,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_reports_liveness_and_prunes_stale_entries() {
+    async fn list_reports_liveness_without_pruning() {
         let h = harness(true, 0);
-        h.manager.boot("default", None).await.unwrap();
-        h.manager
-            .store()
-            .save(&InstanceState {
-                name: "stale".into(),
-                pid: 555,
-                arch: Arch::X86_64,
-                ssh_port: 2223,
-                image: h.image.clone(),
-                booted_at_unix: 0,
-                status: InstanceStatus::Ready,
-            })
-            .unwrap();
+        h.manager.boot("default", &opts()).await.unwrap();
+        let mut stale = test_state("stale", InstanceStatus::Ready);
+        stale.pid = Some(555);
+        stale.ssh_port = 2223;
+        stale.image_path = h.image.clone();
+        h.manager.store().save(&stale).unwrap();
         let listed = h.manager.list().unwrap();
         assert_eq!(listed.len(), 2);
         assert!(listed
             .iter()
             .any(|(s, alive)| s.name == "default" && *alive));
-        assert!(h.manager.store().load("stale").unwrap().is_none());
+        assert!(listed
+            .iter()
+            .any(|(s, alive)| s.name == "stale" && !*alive));
+        // Spec 8.1: STOPPED/ERROR records persist; list must not delete.
+        assert!(h.manager.store().load("stale").unwrap().is_some());
     }
 
     #[test]
     fn ssh_hint_uses_the_instance_port() {
-        let state = InstanceState {
-            name: "a".into(),
-            pid: 1,
-            arch: Arch::X86_64,
-            ssh_port: 2323,
-            image: PathBuf::from("/tmp/i"),
-            booted_at_unix: 0,
-            status: InstanceStatus::Ready,
-        };
+        let mut state = test_state("a", InstanceStatus::Ready);
+        state.ssh_port = 2323;
         assert_eq!(state.ssh_hint("root"), "ssh -p 2323 root@127.0.0.1");
     }
 }

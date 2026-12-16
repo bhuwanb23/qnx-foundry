@@ -22,3 +22,9 @@ tera.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+
+# WHPX availability probe via the registry (Phase 8, spec 8.3). windows-sys
+# 0.59 is already in Cargo.lock as a transitive dependency, so this adds no
+# new crate to the tree.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Registry"] }

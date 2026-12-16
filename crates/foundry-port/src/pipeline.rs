@@ -1507,11 +1507,17 @@ mod tests {
         store
             .save(&foundry_core::qemu::InstanceState {
                 name: "qnx-test".into(),
-                pid: 4242,
-                arch: Arch::X86_64,
+                pid: Some(4242),
                 ssh_port: 2222,
-                image: PathBuf::from("qnx.qcow2"),
-                booted_at_unix: 1_700_000_000,
+                qmp_port: None,
+                arch: Arch::X86_64,
+                image_path: PathBuf::from("qnx.qcow2"),
+                boot_time_utc: "2023-11-14T22:13:20Z".into(),
+                last_active_utc: "2023-11-14T22:13:20Z".into(),
+                kvm_enabled: false,
+                memory_mb: 512,
+                extra_flags: Vec::new(),
+                foundry_version: "0.1.0".into(),
                 status: InstanceStatus::Ready,
             })
             .unwrap();

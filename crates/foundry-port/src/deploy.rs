@@ -332,12 +332,18 @@ mod tests {
         }
         let instance = InstanceState {
             name: "test".into(),
-            pid: 1,
-            arch: Arch::X86_64,
-            ssh_port: 2222,
-            image: PathBuf::from("x.qcow2"),
-            booted_at_unix: 0,
             status: foundry_core::qemu::InstanceStatus::Ready,
+            pid: Some(1),
+            ssh_port: 2222,
+            qmp_port: None,
+            arch: Arch::X86_64,
+            image_path: PathBuf::from("x.qcow2"),
+            boot_time_utc: String::new(),
+            last_active_utc: String::new(),
+            kvm_enabled: false,
+            memory_mb: 512,
+            extra_flags: Vec::new(),
+            foundry_version: String::new(),
         };
         let outcome = deploy_artifacts(
             tmp.path(),

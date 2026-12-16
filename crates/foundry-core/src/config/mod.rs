@@ -278,6 +278,14 @@ pub struct QemuConfig {
     pub ssh_port: u16,
     /// Run without a graphical window.
     pub headless: bool,
+    /// Default architecture when neither the command line nor the image
+    /// determines one (Phase 8, spec 8.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_arch: Option<Arch>,
+    /// Path to the aarch64 UEFI firmware (EDK2) passed to QEMU as `-bios`
+    /// (Phase 8, spec 8.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aarch64_bios_path: Option<PathBuf>,
 }
 
 impl Default for QemuConfig {
@@ -289,6 +297,8 @@ impl Default for QemuConfig {
             memory_mb: 2048,
             ssh_port: 2222,
             headless: true,
+            default_arch: None,
+            aarch64_bios_path: None,
         }
     }
 }

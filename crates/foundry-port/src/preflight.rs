@@ -106,7 +106,7 @@ pub async fn probe_system(config: &Config, paths: &Paths, runner: &dyn Runner) -
         .map(|states| {
             states
                 .iter()
-                .any(|s| matches!(s.status, InstanceStatus::Ready | InstanceStatus::Booting))
+                .any(|s| matches!(s.status, InstanceStatus::Ready | InstanceStatus::Starting))
         })
         .unwrap_or(false);
     let disk_warning = disk_warning(config).await;
