@@ -74,10 +74,45 @@ Build (needs SDP 8.0):
 
 ```sh
 source $QNX_HOST/usr/bin/qnx-env.sh   # or your SDP env script
-make -C libqnxcompat                  # static + shared, x86_64 + aarch64le
-make -C libqnxcompat install DESTDIR=/path/to/sysroot
-make -C libqnxcompat test             # builds tests; run them on QNX/QEMU
+make -C libqnxcompat                  # all: static + shared, x86_64 + aarch64le
+make -C libqnxcompat static           # static libraries only
+make -C libqnxcompat shared           # shared libraries only
+make -C libqnxcompat install DESTDIR=/path/to/sysroot [ARCH=x86_64|aarch64le]
+make -C libqnxcompat test             # builds x86_64 tests; run on QNX/QEMU
+make -C libqnxcompat clean
+make -C libqnxcompat DEBUG=1          # add -g -O0 (release -O2 has no -g)
 ```
+
+Why make, not CMake: the library has one source directory and no
+complex dependency detection; qcc-based Makefiles match the port
+scaffold template. The build cannot run in the Linux CI: it needs
+QNX SDP 8.0 because the library calls QNX-native APIs. The Makefile
+compiles with `qcc -Vgcc_ntox86_64` / `-Vgcc_ntoaarch64le`,
+`-std=c11 -Wall -Wextra -Wno-unused-parameter -O2 -D_QNX_SOURCE
+-fPIC`, and `-ldl` for shared linking. Outputs go to
+`build/x86_64/` and `build/aarch64le/`.
+
+`make install` copies the headers to `<path>/include/qnxcompat/` and
+the selected architecture's `.a` and `.so` to `<path>/lib/`; both
+architectures are also copied to `<path>/lib/<arch>/` so they do not
+overwrite each other. `make test` builds the test binaries in
+`build/x86_64/` against the static library; it runs them only when
+make runs on QNX, otherwise run them on QNX/QEMU and check each exit
+code. `make host` is a host-compiler syntax check only, not proof.
+
+Static vs shared (section 4.11.5):
+
+- **Static `libqnxcompat.a`**: the library code is inside the
+  application binary, so there is only one binary to deploy on the
+  target and no dynamic linker overhead at startup. The application
+  always uses the exact version it was compiled with. Best for deeply
+  embedded targets, single-application systems, and production
+  deployments.
+- **Shared `libqnxcompat.so`**: code pages are shared between
+  processes, so memory use is lower when several ported processes
+  use the library, and the library can be updated without rebuilding
+  them. Best for development systems and systems that run several
+  ported applications.
 
 `make host` is a host-compiler syntax check only, not QNX proof.
 A helper counts as done only when its test in `tests/` passes on
