@@ -17,9 +17,9 @@
  * Fidelity (section 4.2.2): level-triggered, edge-triggered
  * (EPOLLET) and one-shot (EPOLLONESHOT) modes must work; ADD/MOD/DEL
  * must work while the instance is in use; epoll_wait must work from
- * many threads on the same fd. NOT supported: EPOLLEXCLUSIVE (the
- * emulation returns EINVAL for it) and epoll fd nesting (monitoring
- * an epoll fd returns EINVAL). Edge-triggered mode is best effort:
+ * many threads on the same fd. NOT supported: EPOLLEXCLUSIVE and
+ * EPOLLWAKEUP (the emulation returns EINVAL for both) and epoll fd
+ * nesting (monitoring an epoll fd returns EINVAL). Edge-triggered mode is best effort:
  * poll() is level-triggered, so a change between poll() and the
  * check can lose one edge (section 4.4.5).
  * Self-contained: include this header alone is enough.

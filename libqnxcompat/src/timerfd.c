@@ -255,7 +255,9 @@ int timerfd_create(int clockid, int flags)
 		saved = errno;
 		goto fail;
 	}
-	if (pipe2(fds, O_CLOEXEC) != 0) {
+	/* FD_CLOEXEC only when TFD_CLOEXEC was requested: without it
+	 * the returned fd must not be close-on-exec (Linux semantics). */
+	if (pipe2(fds, (flags & TFD_CLOEXEC) ? O_CLOEXEC : 0) != 0) {
 		saved = errno;
 		goto fail;
 	}
@@ -268,6 +270,18 @@ int timerfd_create(int clockid, int flags)
 
 		if (fl < 0 || fcntl(st->write_end, F_SETFL,
 				    fl | O_NONBLOCK) < 0) {
+			saved = errno;
+			goto fail;
+		}
+	}
+
+	/* The internal write end is never inherited across exec(),
+	 * even when the user fd has no TFD_CLOEXEC. */
+	{
+		int fdfl = fcntl(st->write_end, F_GETFD, 0);
+
+		if (fdfl < 0 || fcntl(st->write_end, F_SETFD,
+				      fdfl | FD_CLOEXEC) < 0) {
 			saved = errno;
 			goto fail;
 		}
@@ -306,7 +320,7 @@ int timerfd_create(int clockid, int flags)
 			goto fail;
 		}
 	}
-	/* TFD_CLOEXEC came from pipe2() (both ends close-on-exec). */
+	/* TFD_CLOEXEC came from pipe2() when requested. */
 
 	if (qnxcompat_fd_table_insert(fd, QNXCOMPAT_FD_TIMERFD, st,
 				      timerfd_destroy) < 0) {
@@ -317,7 +331,10 @@ int timerfd_create(int clockid, int flags)
 
 fail:
 	if (st->thread_started) {
+		/* The pulse thread reads destroyed under the mutex. */
+		pthread_mutex_lock(&st->mutex);
 		st->destroyed = 1;
+		pthread_mutex_unlock(&st->mutex);
 		if (st->coid >= 0)
 			(void)MsgSendPulse(st->coid, SIGEV_PULSE_PRIO_INHERIT,
 					   TIMERFD_PULSE_SHUTDOWN, 0);

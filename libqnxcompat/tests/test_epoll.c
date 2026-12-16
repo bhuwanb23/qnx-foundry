@@ -130,6 +130,15 @@ int main(void)
 		check(fl >= 0 && (fl & FD_CLOEXEC) != 0,
 		      "EPOLL_CLOEXEC sets FD_CLOEXEC");
 	}
+	{
+		int plain = epoll_create1(0);
+		int fl = plain >= 0 ? fcntl(plain, F_GETFD, 0) : -1;
+
+		check(plain >= 0 && fl >= 0 && (fl & FD_CLOEXEC) == 0,
+		      "epoll_create1 without EPOLL_CLOEXEC leaves FD_CLOEXEC clear");
+		if (plain >= 0)
+			close(plain);
+	}
 
 	/* --- validation errors --- */
 	errno = 0;
@@ -161,6 +170,13 @@ int main(void)
 	errno = 0;
 	check(epoll_ctl(epfd, EPOLL_CTL_ADD, wfd[0], &bad) == -1 &&
 	      errno == EINVAL, "EPOLLEXCLUSIVE gives EINVAL");
+
+	memset(&bad, 0, sizeof(bad));
+	bad.events = EPOLLIN | 0x20000000u; /* EPOLLWAKEUP: unsupported */
+	bad.data.fd = wfd[0];
+	errno = 0;
+	check(epoll_ctl(epfd, EPOLL_CTL_ADD, wfd[0], &bad) == -1 &&
+	      errno == EINVAL, "EPOLLWAKEUP gives EINVAL (no silent ignore)");
 
 	errno = 0;
 	check(epoll_ctl(epfd, EPOLL_CTL_MOD, wfd[0], &ev) == -1 &&
@@ -242,7 +258,7 @@ int main(void)
 		check(pipe(hfd) == 0, "pipe for HUP test");
 		close(hfd[1]); /* no writers: read end is at EOF */
 		memset(&ev, 0, sizeof(ev));
-		ev.events = EPOLLIN | EPOLLHUP;
+		ev.events = EPOLLIN; /* EPOLLHUP is always reported */
 		ev.data.fd = hfd[0];
 		int ep2 = epoll_create1(0);
 		check(ep2 >= 0 &&
@@ -251,7 +267,7 @@ int main(void)
 		n = epoll_wait(ep2, evs, 8, 1000);
 		idx = find_ev(evs, n, hfd[0]);
 		check(idx >= 0 && (evs[idx].events & EPOLLHUP) != 0,
-		      "EPOLLHUP reported at EOF");
+		      "EPOLLHUP reported at EOF without requesting it");
 		close(hfd[0]);
 		close(ep2);
 	}
@@ -265,7 +281,7 @@ int main(void)
 		check(pipe(xfd) == 0, "pipe for EPOLLERR test");
 		xep = epoll_create1(0);
 		memset(&xev, 0, sizeof(xev));
-		xev.events = EPOLLIN | EPOLLERR;
+		xev.events = EPOLLIN; /* EPOLLERR is always reported */
 		xev.data.fd = xfd[0];
 		check(xep >= 0 &&
 		      epoll_ctl(xep, EPOLL_CTL_ADD, xfd[0], &xev) == 0,
@@ -274,7 +290,7 @@ int main(void)
 		n = epoll_wait(xep, evs, 8, 1000);
 		idx = find_ev(evs, n, xfd[0]);
 		check(idx >= 0 && (evs[idx].events & EPOLLERR) != 0,
-		      "EPOLLERR reported on error condition");
+		      "EPOLLERR reported without requesting it");
 		close(xfd[1]);
 		close(xep);
 	}
@@ -309,7 +325,7 @@ int main(void)
 				      sizeof(addr));
 		sep = epoll_create1(0);
 		memset(&sev, 0, sizeof(sev));
-		sev.events = EPOLLOUT | EPOLLERR;
+		sev.events = EPOLLOUT; /* EPOLLERR is always reported */
 		sev.data.fd = cfd;
 		check(ok && cfd >= 0 && sep >= 0 &&
 		      epoll_ctl(sep, EPOLL_CTL_ADD, cfd, &sev) == 0,
@@ -381,6 +397,13 @@ int main(void)
 		n = epoll_wait(eep, evs, 8, 0);
 		check(n == 0, "ET does not repeat while level stays high");
 		check(read(efd[0], buf, sizeof(buf)) == 2, "ET drain");
+		/* Observe the drained (not-ready) state: best-effort ET
+		 * over poll() can only see transitions that a wait
+		 * observes (section 4.4.5 documented limitation). A
+		 * drain+rewrite with no wait in between is
+		 * indistinguishable from "still ready". */
+		n = epoll_wait(eep, evs, 8, 0);
+		check(n == 0, "ET observes drained state");
 		check(write(efd[1], "c", 1) == 1, "ET second write");
 		n = epoll_wait(eep, evs, 8, 1000);
 		idx = find_ev(evs, n, efd[0]);

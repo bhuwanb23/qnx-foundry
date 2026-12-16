@@ -17,8 +17,8 @@
  * edge-triggered mode, and the one-shot disarmed flag.
  *
  * Exclusions (section 4.2.2), each an error, never silent:
- * EPOLLEXCLUSIVE returns EINVAL, and monitoring an epoll fd
- * (nesting) returns EINVAL. Edge-triggered mode is best effort:
+ * EPOLLEXCLUSIVE and EPOLLWAKEUP return EINVAL, and monitoring
+ * an epoll fd (nesting) returns EINVAL. Edge-triggered mode is best effort:
  * poll() is level-triggered, so readiness is compared as a
  * whole mask; data that arrives between poll() and the check
  * can lose one edge (section 4.4.5 known limitation).
@@ -126,9 +126,13 @@ static int fd_is_open(int fd)
 static int event_bits_valid(uint32_t events)
 {
 	/* EPOLLERR and EPOLLHUP are always reported by Linux even
-	 * when not requested; accepting them here is harmless. */
+	 * when not requested; accepting them here is harmless.
+	 * EPOLLWAKEUP (0x20000000) is not accepted: like
+	 * EPOLLEXCLUSIVE it cannot be honoured by a poll()-based
+	 * emulation, so it fails with EINVAL instead of being
+	 * silently ignored. */
 	const uint32_t known = EPOLLIN | EPOLLOUT | EPOLLERR | EPOLLHUP |
-			       EPOLLET | EPOLLONESHOT | 0x20000000u;
+			       EPOLLET | EPOLLONESHOT;
 
 	return (events & ~known) == 0;
 }
@@ -223,7 +227,9 @@ int epoll_create1(int flags)
 		errno = EINVAL;
 		return -1;
 	}
-	if (pipe2(fds, O_CLOEXEC) != 0)
+	/* FD_CLOEXEC only when requested: without EPOLL_CLOEXEC the
+	 * returned fd must not be close-on-exec (Linux semantics). */
+	if (pipe2(fds, (flags & EPOLL_CLOEXEC) ? O_CLOEXEC : 0) != 0)
 		return -1;
 	fd = fds[0];
 
@@ -460,11 +466,18 @@ int epoll_wait(int epfd, struct epoll_event *events, int maxevents,
 	reported = 0;
 	for (i = 0; i < n && reported < (size_t)maxevents; i++) {
 		uint32_t ready;
-		uint32_t out_events;
 		struct epoll_event ev;
 
-		if (pfds[i].revents == 0)
+		if (pfds[i].revents == 0) {
+			/* Observable ready -> not-ready transition
+			 * (section 4.4.5): record it so the next arrival
+			 * is seen as a fresh edge. Without this a drain
+			 * followed by new data would look identical to
+			 * "still ready" and the edge would be lost. */
+			if (snap[i].is_et)
+				apply_report(st, snap[i].fd, 0, 1, 0);
 			continue;
+		}
 		ready = epoll_events_for(pfds[i].revents);
 
 		/* Edge-triggered filter: report only a change from
@@ -475,20 +488,16 @@ int epoll_wait(int epfd, struct epoll_event *events, int maxevents,
 		     ~snap[i].last_ready) == 0 &&
 		    (ready & (EPOLLERR | EPOLLHUP)) == 0) {
 			/* No fresh edge: still record the state so
-			 * a later clear-and-set is seen. */
-			apply_report(st, snap[i].fd, ready, 1,
-				     snap[i].is_oneshot);
+			 * a later clear-and-set is seen. The fd was
+			 * not reported, so a one-shot entry must not
+			 * be disarmed here (section 4.4.6). */
+			apply_report(st, snap[i].fd, ready, 1, 0);
 			continue;
 		}
 
-		out_events = ready;
-		if ((snap[i].events & EPOLLERR) == 0 &&
-		    (ready & EPOLLERR) && !(pfds[i].revents & POLLNVAL))
-			out_events &= ~EPOLLERR;
-		if ((snap[i].events & EPOLLHUP) == 0 &&
-		    (ready & EPOLLHUP))
-			out_events &= ~EPOLLHUP;
-		ev.events = out_events;
+		/* EPOLLERR and EPOLLHUP are always reported, even when
+		 * the caller did not set them (Linux epoll_ctl man page). */
+		ev.events = ready;
 		ev.data = snap[i].data;
 		events[reported++] = ev;
 

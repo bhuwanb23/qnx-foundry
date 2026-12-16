@@ -27,10 +27,13 @@
  * Include this header alone for every emulated API, or include one
  * module header (<qnxcompat/epoll.h>, <qnxcompat/eventfd.h>,
  * <qnxcompat/timerfd.h>, <qnxcompat/memfd.h>, <qnxcompat/misc.h>,
- * <qnxcompat/sched.h>) for fine-grained control. On non-QNX hosts
- * each module header is a transparent passthrough to the native
- * Linux header. Every header defines only the emulated APIs and
- * uses include guards; all declarations have inline documentation.
+ * <qnxcompat/sched.h>) for fine-grained control. In foundry port
+ * shim mode the single include added to a source file is
+ * <qnxcompat/api.h>, an alias for this master header (section 4.13).
+ * On non-QNX hosts each module header is a transparent passthrough
+ * to the native Linux header. Every header defines only the emulated
+ * APIs and uses include guards; all declarations have inline
+ * documentation.
  */
 #ifndef QNXCOMPAT_H
 #define QNXCOMPAT_H
@@ -48,7 +51,7 @@ extern "C" {
 
 /*
  * qnxcompat_version - return the library version string.
- * Returns a static, read-only string such as "0.2.0-phase4-headers";
+ * Returns a static, read-only string such as "0.2.0";
  * never returns NULL and sets no errno.
  * Example: printf("libqnxcompat %s\n", qnxcompat_version());
  */

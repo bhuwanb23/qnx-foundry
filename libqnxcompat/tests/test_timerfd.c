@@ -177,7 +177,12 @@ int main(void)
 	{
 		int pfd[2];
 		int fd = timerfd_create(CLOCK_MONOTONIC, 0);
+		int fdfl = fd >= 0 ? fcntl(fd, F_GETFD, 0) : -1;
+		int fl = fd >= 0 ? fcntl(fd, F_GETFL, 0) : -1;
 
+		check(fd >= 0 && fdfl >= 0 && (fdfl & FD_CLOEXEC) == 0 &&
+		      fl >= 0 && (fl & O_NONBLOCK) == 0,
+		      "timerfd without flags leaves FD_CLOEXEC and O_NONBLOCK clear");
 		check(pipe(pfd) == 0, "pipe for kind checks");
 		memset(&its, 0, sizeof(its));
 		its.it_value.tv_sec = 5;

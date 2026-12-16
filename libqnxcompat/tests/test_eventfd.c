@@ -40,6 +40,25 @@ struct block_arg {
 	int err;
 };
 
+struct ovf_arg {
+	int fd;
+	ssize_t result;
+	int err;
+	volatile int done;
+};
+
+static void *ovf_writer(void *arg)
+{
+	struct ovf_arg *o = (struct ovf_arg *)arg;
+	uint64_t one = 1;
+
+	errno = 0;
+	o->result = write(o->fd, &one, sizeof(one));
+	o->err = errno;
+	o->done = 1;
+	return NULL;
+}
+
 static void *block_reader(void *arg)
 {
 	struct block_arg *b = (struct block_arg *)arg;
@@ -87,6 +106,25 @@ int main(void)
 		check(read(fd, &out, sizeof(out)) == -1 && errno == EAGAIN,
 		      "empty non-blocking read gives EAGAIN");
 		close(fd);
+	}
+
+	/* --- EFD_CLOEXEC set only when requested --- */
+	{
+		int plain = eventfd(0, 0);
+		int clo = eventfd(0, EFD_CLOEXEC);
+		int fl_plain = plain >= 0 ? fcntl(plain, F_GETFD, 0) : -1;
+		int fl_clo = clo >= 0 ? fcntl(clo, F_GETFD, 0) : -1;
+
+		check(plain >= 0 && fl_plain >= 0 &&
+		      (fl_plain & FD_CLOEXEC) == 0,
+		      "eventfd without EFD_CLOEXEC leaves FD_CLOEXEC clear");
+		check(clo >= 0 && fl_clo >= 0 &&
+		      (fl_clo & FD_CLOEXEC) != 0,
+		      "EFD_CLOEXEC sets FD_CLOEXEC");
+		if (plain >= 0)
+			close(plain);
+		if (clo >= 0)
+			close(clo);
 	}
 
 	/* --- counter mode write, accumulate, errors --- */
@@ -236,6 +274,39 @@ int main(void)
 		      "counter kept the maximum value");
 		check(write(fd, &one, sizeof(one)) == 8,
 		      "write works again after drain");
+		close(fd);
+	}
+
+	/* --- blocking overflow: writer blocks until a read frees room --- */
+	{
+		int fd = eventfd(0, 0);
+		uint64_t big = UINT64_MAX - 1u;
+		struct ovf_arg o;
+		pthread_t th;
+		int made;
+
+		check(fd >= 0, "eventfd for blocking overflow test");
+		check(write(fd, &big, sizeof(big)) == 8,
+		      "blocking fd filled to maximum");
+		o.fd = fd;
+		o.result = -99;
+		o.err = 0;
+		o.done = 0;
+		made = pthread_create(&th, NULL, ovf_writer, &o) == 0;
+		check(made, "blocking overflow writer thread started");
+		usleep(100000);
+		check(made && !o.done,
+		      "blocking write past maximum waits");
+		out = 0;
+		check(read(fd, &out, sizeof(out)) == 8 && out == big,
+		      "drain frees room for the blocked writer");
+		if (made)
+			pthread_join(th, NULL);
+		check(made && o.done && o.result == 8,
+		      "blocked writer completes after drain");
+		out = 0;
+		check(read(fd, &out, sizeof(out)) == 8 && out == 1,
+		      "unblocked writer value is queued");
 		close(fd);
 	}
 

@@ -123,6 +123,8 @@ static int queue_value(struct eventfd_state *st, uint64_t v)
 		return 0;
 	if (n < 0 && errno == EAGAIN)
 		return 0; /* pipe full: already readable */
+	if (n >= 0)
+		errno = EIO; /* short atomic write: never silent */
 	return -1;
 }
 
@@ -218,7 +220,9 @@ int eventfd(unsigned int initval, int flags)
 		saved = errno;
 		goto fail;
 	}
-	if (pipe2(fds, O_CLOEXEC) != 0) {
+	/* FD_CLOEXEC only when EFD_CLOEXEC was requested: without it
+	 * the returned fd must not be close-on-exec (Linux semantics). */
+	if (pipe2(fds, (flags & EFD_CLOEXEC) ? O_CLOEXEC : 0) != 0) {
 		saved = errno;
 		goto fail;
 	}
@@ -232,6 +236,18 @@ int eventfd(unsigned int initval, int flags)
 
 		if (fl < 0 || fcntl(st->write_end, F_SETFL,
 				    fl | O_NONBLOCK) < 0) {
+			saved = errno;
+			goto fail;
+		}
+	}
+
+	/* The internal write end is never inherited across exec(),
+	 * even when the user fd has no EFD_CLOEXEC. */
+	{
+		int fdfl = fcntl(st->write_end, F_GETFD, 0);
+
+		if (fdfl < 0 || fcntl(st->write_end, F_SETFD,
+				      fdfl | FD_CLOEXEC) < 0) {
 			saved = errno;
 			goto fail;
 		}
@@ -253,8 +269,7 @@ int eventfd(unsigned int initval, int flags)
 			goto fail;
 		}
 	}
-	/* EFD_CLOEXEC was applied by pipe2() above; both ends are
-	 * close-on-exec, which is the harmless superset. */
+	/* EFD_CLOEXEC was applied by pipe2() above when requested. */
 
 	if (qnxcompat_fd_table_insert(fd, QNXCOMPAT_FD_EVENTFD, st,
 				      eventfd_destroy) < 0) {

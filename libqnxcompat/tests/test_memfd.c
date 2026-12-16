@@ -79,6 +79,12 @@ int main(void)
 	check(ftruncate(fd, (off_t)size) == 0, "ftruncate to 1MiB");
 	check(fstat(fd, &st) == 0 && st.st_size == (off_t)size,
 	      "fstat size matches ftruncate");
+	{
+		int fdfl = fcntl(fd, F_GETFD, 0);
+
+		check(fdfl >= 0 && (fdfl & FD_CLOEXEC) == 0,
+		      "memfd without MFD_CLOEXEC leaves FD_CLOEXEC clear");
+	}
 
 	mem = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
 	check(mem != MAP_FAILED, "mmap MAP_SHARED succeeds");
@@ -170,7 +176,14 @@ int main(void)
 	for (i = 0; i < 10; i++)
 		close(fds[i]);
 
-	close(fd);
+	/* Close is final: the number is dead and the object is gone. */
+	check(close(fd) == 0, "close of main memfd succeeds");
+	errno = 0;
+	check(fstat(fd, &st) == -1 && errno == EBADF,
+	      "fstat after close gives EBADF (no reopen)");
+	errno = 0;
+	check(close(fd) == -1 && errno == EBADF,
+	      "second close of main memfd gives EBADF");
 
 	printf("1..%d\n", tests_run);
 	printf("# %d/%d passed\n", tests_run - tests_failed, tests_run);

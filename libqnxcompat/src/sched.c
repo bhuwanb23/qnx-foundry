@@ -127,7 +127,8 @@ int sched_getaffinity(pid_t pid, size_t cpusetsize, cpu_set_t *mask)
 	if (ThreadCtl(_NTO_TCTL_RUNMASK_GET_AND_SET_64, &runmask) == -1)
 		return -1;
 
-	memset(mask, 0, sizeof(cpu_set_t));
+	/* Zero the caller's full buffer size, as Linux does. */
+	memset(mask, 0, cpusetsize);
 	for (cpu = 0; cpu < 64; cpu++) {
 		if ((runmask >> cpu) & 1ULL)
 			CPU_SET(cpu, mask);
