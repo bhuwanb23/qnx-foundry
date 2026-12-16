@@ -13,6 +13,9 @@ path = "src/main.rs"
 anyhow.workspace = true
 chrono.workspace = true
 clap.workspace = true
+# §6.10 scan progress bar for `foundry migrate` (already a
+# workspace dep via foundry-port; resolves from Cargo.lock).
+indicatif.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 foundry-core = { path = "../foundry-core" }

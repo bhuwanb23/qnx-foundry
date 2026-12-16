@@ -12,7 +12,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-use foundry_migrate::output::{render_json, render_terminal};
+use foundry_migrate::output::{render_json, render_terminal, RenderOptions};
 use foundry_migrate::patterns::all_patterns;
 use foundry_migrate::scan::{scan, ScanOptions};
 use foundry_migrate::types::{GuardContext, Severity};
@@ -125,11 +125,11 @@ fn qnx7_sample_renders_terminal_and_json() {
     let report = scan(&root, &ScanOptions::default()).expect("fixture scan succeeds");
     let patterns = all_patterns();
 
-    let terminal = render_terminal(&report, &patterns, Severity::Info);
+    let terminal = render_terminal(&report, &patterns, Severity::Info, &RenderOptions::default());
     assert!(terminal.contains("MIGRATE-INT-001"));
     assert!(terminal.contains("InterruptAttach"));
 
-    let json = render_json(&report, &patterns, Severity::Info);
+    let json = render_json(&report, &patterns, Severity::Info, &RenderOptions::default());
     let value: serde_json::Value =
         serde_json::from_str(&json).expect("JSON report must parse");
     let findings = value["findings"]

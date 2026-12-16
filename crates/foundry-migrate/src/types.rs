@@ -146,8 +146,106 @@ impl Severity {
     }
 }
 
-/// Confidence in a finding (§6.4 base values; §6.6 applies runtime
-/// modifiers on top later — for now the DB-assigned base is used).
+/// §6.7 effort score: `(BREAKING × 5) + (WARNING × 2)`; INFO
+/// contributes 0.
+pub fn effort_score(breaking: u32, warning: u32) -> u32 {
+    breaking * 5 + warning * 2
+}
+
+/// Effort band (§6.7 Section 1): score 0 → CLEAN, 1–10 MINOR,
+/// 11–50 MODERATE, 51–150 SIGNIFICANT, 151+ MAJOR.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+pub enum EffortBand {
+    Clean,
+    Minor,
+    Moderate,
+    Significant,
+    Major,
+}
+
+impl EffortBand {
+    /// Band for an effort score (§6.7 thresholds).
+    pub fn from_score(score: u32) -> EffortBand {
+        match score {
+            0 => EffortBand::Clean,
+            1..=10 => EffortBand::Minor,
+            11..=50 => EffortBand::Moderate,
+            51..=150 => EffortBand::Significant,
+            _ => EffortBand::Major,
+        }
+    }
+
+    /// Uppercase schema name (§6.8 JSON).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EffortBand::Clean => "CLEAN",
+            EffortBand::Minor => "MINOR",
+            EffortBand::Moderate => "MODERATE",
+            EffortBand::Significant => "SIGNIFICANT",
+            EffortBand::Major => "MAJOR",
+        }
+    }
+
+    /// Display label with the §6.7 work-estimate parenthetical.
+    pub fn label(self) -> &'static str {
+        match self {
+            EffortBand::Clean => "CLEAN",
+            EffortBand::Minor => "MINOR (hours of work)",
+            EffortBand::Moderate => "MODERATE (days of work)",
+            EffortBand::Significant => {
+                "SIGNIFICANT (weeks of work — consider a phased migration plan)"
+            }
+            EffortBand::Major => "MAJOR (architectural review recommended before beginning)",
+        }
+    }
+}
+
+/// Report verdict (§6.7 Section 1 / §6.8 schema).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+pub enum Verdict {
+    MigrationRequired,
+    WarningsPresent,
+    ReviewRecommended,
+    Clean,
+}
+
+impl Verdict {
+    /// Verdict for a finding-count triple (§6.7).
+    pub fn from_counts(breaking: u32, warning: u32, info: u32) -> Verdict {
+        if breaking > 0 {
+            Verdict::MigrationRequired
+        } else if warning > 0 {
+            Verdict::WarningsPresent
+        } else if info > 0 {
+            Verdict::ReviewRecommended
+        } else {
+            Verdict::Clean
+        }
+    }
+
+    /// Uppercase schema name (§6.8 JSON).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Verdict::MigrationRequired => "MIGRATION_REQUIRED",
+            Verdict::WarningsPresent => "WARNINGS_PRESENT",
+            Verdict::ReviewRecommended => "REVIEW_RECOMMENDED",
+            Verdict::Clean => "CLEAN",
+        }
+    }
+
+    /// Display label with the §6.7 emoji.
+    pub fn label(self) -> &'static str {
+        match self {
+            Verdict::MigrationRequired => "🔴 MIGRATION REQUIRED",
+            Verdict::WarningsPresent => "🟡 WARNINGS PRESENT",
+            Verdict::ReviewRecommended => "🟢 REVIEW RECOMMENDED",
+            Verdict::Clean => "✅ CLEAN",
+        }
+    }
+}
+
+/// Confidence in a finding (§6.4 base values; §6.6 runtime
+/// modifiers shift the displayed value — see `modifiers`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub enum Confidence {
     High,
@@ -167,6 +265,21 @@ impl Confidence {
             Confidence::Low => "LOW",
             Confidence::VeryLow => "VERY_LOW",
         }
+    }
+
+    /// Shift by `delta` levels (+1 = one step toward HIGH,
+    /// −1 = one step toward VERY_LOW), clamped to the scale.
+    /// Used by the §6.6 guard-context modifiers.
+    pub fn shifted(self, delta: i32) -> Confidence {
+        const ORDER: [Confidence; 5] = [
+            Confidence::VeryLow,
+            Confidence::Low,
+            Confidence::Medium,
+            Confidence::MediumHigh,
+            Confidence::High,
+        ];
+        let idx = ORDER.iter().position(|c| *c == self).unwrap_or(2) as i32;
+        ORDER[(idx + delta).clamp(0, ORDER.len() as i32 - 1) as usize]
     }
 }
 
@@ -375,7 +488,8 @@ pub struct Finding {
     pub category: Category,
     /// Severity.
     pub severity: Severity,
-    /// Confidence (base confidence until §6.6 lands).
+    /// Confidence after §6.6 modifiers (base confidence when no
+    /// guard modifier applies).
     pub confidence: Confidence,
     /// Engine that produced the retained finding.
     pub engine: Engine,
@@ -396,6 +510,10 @@ pub struct Finding {
     /// Transitive includer count for header findings (§6.5 step 3);
     /// 0 for non-header findings.
     pub header_cascade_count: usize,
+    /// §6.6: finding sits in a version-conditional guard
+    /// (`__QNX_MAJOR__`/`__QNX_MINOR__`) — display as
+    /// REVIEW REQUIRED; confidence itself is unchanged.
+    pub review_required: bool,
 }
 
 #[cfg(test)]

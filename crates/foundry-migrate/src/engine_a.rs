@@ -145,6 +145,7 @@ impl EngineA {
                         guard_context: GuardContext::None,
                         co_located_patterns: Vec::new(),
                         header_cascade_count: 0,
+                        review_required: false,
                     });
                 }
             }

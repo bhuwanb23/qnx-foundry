@@ -352,6 +352,7 @@ dependencies = [
  "foundry-dashboard",
  "foundry-migrate",
  "foundry-port",
+ "indicatif",
  "serde_json",
  "tokio",
 ]
@@ -391,6 +392,7 @@ dependencies = [
  "anyhow",
  "foundry-core",
  "ignore",
+ "pulldown-cmark",
  "regex",
  "serde",
  "serde_json",
