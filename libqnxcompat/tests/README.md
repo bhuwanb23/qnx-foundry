@@ -4,28 +4,42 @@ One test program per helper, built with `qcc` and run on QNX/QEMU.
 A helper is done only when its test passes on QNX with exit code shown.
 Tests print TAP (Test Anything Protocol) lines: `ok N - message`.
 
-Phase 4 base tests present:
+Tests are written in C, compile with `qcc`, and run on a QNX 8.0
+instance (QEMU or hardware); they test QNX-specific behavior, so
+they are not host tests. Deploy the built binaries with the
+project's QEMU deploy step, then check each exit code and TAP output
+(section 4.12.1).
 
-- `test_misc.c` — getrandom (64 B, 1 MiB chi-square, 4 threads,
-  flags/errors), accept4, native pipe2 flags, socket SOCK_* flags,
+Coverage by program (sections 4.12.3 to 4.12.9):
+
+- `test_misc.c` — getrandom (32 B non-zero, 64 B, 1 MiB chi-square,
+  4 threads, flags/errors), accept4 flags together and one at a time
+  (SOCK_NONBLOCK / SOCK_CLOEXEC), native pipe2 flags together and one
+  at a time (O_NONBLOCK / O_CLOEXEC), socket SOCK_* flags,
   send/sendmsg MSG_NOSIGNAL (sections 4.8, 4.12.7, 4.12.8)
-- `test_memfd.c` — memfd_create, ftruncate/mmap, MFD_CLOEXEC,
-  MFD_HUGETLB rejection (sections 4.7, 4.12.6)
+- `test_memfd.c` — memfd_create, ftruncate/mmap, two mappings share
+  backing, fstat size, 10 independent memfds, MFD_CLOEXEC,
+  MFD_HUGETLB rejection, anonymity check (no shm name, shm_open of
+  internal name fails, double close EBADF) (sections 4.7, 4.12.6)
 - `test_fd_table.c` — FD table accounting, direct insert/get/remove,
   close() interposer cleanup, 4-thread concurrency, double-close
   EBADF (section 4.3)
-- `test_epoll.c` — epoll create/ctl/wait, level/edge/one-shot,
-  EPOLLEXCLUSIVE and nesting EINVAL, two-thread waits (section 4.4)
+- `test_epoll.c` — epoll create/ctl/wait, level/edge/one-shot, MOD
+  re-arm, DEL, EPOLLERR/EPOLLHUP, timeouts (0, positive, -1 blocks),
+  maxevents limit, 100 fds (resize past 64), EPOLLEXCLUSIVE and
+  nesting EINVAL, two-thread waits (sections 4.4, 4.12.3)
 - `test_eventfd.c` — eventfd counter/semaphore modes, EFD_NONBLOCK,
   `eventfd_read`/`eventfd_write` helpers, `UINT64_MAX` EINVAL,
   overflow EAGAIN, poll, epoll readability, blocking read
-  (section 4.5)
+  (sections 4.5, 4.12.4)
 - `test_timerfd.c` — timerfd clocks/flags, one-shot, repeating
-  count, disarm reset, ABSTIME past, gettime, EINVAL/EBADF/EFAULT,
-  poll, epoll readability, two independent fds (section 4.6)
+  count (including 10 ms over 50 ms), disarm before fire, re-arm,
+  ABSTIME past and 100 ms future, CLOCK_REALTIME and
+  CLOCK_MONOTONIC firing, gettime, EINVAL/EBADF/EFAULT, poll and
+  epoll readability, five independent fds (sections 4.6, 4.12.5)
 - `test_sched.c` — sched affinity default mask, set/get CPU 0,
   getpid(), restore, invalid CPU/bit >63/empty/NULL/small size,
-  other pid EPERM, worker-thread isolation (section 4.9)
+  other pid EPERM, worker-thread isolation (sections 4.9, 4.12.9)
 
 `make test` in the library Makefile builds these for x86_64;
 run the binaries on a QNX 8.0 target (QEMU or hardware).

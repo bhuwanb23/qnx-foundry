@@ -76,6 +76,15 @@ int main(void)
 			allzero = 0;
 	check(!allzero, "getrandom output is not all zero");
 
+	memset(buf, 0, 32);
+	n = getrandom(buf, 32, 0);
+	allzero = 1;
+	for (i = 0; i < 32; i++)
+		if (buf[i] != 0)
+			allzero = 0;
+	check(n == 32 && !allzero,
+	      "getrandom 32 bytes returns 32 non-zero bytes");
+
 	n = getrandom(buf2, sizeof(buf2), 0);
 	check(n == 64 && memcmp(buf, buf2, sizeof(buf)) != 0,
 	      "two getrandom calls differ");
@@ -183,22 +192,36 @@ int main(void)
 	/* --- pipe2 (native on QNX 8.0): flags on both ends --- */
 	{
 		int pfd[2] = { -1, -1 };
-		int ok = (pipe2(pfd, O_NONBLOCK | O_CLOEXEC) == 0);
-		int fl0 = 0, fl1 = 0, fd0 = 0, fd1 = 0;
+		int ok, fl0, fl1, fd0, fd1;
 
-		check(ok, "pipe2(O_NONBLOCK|O_CLOEXEC) succeeds");
-		if (ok) {
-			fl0 = fcntl(pfd[0], F_GETFL, 0);
-			fl1 = fcntl(pfd[1], F_GETFL, 0);
-			fd0 = fcntl(pfd[0], F_GETFD, 0);
-			fd1 = fcntl(pfd[1], F_GETFD, 0);
-		}
+		ok = (pipe2(pfd, O_NONBLOCK) == 0);
+		fl0 = ok ? fcntl(pfd[0], F_GETFL, 0) : 0;
+		fl1 = ok ? fcntl(pfd[1], F_GETFL, 0) : 0;
+		fd0 = ok ? fcntl(pfd[0], F_GETFD, 0) : -1;
+		fd1 = ok ? fcntl(pfd[1], F_GETFD, 0) : -1;
 		check(ok && (fl0 & O_NONBLOCK) != 0 &&
 		      (fl1 & O_NONBLOCK) != 0,
 		      "pipe2 O_NONBLOCK sets both ends");
+		check(ok && (fd0 & FD_CLOEXEC) == 0 &&
+		      (fd1 & FD_CLOEXEC) == 0,
+		      "pipe2 without O_CLOEXEC leaves FD_CLOEXEC clear");
+		if (ok) {
+			close(pfd[0]);
+			close(pfd[1]);
+		}
+
+		pfd[0] = pfd[1] = -1;
+		ok = (pipe2(pfd, O_CLOEXEC) == 0);
+		fl0 = ok ? fcntl(pfd[0], F_GETFL, 0) : -1;
+		fl1 = ok ? fcntl(pfd[1], F_GETFL, 0) : -1;
+		fd0 = ok ? fcntl(pfd[0], F_GETFD, 0) : 0;
+		fd1 = ok ? fcntl(pfd[1], F_GETFD, 0) : 0;
 		check(ok && (fd0 & FD_CLOEXEC) != 0 &&
 		      (fd1 & FD_CLOEXEC) != 0,
 		      "pipe2 O_CLOEXEC sets both ends");
+		check(ok && (fl0 & O_NONBLOCK) == 0 &&
+		      (fl1 & O_NONBLOCK) == 0,
+		      "pipe2 without O_NONBLOCK leaves O_NONBLOCK clear");
 		if (ok) {
 			close(pfd[0]);
 			close(pfd[1]);
@@ -244,6 +267,74 @@ int main(void)
 		}
 		close(client);
 		close(listener);
+	}
+
+	/* --- accept4 one flag at a time --- */
+	{
+		struct sockaddr_in addr;
+		socklen_t alen;
+		int listener, client, accepted, fl, fdfl, ok;
+
+		listener = socket(AF_INET, SOCK_STREAM, 0);
+		memset(&addr, 0, sizeof(addr));
+		addr.sin_family = AF_INET;
+		addr.sin_addr.s_addr = htonl(0x7f000001);
+		addr.sin_port = 0;
+		ok = (listener >= 0 &&
+		      bind(listener, (struct sockaddr *)&addr,
+			   sizeof(addr)) == 0 &&
+		      listen(listener, 2) == 0);
+		alen = sizeof(addr);
+		if (ok)
+			ok = getsockname(listener, (struct sockaddr *)&addr,
+					 &alen) == 0;
+		check(ok, "accept4 single-flag listener setup");
+		if (ok) {
+			client = socket(AF_INET, SOCK_STREAM, 0);
+			if (client >= 0 &&
+			    connect(client, (struct sockaddr *)&addr,
+				    sizeof(addr)) == 0) {
+				accepted = accept4(listener, NULL, NULL,
+						   SOCK_NONBLOCK);
+				fl = accepted >= 0 ?
+					fcntl(accepted, F_GETFL, 0) : 0;
+				fdfl = accepted >= 0 ?
+					fcntl(accepted, F_GETFD, 0) : -1;
+				check(accepted >= 0 &&
+				      (fl & O_NONBLOCK) != 0 &&
+				      (fdfl & FD_CLOEXEC) == 0,
+				      "accept4 SOCK_NONBLOCK sets O_NONBLOCK only");
+				if (accepted >= 0)
+					close(accepted);
+			} else {
+				check(0, "accept4 SOCK_NONBLOCK client connect");
+			}
+			if (client >= 0)
+				close(client);
+
+			client = socket(AF_INET, SOCK_STREAM, 0);
+			if (client >= 0 &&
+			    connect(client, (struct sockaddr *)&addr,
+				    sizeof(addr)) == 0) {
+				accepted = accept4(listener, NULL, NULL,
+						   SOCK_CLOEXEC);
+				fl = accepted >= 0 ?
+					fcntl(accepted, F_GETFL, 0) : -1;
+				fdfl = accepted >= 0 ?
+					fcntl(accepted, F_GETFD, 0) : 0;
+				check(accepted >= 0 &&
+				      (fdfl & FD_CLOEXEC) != 0 &&
+				      (fl & O_NONBLOCK) == 0,
+				      "accept4 SOCK_CLOEXEC sets FD_CLOEXEC only");
+				if (accepted >= 0)
+					close(accepted);
+			} else {
+				check(0, "accept4 SOCK_CLOEXEC client connect");
+			}
+			if (client >= 0)
+				close(client);
+			close(listener);
+		}
 	}
 	errno = 0;
 	check(accept4(-1, NULL, NULL, 0x40000) == -1 && errno == EINVAL,

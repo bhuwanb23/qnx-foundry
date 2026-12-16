@@ -24,7 +24,10 @@
 #include <stddef.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 
 #include "qnxcompat/qnxcompat.h"
 
@@ -64,6 +67,23 @@ static void *wait_worker(void *arg)
 	errno = 0;
 	n = epoll_wait(w->epfd, ev, 4, 2000);
 	w->result = n;
+	w->err = errno;
+	return NULL;
+}
+
+struct blocking_wait_arg {
+	int epfd;
+	int result;
+	int err;
+};
+
+static void *blocking_wait_worker(void *arg)
+{
+	struct blocking_wait_arg *w = (struct blocking_wait_arg *)arg;
+	struct epoll_event ev[4];
+
+	errno = 0;
+	w->result = epoll_wait(w->epfd, ev, 4, -1);
 	w->err = errno;
 	return NULL;
 }
@@ -236,6 +256,75 @@ int main(void)
 		close(ep2);
 	}
 
+	/* --- EPOLLERR on an error condition (closed monitored fd) --- */
+	{
+		int xfd[2];
+		int xep;
+		struct epoll_event xev;
+
+		check(pipe(xfd) == 0, "pipe for EPOLLERR test");
+		xep = epoll_create1(0);
+		memset(&xev, 0, sizeof(xev));
+		xev.events = EPOLLIN | EPOLLERR;
+		xev.data.fd = xfd[0];
+		check(xep >= 0 &&
+		      epoll_ctl(xep, EPOLL_CTL_ADD, xfd[0], &xev) == 0,
+		      "EPOLLERR setup");
+		close(xfd[0]); /* poll returns POLLNVAL -> EPOLLERR */
+		n = epoll_wait(xep, evs, 8, 1000);
+		idx = find_ev(evs, n, xfd[0]);
+		check(idx >= 0 && (evs[idx].events & EPOLLERR) != 0,
+		      "EPOLLERR reported on error condition");
+		close(xfd[1]);
+		close(xep);
+	}
+
+	/* --- EPOLLERR on a socket with a refused connect --- */
+	{
+		struct sockaddr_in addr;
+		socklen_t alen;
+		int lfd, cfd, sep;
+		struct epoll_event sev;
+		int ok;
+
+		lfd = socket(AF_INET, SOCK_STREAM, 0);
+		memset(&addr, 0, sizeof(addr));
+		addr.sin_family = AF_INET;
+		addr.sin_addr.s_addr = htonl(0x7f000001);
+		addr.sin_port = 0;
+		ok = (lfd >= 0 &&
+		      bind(lfd, (struct sockaddr *)&addr,
+			   sizeof(addr)) == 0 &&
+		      listen(lfd, 1) == 0);
+		alen = sizeof(addr);
+		if (ok)
+			ok = getsockname(lfd, (struct sockaddr *)&addr,
+					 &alen) == 0;
+		check(ok, "EPOLLERR socket listener setup");
+		if (lfd >= 0)
+			close(lfd); /* port now has no listener */
+		cfd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+		if (ok && cfd >= 0)
+			(void)connect(cfd, (struct sockaddr *)&addr,
+				      sizeof(addr));
+		sep = epoll_create1(0);
+		memset(&sev, 0, sizeof(sev));
+		sev.events = EPOLLOUT | EPOLLERR;
+		sev.data.fd = cfd;
+		check(ok && cfd >= 0 && sep >= 0 &&
+		      epoll_ctl(sep, EPOLL_CTL_ADD, cfd, &sev) == 0,
+		      "EPOLLERR socket epoll setup");
+		n = (ok && cfd >= 0 && sep >= 0) ?
+			epoll_wait(sep, evs, 8, 3000) : -1;
+		idx = find_ev(evs, n, cfd);
+		check(idx >= 0 && (evs[idx].events & EPOLLERR) != 0,
+		      "EPOLLERR reported on refused socket connect");
+		if (cfd >= 0)
+			close(cfd);
+		if (sep >= 0)
+			close(sep);
+	}
+
 	/* --- one-shot: fires once, needs MOD to re-arm --- */
 	{
 		int sfd[2];
@@ -301,6 +390,53 @@ int main(void)
 		close(eep);
 	}
 
+	/* --- timeout: 0 non-blocking, positive waits, -1 blocks --- */
+	{
+		int tfd[2];
+		int tep = -1;
+		pthread_t th;
+		struct blocking_wait_arg wa;
+		struct timespec t0, t1;
+		long waited_ms;
+		int made;
+
+		check(pipe(tfd) == 0 && (tep = epoll_create1(0)) >= 0,
+		      "timeout test setup");
+		memset(&ev, 0, sizeof(ev));
+		ev.events = EPOLLIN;
+		ev.data.fd = tfd[0];
+		check(epoll_ctl(tep, EPOLL_CTL_ADD, tfd[0], &ev) == 0,
+		      "timeout test ADD");
+		n = epoll_wait(tep, evs, 8, 0);
+		check(n == 0, "timeout 0 returns at once with no event");
+		clock_gettime(CLOCK_MONOTONIC, &t0);
+		n = epoll_wait(tep, evs, 8, 40);
+		clock_gettime(CLOCK_MONOTONIC, &t1);
+		waited_ms = (t1.tv_sec - t0.tv_sec) * 1000 +
+			    (t1.tv_nsec - t0.tv_nsec) / 1000000;
+		check(n == 0 && waited_ms >= 20,
+		      "positive timeout waits then returns 0");
+		wa.epfd = tep;
+		wa.result = -99;
+		wa.err = 0;
+		made = pthread_create(&th, NULL, blocking_wait_worker,
+				      &wa) == 0;
+		check(made, "blocking waiter thread started");
+		usleep(50000);
+		check(write(tfd[1], "b", 1) == 1,
+		      "write wakes -1 timeout waiter");
+		pthread_join(th, NULL);
+		check(wa.result >= 1, "-1 timeout blocks until ready");
+		{
+			char c;
+
+			(void)read(tfd[0], &c, 1);
+		}
+		close(tfd[0]);
+		close(tfd[1]);
+		close(tep);
+	}
+
 	/* --- DEL removes interest --- */
 	check(epoll_ctl(epfd, EPOLL_CTL_DEL, pfd[0], NULL) == 0,
 	      "DEL main pipe");
@@ -310,6 +446,41 @@ int main(void)
 	{
 		char c;
 		check(read(pfd[0], &c, 1) == 1, "drain after DEL test");
+	}
+
+	/* --- maxevents limit and 100 fds (resize past capacity 64) --- */
+	{
+		int many_ep = epoll_create1(0);
+		int fds[100][2];
+		int made = 0, i;
+		struct epoll_event many[100];
+
+		check(many_ep >= 0, "epoll fd for 100-fd test");
+		for (i = 0; i < 100; i++) {
+			fds[i][0] = fds[i][1] = -1;
+			if (pipe(fds[i]) != 0)
+				continue;
+			memset(&ev, 0, sizeof(ev));
+			ev.events = EPOLLIN;
+			ev.data.fd = fds[i][0];
+			if (epoll_ctl(many_ep, EPOLL_CTL_ADD, fds[i][0],
+				      &ev) == 0) {
+				(void)write(fds[i][1], "x", 1);
+				made++;
+			}
+		}
+		check(made == 100, "100 fds added (resize beyond initial 64)");
+		n = epoll_wait(many_ep, evs, 8, 1000);
+		check(n == 8, "maxevents limit returns at most 8 ready events");
+		n = epoll_wait(many_ep, many, 100, 1000);
+		check(n == 100, "all 100 ready fds reported");
+		for (i = 0; i < 100; i++) {
+			if (fds[i][0] >= 0)
+				close(fds[i][0]);
+			if (fds[i][1] >= 0)
+				close(fds[i][1]);
+		}
+		close(many_ep);
 	}
 
 	/* --- two threads wait on one epfd --- */

@@ -65,6 +65,16 @@ int main(void)
 		check(d != NULL && !found,
 		      "no named shm entry remains (anonymous memfd)");
 	}
+	/* The implementation name for the first memfd cannot be reopened. */
+	{
+		char path[64];
+
+		snprintf(path, sizeof(path), "/qnxcompat-memfd-%ld-0",
+			 (long)getpid());
+		errno = 0;
+		check(shm_open(path, O_RDWR, 0) == -1 && errno == ENOENT,
+		      "memfd name cannot be reopened by shm_open");
+	}
 
 	check(ftruncate(fd, (off_t)size) == 0, "ftruncate to 1MiB");
 	check(fstat(fd, &st) == 0 && st.st_size == (off_t)size,
@@ -73,18 +83,26 @@ int main(void)
 	mem = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
 	check(mem != MAP_FAILED, "mmap MAP_SHARED succeeds");
 	if (mem != MAP_FAILED) {
-		for (i = 0; i < 4096; i++)
+		int okpat = 1;
+
+		for (i = 0; i < (int)size; i++)
 			mem[i] = (char)(i & 0xff);
-		check(mem[0] == 0 && mem[255] == (char)0xff &&
-		      mem[4095] == (char)(4095 & 0xff),
-		      "pattern written through mmap");
+		for (i = 0; i < (int)size; i++)
+			if (mem[i] != (char)(i & 0xff))
+				okpat = 0;
+		check(okpat, "1 MiB pattern written and re-read through mmap");
 		/* second mapping sees the same backing bytes */
 		{
 			char *mem2 = mmap(NULL, size, PROT_READ,
 					  MAP_SHARED, fd, 0);
-			check(mem2 != MAP_FAILED &&
-			      mem2[100] == (char)100,
-			      "second mmap sees same data");
+			int ok2 = (mem2 != MAP_FAILED);
+
+			if (ok2) {
+				for (i = 0; i < (int)size; i++)
+					if (mem2[i] != (char)(i & 0xff))
+						ok2 = 0;
+			}
+			check(ok2, "second mmap sees same backing memory");
 			if (mem2 != MAP_FAILED)
 				munmap(mem2, size);
 		}

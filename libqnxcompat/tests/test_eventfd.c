@@ -104,9 +104,11 @@ int main(void)
 		check(write(fd, &val, sizeof(val)) == 8, "write 3");
 		val = 4;
 		check(write(fd, &val, sizeof(val)) == 8, "write 4");
+		val = 5;
+		check(write(fd, &val, sizeof(val)) == 8, "write 5");
 		out = 0;
-		check(read(fd, &out, sizeof(out)) == 8 && out == 7,
-		      "writes accumulate: 3 + 4 = 7");
+		check(read(fd, &out, sizeof(out)) == 8 && out == 12,
+		      "three writes accumulate: 3 + 4 + 5 = 12");
 
 		{
 			uint32_t small = 1;
