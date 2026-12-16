@@ -67,6 +67,8 @@ pub struct PortOptions {
     pub yes: bool,
     /// Clone with full history instead of depth 1 (§5.4.1).
     pub full_clone: bool,
+    /// Fetch submodules after clone (§5.17.2; `--no-submodules` opts out).
+    pub submodules: bool,
 }
 
 impl PortOptions {
@@ -82,6 +84,7 @@ impl PortOptions {
             report: true,
             yes: false,
             full_clone: false,
+            submodules: true,
         }
     }
 }
@@ -118,6 +121,33 @@ pub struct IterationRecord {
     /// Fixes reverted by the regression handler (§5.11.3).
     #[serde(default)]
     pub reverted_fixes: Vec<String>,
+    /// Files the patcher modified in this iteration (report §2).
+    #[serde(default)]
+    pub files_modified: Vec<String>,
+}
+
+/// Whether a rule's fix actually resolved its diagnostics (§5.15.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleEffect {
+    /// The addressed errors were gone after the rebuild.
+    Fixed,
+    /// The addressed errors persisted after the rebuild.
+    Persisted,
+    /// The fix was reverted by the regression handler (§5.11.3).
+    Regressed,
+}
+
+/// One rule-effectiveness observation (§5.15.2), recorded per
+/// iteration and merged into the cross-run stats store at Stage 12.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleOutcome {
+    /// Rule that fired.
+    pub rule_id: u32,
+    /// Iteration it fired in.
+    pub iteration: u32,
+    /// What happened to its diagnostics.
+    pub effect: RuleEffect,
 }
 
 /// How the auto-fix loop exited (§5.11.5).
@@ -262,6 +292,24 @@ pub struct PortState {
     /// QEMU deployment record (Stage 10, §5.12.4 step 6).
     #[serde(default)]
     pub deployment: Option<crate::deploy::DeploymentReport>,
+    /// Smoke test result (Stage 11, §5.13), once it has run.
+    #[serde(default)]
+    pub smoke: Option<crate::smoke::SmokeResult>,
+    /// Directory holding the Stage 12 report artifacts (§5.14).
+    #[serde(default)]
+    pub report_dir: Option<PathBuf>,
+    /// Rule-database version this run used (§5.15.1).
+    #[serde(default)]
+    pub rule_db_version: String,
+    /// Per-iteration rule effectiveness observations (§5.15.2).
+    #[serde(default)]
+    pub rule_outcomes: Vec<RuleOutcome>,
+    /// The project already carries some QNX support (§5.17.3).
+    #[serde(default)]
+    pub existing_qnx_support: bool,
+    /// Rule ids dropped by explicit-conflict resolution (§5.15.4).
+    #[serde(default)]
+    pub conflicts_dropped: Vec<u32>,
     /// Set when the pipeline reaches an exit condition (§5.2.1).
     pub verdict: Option<Verdict>,
 }
@@ -289,6 +337,12 @@ impl PortState {
             loop_exit: None,
             regressions: Vec::new(),
             deployment: None,
+            smoke: None,
+            report_dir: None,
+            rule_db_version: crate::rules::RULE_DB_VERSION.to_string(),
+            rule_outcomes: Vec::new(),
+            existing_qnx_support: false,
+            conflicts_dropped: Vec::new(),
             verdict: None,
         }
     }

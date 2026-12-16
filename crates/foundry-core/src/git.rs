@@ -284,6 +284,12 @@ impl Git {
         Ok(patches)
     }
 
+    /// Full unified diff text for `range` (combined single patch,
+    /// §5.14.3). Empty string when the range changes nothing.
+    pub fn diff_range(&self, repo: &Path, range: &str) -> Result<String> {
+        self.run_in(repo, &["diff", "--binary", range])
+    }
+
     /// Inspects the working tree, merge, and rebase state.
     pub fn inspect(&self, repo: &Path) -> Result<RepoState> {
         if !repo.is_dir() {

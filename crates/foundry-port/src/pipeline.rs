@@ -411,6 +411,7 @@ pub async fn run_pipeline(state: &mut PortState, svc: &PipelineServices<'_>) -> 
             matched_rules: Vec::new(),
             applied_fixes: applied.clone(),
             reverted_fixes: Vec::new(),
+            files_modified: Vec::new(),
         });
     }
     state.prebuild_fixes = fixes;
@@ -543,6 +544,14 @@ pub async fn run_pipeline(state: &mut PortState, svc: &PipelineServices<'_>) -> 
                 .map(|a| a.description.clone())
                 .collect(),
             reverted_fixes: Vec::new(),
+            files_modified: report
+                .modified_files
+                .iter()
+                .map(|f| match f.strip_prefix(&repo_path) {
+                    Ok(rel) => rel.display().to_string().replace('\\', "/"),
+                    Err(_) => f.display().to_string().replace('\\', "/"),
+                })
+                .collect(),
         });
         progress.stage_finished(Stage::FixApplication, !report.applied.is_empty());
 

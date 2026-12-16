@@ -118,6 +118,13 @@ pub struct DetectionReport {
     pub nested: Vec<NestedBuildSystem>,
     /// Deep analysis when the root has a `CMakeLists.txt`.
     pub cmake_analysis: Option<CmakeAnalysis>,
+    /// No compiled targets with sources — header-only library (§5.17.1).
+    #[serde(default)]
+    pub header_only: bool,
+    /// Main public header for the compile-check program (§5.17.1),
+    /// repo-relative, when one was identified.
+    #[serde(default)]
+    pub main_header: Option<String>,
 }
 
 impl DetectionReport {
@@ -359,6 +366,8 @@ pub fn detect_build_systems(root: &Path) -> DetectionReport {
         primary,
         alternatives,
         nested: scan_nested(root),
+        header_only: false,
+        main_header: None,
         cmake_analysis: if cmake_present {
             Some(analyze_cmake_lists(&root.join("CMakeLists.txt")))
         } else {

@@ -81,9 +81,51 @@ pub struct ApplyReport {
     pub link_flags: Vec<String>,
 }
 
+/// Lex cache (§5.16.2): path → (content hash, tokens). Shared
+/// across iterations of one porting run; a hit requires the file
+/// bytes to hash identically.
+pub type LexCache = std::sync::Mutex<
+    std::collections::HashMap<std::path::PathBuf, (u64, std::sync::Arc<Vec<Tok>>)>,
+>;
+
+fn content_hash(src: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    src.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Lexes with cache lookup (§5.16.2).
+fn lex_cached(cache: &LexCache, path: &Path, src: &str) -> std::sync::Arc<Vec<Tok>> {
+    let hash = content_hash(src);
+    if let Ok(guard) = cache.lock() {
+        if let Some((cached_hash, toks)) = guard.get(path) {
+            if *cached_hash == hash {
+                return toks.clone();
+            }
+        }
+    }
+    let toks = std::sync::Arc::new(lex(src));
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(path.to_path_buf(), (hash, toks.clone()));
+    }
+    toks
+}
+
 /// The pure-Rust structure-aware engine (see module docs).
-#[derive(Debug, Clone, Copy, Default)]
-pub struct PureRustFixEngine;
+#[derive(Debug, Default)]
+pub struct PureRustFixEngine {
+    lex_cache: LexCache,
+}
+
+impl PureRustFixEngine {
+    /// Creates an engine with an empty lex cache (§5.16.2). The
+    /// pipeline builds one engine per run and reuses it across
+    /// iterations so unchanged files are not re-lexed.
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
 
 impl FixEngine for PureRustFixEngine {
     fn apply(&self, repo: &Path, plan: &FixPlan, ctx: &ApplyContext) -> ApplyReport {
@@ -107,8 +149,46 @@ impl FixEngine for PureRustFixEngine {
                 None => by_file.push((item.file.clone(), vec![item])),
             }
         }
-        for (file, items) in &by_file {
-            apply_to_file(repo, file, items, &mut report);
+        // Source files are independent (§5.16.1): process them in
+        // parallel chunks, then merge in plan order so the report
+        // is deterministic regardless of completion order.
+        let mut parts: Vec<ApplyReport> = Vec::new();
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        if workers <= 1 || by_file.len() <= 1 {
+            for (file, items) in &by_file {
+                parts.push(apply_to_file(repo, file, items, &self.lex_cache));
+            }
+        } else {
+            let chunk_size = by_file.len().div_ceil(workers);
+            let chunks: Vec<&[(String, Vec<&FixPlanItem>)]> =
+                by_file.chunks(chunk_size).collect();
+            let chunk_results: Vec<Vec<ApplyReport>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = chunks
+                    .iter()
+                    .map(|chunk| {
+                        let cache = &self.lex_cache;
+                        scope.spawn(move || {
+                            chunk
+                                .iter()
+                                .map(|(file, items)| apply_to_file(repo, file, items, cache))
+                                .collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or_default())
+                    .collect()
+            });
+            parts = chunk_results.into_iter().flatten().collect();
+        }
+        for mut part in parts {
+            report.applied.append(&mut part.applied);
+            report.rejected.append(&mut part.rejected);
+            report.modified_files.append(&mut part.modified_files);
+            report.link_flags.append(&mut part.link_flags);
         }
         report
     }
@@ -1368,8 +1448,9 @@ fn apply_to_file(
     repo: &Path,
     rel_file: &str,
     items: &[&FixPlanItem],
-    report: &mut ApplyReport,
-) {
+    lex_cache: &LexCache,
+) -> ApplyReport {
+    let mut report = ApplyReport::default();
     let path = repo.join(rel_file);
     let src = match std::fs::read_to_string(&path) {
         Ok(text) => text,
@@ -1381,10 +1462,10 @@ fn apply_to_file(
                     reason: format!("could not read file: {e}"),
                 });
             }
-            return;
+            return report;
         }
     };
-    let toks = lex(&src);
+    let toks = lex_cached(lex_cache, &path, &src);
 
     // Generate edits per item; overlaps reject the later item.
     let mut accepted: Vec<(&FixPlanItem, Vec<Edit>)> = Vec::new();
@@ -1870,6 +1951,7 @@ mod tests {
             items,
             unresolved: Vec::new(),
             suppressed: Vec::new(),
+            conflicts_dropped: Vec::new(),
         };
         PureRustFixEngine.apply(repo, &plan, &ctx)
     }

@@ -22,6 +22,11 @@ use serde::{Deserialize, Serialize};
 use crate::diagnostics::PortDiagnostic;
 use crate::state::FixStrategy;
 
+/// Rule-database version (§5.15.1), stamped into state and every
+/// porting report. Bump when patterns/actions change so reports
+/// stay reproducible against the database that produced them.
+pub const RULE_DB_VERSION: &str = "1.0.0";
+
 /// Rule category (§5.9.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -207,6 +212,14 @@ impl FixAction {
 pub struct Rule {
     /// Rule id 1–37 (§5.9.2).
     pub id: u8,
+    /// Short catalog name (§5.9.2 heading), for reports/PR text.
+    pub name: &'static str,
+    /// One-line description: the error and the QNX rationale (§5.9.2).
+    pub description: &'static str,
+    /// Rules this one must never be applied alongside (§5.15.4
+    /// explicit conflicts). No pairs are specified in §5.9.2 today;
+    /// the matcher enforces the field regardless.
+    pub conflicts_with: &'static [u8],
     /// Category.
     pub category: RuleCategory,
     /// Reliability rating.
@@ -251,6 +264,9 @@ pub fn all_rules() -> Vec<Rule> {
         // ---- Linker rules (1–4, 36) ----
         Rule {
             id: 1,
+            name: "Add -lsocket",
+            description: "Socket APIs live in libsocket on QNX, not libc; link -lsocket so socket/connect/bind/listen/accept resolve.",
+            conflicts_with: &[],
             category: Linker,
             confidence: High,
             cascade_root: false,
@@ -262,6 +278,9 @@ pub fn all_rules() -> Vec<Rule> {
         },
         Rule {
             id: 2,
+            name: "Remove -lpthread",
+            description: "Pthreads are built into QNX libc; qcc rejects -lpthread as unnecessary.",
+            conflicts_with: &[],
             category: Linker,
             confidence: High,
             cascade_root: false,
@@ -276,6 +295,9 @@ pub fn all_rules() -> Vec<Rule> {
         },
         Rule {
             id: 3,
+            name: "Remove -lrt",
+            description: "POSIX realtime extensions are part of QNX libc; -lrt is unnecessary.",
+            conflicts_with: &[],
             category: Linker,
             confidence: High,
             cascade_root: false,
@@ -290,6 +312,9 @@ pub fn all_rules() -> Vec<Rule> {
         },
         Rule {
             id: 4,
+            name: "Remove -ldl",
+            description: "Dynamic linking is part of QNX libc; -ldl is unnecessary.",
+            conflicts_with: &[],
             category: Linker,
             confidence: High,
             cascade_root: false,
@@ -304,6 +329,9 @@ pub fn all_rules() -> Vec<Rule> {
         },
         Rule {
             id: 36,
+            name: "Strip libraries from pkg-config/CMake",
+            description: "Strip -lpthread/-lrt/-ldl injected via pkg-config or find_package(Threads); they do not exist as separate QNX libraries.",
+            conflicts_with: &[],
             category: Linker,
             confidence: Medium,
             cascade_root: false,
@@ -320,6 +348,9 @@ pub fn all_rules() -> Vec<Rule> {
         // ---- Header rules (5–12, 25–29) ----
         Rule {
             id: 5,
+            name: "epoll.h",
+            description: "sys/epoll.h does not exist on QNX; use the libqnxcompat epoll implementation.",
+            conflicts_with: &[],
             category: Header,
             confidence: High,
             cascade_root: true,
@@ -339,6 +370,9 @@ pub fn all_rules() -> Vec<Rule> {
         },
         Rule {
             id: 6,
+            name: "eventfd.h",
+            description: "sys/eventfd.h does not exist on QNX; use the libqnxcompat eventfd implementation.",
+            conflicts_with: &[],
             category: Header,
             confidence: High,
             cascade_root: true,
@@ -355,6 +389,9 @@ pub fn all_rules() -> Vec<Rule> {
         },
         Rule {
             id: 7,
+            name: "timerfd.h",
+            description: "sys/timerfd.h does not exist on QNX; use the libqnxcompat timerfd implementation.",
+            conflicts_with: &[],
             category: Header,
             confidence: High,
             cascade_root: true,
@@ -377,6 +414,9 @@ pub fn all_rules() -> Vec<Rule> {
         },
         Rule {
             id: 8,
+            name: "signalfd.h",
+            description: "sys/signalfd.h does not exist on QNX; guard the include and call sites out (QNX uses sigwaitinfo).",
+            conflicts_with: &[],
             category: Header,
             confidence: Medium,
             cascade_root: false,
@@ -395,6 +435,9 @@ pub fn all_rules() -> Vec<Rule> {
         },
         Rule {
             id: 9,
+            name: "memfd_create",
+            description: "memfd_create is Linux-specific; replace with shm_open/mkstemp patterns or the libqnxcompat memfd implementation.",
+            conflicts_with: &[],
             category: Header,
             confidence: High,
             cascade_root: true,
@@ -413,6 +456,9 @@ pub fn all_rules() -> Vec<Rule> {
         },
         Rule {
             id: 10,
+            name: "prctl.h",
+            description: "prctl is Linux-specific with no QNX equivalent; guard the include and call sites out on QNX.",
+            conflicts_with: &[],
             category: Header,
             confidence: High,
             cascade_root: false,
@@ -427,6 +473,9 @@ pub fn all_rules() -> Vec<Rule> {
         },
         Rule {
             id: 11,
+            name: "sendfile.h",
+            description: "sendfile is Linux-specific; replace call sites with a read/write loop.",
+            conflicts_with: &[],
             category: Header,
             confidence: Medium,
             cascade_root: false,
@@ -443,6 +492,9 @@ pub fn all_rules() -> Vec<Rule> {
         },
         Rule {
             id: 12,
+            name: "linux/futex.h",
+            description: "linux/futex.h is Linux-specific; futex synchronization does not exist on QNX.",
+            conflicts_with: &[],
             category: Header,
             confidence: High,
             cascade_root: false,
@@ -460,6 +512,9 @@ pub fn all_rules() -> Vec<Rule> {
         },
         Rule {
             id: 25,
+            name: "linux/*.h includes",
+            description: "Linux kernel headers do not exist on QNX; guard linux/*.h includes out.",
+            conflicts_with: &[],
             category: Header,
             confidence: Medium,
             cascade_root: false,
@@ -474,6 +529,9 @@ pub fn all_rules() -> Vec<Rule> {
         },
         Rule {
             id: 26,
+            name: "elf.h path differences",
+            description: "elf.h lives at a different path in the QNX sysroot; include the QNX location.",
+            conflicts_with: &[],
             category: Header,
             confidence: Low,
             cascade_root: false,
@@ -488,6 +546,9 @@ pub fn all_rules() -> Vec<Rule> {
         },
         Rule {
             id: 27,
+            name: "malloc.h → stdlib.h",
+            description: "malloc.h is a glibc header; malloc is declared in stdlib.h on QNX.",
+            conflicts_with: &[],
             category: Header,
             confidence: High,
             cascade_root: false,
@@ -502,6 +563,9 @@ pub fn all_rules() -> Vec<Rule> {
         },
         Rule {
             id: 28,
+            name: "features.h",
+            description: "features.h is glibc-specific; QNX uses _QNX_SOURCE for feature visibility.",
+            conflicts_with: &[],
             category: Header,
             confidence: High,
             cascade_root: false,
@@ -516,6 +580,9 @@ pub fn all_rules() -> Vec<Rule> {
         },
         Rule {
             id: 29,
+            name: "execinfo.h",
+            description: "execinfo.h is glibc-specific; guard it out on QNX.",
+            conflicts_with: &[],
             category: Header,
             confidence: Medium,
             cascade_root: false,
@@ -531,6 +598,9 @@ pub fn all_rules() -> Vec<Rule> {
         // ---- API rules (13–19, 30–35) ----
         Rule {
             id: 13,
+            name: "getrandom",
+            description: "getrandom is Linux-specific; read from /dev/urandom on QNX.",
+            conflicts_with: &[],
             category: Api,
             confidence: High,
             cascade_root: false,
@@ -549,6 +619,9 @@ pub fn all_rules() -> Vec<Rule> {
         },
         Rule {
             id: 14,
+            name: "sched_setaffinity",
+            description: "sched_setaffinity is Linux-specific; use ThreadCtl(_NTO_TCTL_RUNMASK) on QNX.",
+            conflicts_with: &[],
             category: Api,
             confidence: High,
             cascade_root: false,
@@ -567,6 +640,9 @@ pub fn all_rules() -> Vec<Rule> {
         },
         Rule {
             id: 15,
+            name: "accept4",
+            description: "accept4 is Linux-specific; use accept plus fcntl calls for the flags.",
+            conflicts_with: &[],
             category: Api,
             confidence: High,
             cascade_root: false,
@@ -582,6 +658,9 @@ pub fn all_rules() -> Vec<Rule> {
         },
         Rule {
             id: 16,
+            name: "pipe2",
+            description: "pipe2 is Linux-specific; use pipe plus fcntl calls for the flags.",
+            conflicts_with: &[],
             category: Api,
             confidence: High,
             cascade_root: false,
@@ -597,6 +676,9 @@ pub fn all_rules() -> Vec<Rule> {
         },
         Rule {
             id: 17,
+            name: "SOCK_NONBLOCK",
+            description: "SOCK_NONBLOCK is Linux-specific; define it away and set O_NONBLOCK with fcntl after socket creation.",
+            conflicts_with: &[],
             category: Api,
             confidence: High,
             cascade_root: false,
@@ -611,6 +693,9 @@ pub fn all_rules() -> Vec<Rule> {
         },
         Rule {
             id: 18,
+            name: "SOCK_CLOEXEC",
+            description: "SOCK_CLOEXEC is Linux-specific; define it away and set FD_CLOEXEC with fcntl after socket creation.",
+            conflicts_with: &[],
             category: Api,
             confidence: High,
             cascade_root: false,
@@ -625,6 +710,9 @@ pub fn all_rules() -> Vec<Rule> {
         },
         Rule {
             id: 19,
+            name: "MSG_NOSIGNAL",
+            description: "MSG_NOSIGNAL is Linux-specific; define it away and ignore SIGPIPE at startup.",
+            conflicts_with: &[],
             category: Api,
             confidence: High,
             cascade_root: false,
@@ -641,6 +729,9 @@ pub fn all_rules() -> Vec<Rule> {
         },
         Rule {
             id: 30,
+            name: "inotify",
+            description: "sys/inotify.h does not exist on QNX (ionotify is the equivalent); stub or guard the inotify API.",
+            conflicts_with: &[],
             category: Api,
             confidence: Medium,
             cascade_root: false,
@@ -664,6 +755,9 @@ pub fn all_rules() -> Vec<Rule> {
         },
         Rule {
             id: 31,
+            name: "getauxval",
+            description: "getauxval is Linux-specific; guard call sites and return 0 on QNX.",
+            conflicts_with: &[],
             category: Api,
             confidence: Medium,
             cascade_root: false,
@@ -679,6 +773,9 @@ pub fn all_rules() -> Vec<Rule> {
         },
         Rule {
             id: 32,
+            name: "madvise Linux-only flags",
+            description: "Linux-only MADV_* flags do not exist on QNX; guard out the madvise calls that use them.",
+            conflicts_with: &[],
             category: Api,
             confidence: Medium,
             cascade_root: false,
@@ -692,6 +789,9 @@ pub fn all_rules() -> Vec<Rule> {
         },
         Rule {
             id: 33,
+            name: "CLOCK_MONOTONIC_RAW",
+            description: "CLOCK_MONOTONIC_RAW is Linux-specific; CLOCK_MONOTONIC is the QNX equivalent.",
+            conflicts_with: &[],
             category: Api,
             confidence: High,
             cascade_root: false,
@@ -706,6 +806,9 @@ pub fn all_rules() -> Vec<Rule> {
         },
         Rule {
             id: 34,
+            name: "pthread_setname_np signature",
+            description: "pthread_setname_np takes (thread, name) on QNX; drop the Linux-only extra argument.",
+            conflicts_with: &[],
             category: Api,
             confidence: Medium,
             cascade_root: false,
@@ -722,6 +825,9 @@ pub fn all_rules() -> Vec<Rule> {
         },
         Rule {
             id: 35,
+            name: "O_TMPFILE",
+            description: "O_TMPFILE is Linux-specific; use mkstemp plus unlink on QNX.",
+            conflicts_with: &[],
             category: Api,
             confidence: Medium,
             cascade_root: false,
@@ -736,6 +842,9 @@ pub fn all_rules() -> Vec<Rule> {
         // ---- Define rules (23–24): context-driven, patterns unused ----
         Rule {
             id: 23,
+            name: "_GNU_SOURCE without _QNX_SOURCE",
+            description: "GNU extensions need _QNX_SOURCE on QNX; define it alongside _GNU_SOURCE.",
+            conflicts_with: &[],
             category: Define,
             confidence: Medium,
             cascade_root: false,
@@ -749,6 +858,9 @@ pub fn all_rules() -> Vec<Rule> {
         },
         Rule {
             id: 24,
+            name: "Missing __QNX__ platform guard",
+            description: "Platform branches handle __linux__ without a QNX branch; add an #elif defined(__QNX__) branch.",
+            conflicts_with: &[],
             category: Define,
             confidence: Low,
             cascade_root: false,
@@ -761,6 +873,9 @@ pub fn all_rules() -> Vec<Rule> {
         // ---- Sockopt rules (20–22) ----
         Rule {
             id: 20,
+            name: "TCP_FASTOPEN",
+            description: "TCP_FASTOPEN is Linux-specific; guard out the setsockopt call on QNX.",
+            conflicts_with: &[],
             category: Sockopt,
             confidence: High,
             cascade_root: false,
@@ -774,6 +889,9 @@ pub fn all_rules() -> Vec<Rule> {
         },
         Rule {
             id: 21,
+            name: "TCP_INFO",
+            description: "TCP_INFO is Linux-specific; guard out the setsockopt call on QNX.",
+            conflicts_with: &[],
             category: Sockopt,
             confidence: High,
             cascade_root: false,
@@ -787,6 +905,9 @@ pub fn all_rules() -> Vec<Rule> {
         },
         Rule {
             id: 22,
+            name: "SO_REUSEPORT",
+            description: "SO_REUSEPORT is Linux-specific; guard it out (SO_REUSEADDR is the POSIX equivalent).",
+            conflicts_with: &[],
             category: Sockopt,
             confidence: High,
             cascade_root: false,
@@ -801,6 +922,9 @@ pub fn all_rules() -> Vec<Rule> {
         // ---- Build-system rules (37) ----
         Rule {
             id: 37,
+            name: "CMAKE_SYSTEM_NAME not QNX",
+            description: "CMake is not configured for QNX; inject the generated toolchain file so CMAKE_SYSTEM_NAME is QNX.",
+            conflicts_with: &[],
             category: BuildSystem,
             confidence: Medium,
             cascade_root: false,
@@ -845,6 +969,43 @@ pub struct FixPlan {
     pub unresolved: Vec<PortDiagnostic>,
     /// Diagnostic ids suppressed as cascade fallout this iteration.
     pub suppressed: Vec<u64>,
+    /// Rule ids dropped by explicit-conflict resolution (§5.15.4).
+    pub conflicts_dropped: Vec<u32>,
+}
+
+/// Explicit-conflict resolution (§5.15.4): when two planned items'
+/// rules conflict, the lower-confidence one is dropped this
+/// iteration (tie: the higher rule id). Returns the dropped rule
+/// ids; `items` is filtered in place.
+fn resolve_conflicts(items: &mut Vec<FixPlanItem>, rules: &[Rule]) -> Vec<u32> {
+    let by_id: HashMap<u32, &Rule> = rules.iter().map(|r| (u32::from(r.id), r)).collect();
+    let conflicts = |a: u32, b: u32| -> bool {
+        by_id.get(&a).is_some_and(|r| r.conflicts_with.contains(&u8::try_from(b).unwrap_or(0)))
+            || by_id.get(&b).is_some_and(|r| r.conflicts_with.contains(&u8::try_from(a).unwrap_or(0)))
+    };
+    let rank = |item: &FixPlanItem| -> (Confidence, std::cmp::Reverse<u32>) {
+        let confidence = by_id
+            .get(&item.rule_id)
+            .map(|r| r.confidence)
+            .unwrap_or(Confidence::Low);
+        (confidence, std::cmp::Reverse(item.rule_id))
+    };
+    let mut kept: Vec<FixPlanItem> = Vec::new();
+    let mut dropped: Vec<u32> = Vec::new();
+    for item in items.drain(..) {
+        if let Some(pos) = kept.iter().position(|k| conflicts(k.rule_id, item.rule_id)) {
+            if rank(&item) > rank(&kept[pos]) {
+                dropped.push(kept[pos].rule_id);
+                kept[pos] = item;
+            } else {
+                dropped.push(item.rule_id);
+            }
+        } else {
+            kept.push(item);
+        }
+    }
+    *items = kept;
+    dropped
 }
 
 /// Matches diagnostics against the rule database (§5.9.3).
@@ -1026,6 +1187,9 @@ pub fn match_diagnostics(
         });
     }
 
+    // Explicit-conflict resolution (§5.15.4) before ordering.
+    let conflicts_dropped = resolve_conflicts(&mut items, &rules);
+
     // Plan ordering (§5.9.3 step 5): pass rank, then file, then line.
     items.sort_by(|a, b| {
         a.action
@@ -1040,6 +1204,7 @@ pub fn match_diagnostics(
         items,
         unresolved,
         suppressed,
+        conflicts_dropped,
     }
 }
 
@@ -1353,5 +1518,53 @@ mod tests {
         let plan = match_diagnostics(&diags, tmp.path(), FixStrategy::Patch);
         let ranks: Vec<u8> = plan.items.iter().map(|i| i.action.pass_rank()).collect();
         assert!(ranks.windows(2).all(|w| w[0] <= w[1]), "{ranks:?}");
+    }
+
+    #[test]
+    fn explicit_conflicts_keep_higher_confidence() {
+        fn fake_rule(id: u8, confidence: Confidence, conflicts: &'static [u8]) -> Rule {
+            Rule {
+                id,
+                name: "fake",
+                description: "fake rule",
+                conflicts_with: conflicts,
+                category: RuleCategory::Api,
+                confidence,
+                cascade_root: false,
+                cascade_symbols: &[],
+                upstream_friendly: true,
+                patterns: Vec::new(),
+                patch: FixAction::Manual { guidance: String::new() },
+                shim: None,
+            }
+        }
+        fn item(rule_id: u32) -> FixPlanItem {
+            FixPlanItem {
+                rule_id,
+                diagnostic_id: rule_id as u64,
+                file: "src/x.c".into(),
+                line: 1,
+                action: FixAction::Manual { guidance: String::new() },
+                captures: HashMap::new(),
+            }
+        }
+        let rules = vec![
+            fake_rule(90, Confidence::Low, &[91]),
+            fake_rule(91, Confidence::High, &[]),
+            fake_rule(92, Confidence::Medium, &[93]),
+            fake_rule(93, Confidence::Medium, &[]),
+        ];
+        // Low (90) vs High (91): High wins regardless of order.
+        let mut items = vec![item(90), item(91)];
+        let dropped = resolve_conflicts(&mut items, &rules);
+        assert_eq!(items.iter().map(|i| i.rule_id).collect::<Vec<_>>(), vec![91]);
+        assert_eq!(dropped, vec![90]);
+        // Equal confidence: lower id wins.
+        let mut items = vec![item(93), item(92)];
+        let dropped = resolve_conflicts(&mut items, &rules);
+        assert_eq!(items.iter().map(|i| i.rule_id).collect::<Vec<_>>(), vec![92]);
+        assert_eq!(dropped, vec![93]);
+        // No real catalog rule declares conflicts today (§5.9.2 audit).
+        assert!(all_rules().iter().all(|r| r.conflicts_with.is_empty()));
     }
 }

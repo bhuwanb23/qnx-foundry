@@ -55,6 +55,11 @@ impl Paths {
     pub fn workspaces_dir(&self) -> PathBuf {
         self.data_dir.join("workspaces")
     }
+
+    /// Cross-run rule effectiveness store file (§5.15.2).
+    pub fn rule_stats_path(&self) -> PathBuf {
+        self.data_dir.join("rule-stats.json")
+    }
 }
 
 /// Finds a program on `PATH`, adding `.exe` on Windows.
