@@ -1,9 +1,16 @@
 /*
  * memfd.c - memfd_create emulation (section 4.7).
  *
- * shm_open() a uniquely named object, shm_unlink() it at once, and
- * return the fd. QNX removes the object when the last fd/mmap
- * reference goes away, which is the memfd_create contract.
+ * Algorithm (section 4.7.4): build a unique name
+ * /qnxcompat-memfd-<pid>-<counter> from a per-process atomic
+ * counter, shm_open() it with O_RDWR|O_CREAT|O_EXCL and mode 0600,
+ * retry with a new counter on EEXIST, then shm_unlink() the name at
+ * once and return the still-open fd. QNX removes the object when the
+ * last fd/mmap reference goes away, which is the memfd_create
+ * contract (section 4.7.2). MFD_CLOEXEC sets FD_CLOEXEC.
+ * MFD_ALLOW_SEALING is accepted but not enforced (section 4.7.6);
+ * MFD_HUGETLB and unknown flags give EINVAL. The name argument is
+ * ignored (Linux uses it only for /proc display; QNX has none).
  * The fd is registered in the FD table (kind MEMFD, no cleanup
  * needed beyond the real close() done by the interposer).
  */
@@ -27,7 +34,7 @@
 #define MFD_HUGETLB 0x0004u
 #endif
 
-static unsigned long memfd_counter; /* only touched under no lock: process-local, single-thread assumption documented; races only risk EEXIST retry */
+static unsigned long memfd_counter; /* per-process atomic counter (section 4.7.3) */
 
 int memfd_create(const char *name, unsigned int flags)
 {

@@ -6,6 +6,7 @@
 #define _GNU_SOURCE 1
 #define _POSIX_C_SOURCE 200809L
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -42,6 +43,24 @@ int main(void)
 
 	fd = memfd_create("test-memfd", 0);
 	check(fd >= 0, "memfd_create succeeds");
+
+	/* Anonymity: the temporary shm name must be gone from /dev/shmem. */
+	{
+		DIR *d = opendir("/dev/shmem");
+		struct dirent *de;
+		int found = 0;
+
+		if (d) {
+			while ((de = readdir(d)) != NULL) {
+				if (strncmp(de->d_name, "qnxcompat-memfd-",
+					    strlen("qnxcompat-memfd-")) == 0)
+					found = 1;
+			}
+			closedir(d);
+		}
+		check(d != NULL && !found,
+		      "no named shm entry remains (anonymous memfd)");
+	}
 
 	check(ftruncate(fd, (off_t)size) == 0, "ftruncate to 1MiB");
 	check(fstat(fd, &st) == 0 && st.st_size == (off_t)size,
@@ -97,6 +116,9 @@ int main(void)
 	errno = 0;
 	check(memfd_create("test-huge", MFD_HUGETLB) == -1 && errno == EINVAL,
 	      "MFD_HUGETLB rejected with EINVAL");
+	errno = 0;
+	check(memfd_create("test-bad", 0x8000u) == -1 && errno == EINVAL,
+	      "unknown flag rejected with EINVAL");
 
 	/* MFD_ALLOW_SEALING accepted (documented: not enforced) */
 	fd2 = memfd_create("test-seal", MFD_ALLOW_SEALING);
