@@ -128,8 +128,8 @@ impl RegionMap {
                     regions[i] = region;
                     if let Some(len) = escape_len(i) {
                         // Escape: the next byte is literal content.
-                        for j in i..(i + len).min(bytes.len()) {
-                            regions[j] = region;
+                        for slot in &mut regions[i..(i + len).min(bytes.len())] {
+                            *slot = region;
                         }
                         let next = i + len;
                         if next < bytes.len() {

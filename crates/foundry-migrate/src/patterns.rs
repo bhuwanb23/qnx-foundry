@@ -46,6 +46,7 @@ pub fn all_patterns() -> Vec<Pattern> {
     v
 }
 
+#[allow(clippy::too_many_arguments)] // positional §6.4 record builder, table-driven
 fn p(
     num: u16,
     category: Category,
@@ -754,7 +755,7 @@ mod tests {
                 "{} has no match specification",
                 p.id
             );
-            if !p.deprecated_since.is_none() {
+            if p.deprecated_since.is_some() {
                 let _ = p.deprecated_since;
             }
         }

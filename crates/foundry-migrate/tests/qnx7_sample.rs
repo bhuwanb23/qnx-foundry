@@ -57,8 +57,9 @@ fn qnx7_sample_tree_scans_with_expected_findings() {
         assert!(ids.contains(id), "expected {id} in driver findings: {ids:?}");
     }
 
-    // net.c: versioned libc dlopen (Engine B).
+    // net.c: versioned libc dlopen (Engine B) + /net/ path string (QNET-003).
     assert!(ids.contains("MIGRATE-LIBC-005"), "expected LIBC-005: {ids:?}");
+    assert!(ids.contains("MIGRATE-QNET-003"), "expected QNET-003: {ids:?}");
 
     // run.sh: hardcoded libc.so.5 (Engine A, script class).
     assert!(

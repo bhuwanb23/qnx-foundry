@@ -410,7 +410,7 @@ mod tests {
         p
     }
 
-    fn class_of<'a>(disc: &'a Discovery, rel: &str) -> Option<FileClass> {
+    fn class_of(disc: &Discovery, rel: &str) -> Option<FileClass> {
         disc.files.iter().find(|f| f.rel_path == rel).map(|f| f.class)
     }
 

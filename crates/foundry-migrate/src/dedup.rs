@@ -165,6 +165,7 @@ mod tests {
     use super::*;
     use crate::types::{Confidence, GuardContext, Severity};
 
+    #[allow(clippy::too_many_arguments)]
     fn finding(
         id: &str,
         cat: Category,

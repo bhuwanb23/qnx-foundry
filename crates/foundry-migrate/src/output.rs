@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use crate::scan::ScanReport;
 use crate::types::{Category, Finding, Pattern, Severity};
 
-fn visible<'a>(report: &'a ScanReport, min_severity: Severity) -> Vec<&'a Finding> {
+fn visible(report: &ScanReport, min_severity: Severity) -> Vec<&Finding> {
     report
         .findings
         .iter()

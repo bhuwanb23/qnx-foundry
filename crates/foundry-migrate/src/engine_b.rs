@@ -492,7 +492,7 @@ fn args_small_int_literal(toks: &[Tok], file: &ScannedFile, call_tok: &Tok) -> b
     })
 }
 
-fn first_string_arg<'a>(toks: &'a [Tok], file: &ScannedFile, call_tok: &Tok) -> Option<String> {
+fn first_string_arg(toks: &[Tok], file: &ScannedFile, call_tok: &Tok) -> Option<String> {
     let args = call_arg_tokens(toks, file, call_tok);
     let s = args.iter().find(|t| t.kind == TokKind::StrLit)?;
     let raw = tok_text(file, s);
@@ -689,13 +689,7 @@ pub fn guard_contexts(file: &ScannedFile) -> Vec<GuardContext> {
         let cond_src = trimmed
             .strip_prefix('#')
             .map(|r| r.trim_start())
-            .and_then(|r| {
-                let after = r
-                    .splitn(2, char::is_whitespace)
-                    .nth(1)
-                    .unwrap_or("");
-                Some(after.trim())
-            })
+            .and_then(|r| r.split_once(char::is_whitespace).map(|(_, after)| after.trim()))
             .unwrap_or("");
         match directive {
             "ifdef" | "ifndef" => {
