@@ -22,6 +22,9 @@ Phase 4 base tests present:
 - `test_timerfd.c` — timerfd clocks/flags, one-shot, repeating
   count, disarm reset, ABSTIME past, gettime, EINVAL/EBADF/EFAULT,
   poll, epoll readability, two independent fds (section 4.6)
+- `test_sched.c` — sched affinity default mask, set/get CPU 0,
+  getpid(), restore, invalid CPU/bit >63/empty/NULL/small size,
+  other pid EPERM, worker-thread isolation (section 4.9)
 
 `make test` in the library Makefile builds these for x86_64;
 run the binaries on a QNX 8.0 target (QEMU or hardware).

@@ -15,8 +15,9 @@ section 4.8: `getrandom`, `accept4`, `send`/`sendmsg` with
 `memfd_create`
 (`memfd.c`, section 4.7), `epoll` (`epoll.c`, section 4.4),
 `eventfd` (`eventfd.c`, section 4.5, shared `read`/`write`
-interposers), and `timerfd` (`timerfd.c`, section 4.6, QNX pulse
-thread).
+interposers), `timerfd` (`timerfd.c`, section 4.6, QNX pulse
+thread), and sched affinity (`sched.c`, section 4.9,
+`ThreadCtl` 64-bit runmask).
 Headers live in `include/qnxcompat/`: one master header plus one
 per module (`epoll.h`, `eventfd.h`, `timerfd.h`, `memfd.h`,
 `misc.h`, `sched.h`). On non-QNX hosts each module header passes
@@ -47,7 +48,7 @@ facts below (64-bit runmask, native `pipe2`).
 | `epoll` | implemented (snapshot + `poll()` base) | level, `EPOLLET` (best effort) and `EPOLLONESHOT` must work (section 4.2.2); `EPOLLEXCLUSIVE` and epoll-fd nesting return `EINVAL`; ET mode can lose one edge (section 4.4.5) |
 | `eventfd` | implemented (pipe-backed counter, read/write interposers) | counter and semaphore modes; overflow blocks or returns `EAGAIN`, it does not wrap (max `UINT64_MAX - 1`); empty buffer under 8 bytes gives `EINVAL` |
 | `timerfd` | implemented (QNX pulse thread + pipe readiness token) | `CLOCK_REALTIME` + `CLOCK_MONOTONIC`, relative + `TFD_TIMER_ABSTIME`, expiration count, readable in `select`/`poll`/`epoll`; `TFD_TIMER_CANCEL_ON_SET` returns `EINVAL`; `write()` returns `EINVAL` |
-| `sched_setaffinity` | headers ready | 64-bit runmask (section 4.2.2 fidelity, QNX 8.0 form), `pid==0`/`getpid()` only; a bit above 63 or an empty mask returns `EINVAL` |
+| `sched_setaffinity` / `sched_getaffinity` | implemented (`ThreadCtl` 64-bit runmask) | `pid==0`/`getpid()` only (other pids return `EPERM`); `pid==getpid()` changes the calling thread; a bit above 63, a bit above the CPU count or an empty mask returns `EINVAL`; the mask must match a QNX cluster (all CPUs or one CPU by default) |
 
 QNX 8.0 facts (checked against QNX docs; they correct the plan doc):
 QNX libc already ships `pipe2()`. QNX ships `epoll`/`eventfd` only

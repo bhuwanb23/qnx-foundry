@@ -3,20 +3,24 @@
  *
  * On non-QNX hosts: transparent passthrough to native <sched.h>.
  * On QNX: declarations use a Linux-sized cpu_set_t (128 bytes, 1024
- * bits). The QNX mapping uses ThreadCtl runmask (64-bit); the plan's
- * 32-bit _NTO_TCTL_RUNMASK_GET does not exist on QNX 8.0 - the
- * emulation uses _NTO_TCTL_RUNMASK_GET_AND_SET_64. See fd_table docs.
- * STATUS: declarations only in this step; implementation lands in
- * the sched sub-phase. Only pid==0 / pid==getpid() are supported
- * there; other pids return EPERM (no silent failure).
+ * bits). QNX 8.0 has no get-only runmask command and no 32-bit
+ * _NTO_TCTL_RUNMASK_GET; src/sched.c uses _NTO_TCTL_RUNMASK (64-bit
+ * runmask value cast to void *) to set and
+ * _NTO_TCTL_RUNMASK_GET_AND_SET_64 (input 0 = no change) to get.
  *
- * Fidelity (section 4.2.2): sched_setaffinity must restrict the
- * calling thread to the mask; sched_getaffinity must return the
- * current mask. QNX runmask has 64 bits. A mask with a bit above
- * bit 63 set, or an empty mask, returns EINVAL (no silent wrong
- * result). cpusetsize smaller than the bytes needed for the mask
- * also returns EINVAL. The plan's 32-bit conversion (section
- * 4.9.5) is wrong for QNX 8.0; the emulation uses 64 bits.
+ * PID mapping (section 4.9.4): only pid == 0 and pid == getpid()
+ * are supported. Other pids return EPERM. ThreadCtl() can only
+ * change the calling thread, so pid == getpid() also changes the
+ * calling thread (from the main thread, that is the process main
+ * thread).
+ *
+ * Validation (section 4.9.7): cpusetsize must be at least
+ * sizeof(cpu_set_t); a NULL mask returns EFAULT; a mask with no bit
+ * set, a bit >= 64, or a bit >= the configured CPU count returns
+ * EINVAL (no silent wrong result). QNX requires a runmask to match
+ * a predefined cluster (all CPUs or one CPU by default); another
+ * subset returns EINVAL from the kernel. The plan's 32-bit
+ * conversion (section 4.9.5) is wrong for QNX 8.0; 64 bits are used.
  * Self-contained: include this header alone is enough.
  */
 #ifndef QNXCOMPAT_SCHED_H
