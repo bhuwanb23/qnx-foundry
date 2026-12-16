@@ -6,8 +6,9 @@ Tests print TAP (Test Anything Protocol) lines: `ok N - message`.
 
 Phase 4 base tests present:
 
-- `test_misc.c` — getrandom, accept4, socket SOCK_* flags,
-  send MSG_NOSIGNAL (sections 4.8, 4.12.7, 4.12.8)
+- `test_misc.c` — getrandom (64 B, 1 MiB chi-square, 4 threads,
+  flags/errors), accept4, native pipe2 flags, socket SOCK_* flags,
+  send/sendmsg MSG_NOSIGNAL (sections 4.8, 4.12.7, 4.12.8)
 - `test_memfd.c` — memfd_create, ftruncate/mmap, MFD_CLOEXEC,
   MFD_HUGETLB rejection (sections 4.7, 4.12.6)
 - `test_fd_table.c` — FD table accounting, direct insert/get/remove,

@@ -7,8 +7,8 @@
  * pipe2()      - QNX 8.0 libc already provides pipe2(), so this header
  *                declares nothing for it on QNX; use the native call.
  *                On other hosts the native pipe2() is used too.
- * send() with MSG_NOSIGNAL - weak interposer blocks SIGPIPE in the
- *                calling thread (pthread_sigmask) for the send call.
+ * send()/sendmsg() with MSG_NOSIGNAL - weak interposers block SIGPIPE
+ *                in the calling thread (pthread_sigmask) for the call.
  * socket() with SOCK_NONBLOCK / SOCK_CLOEXEC type flags - weak
  *                interposer strips the flags, creates the socket,
  *                then applies O_NONBLOCK / FD_CLOEXEC with fcntl().
@@ -66,7 +66,8 @@ int accept4(int sockfd, struct sockaddr *addr, socklen_t *addrlen,
 /* Defined in src/fd_table.c / src/misc.c as weak interposers.
  * Declared here so applications with their own wrapper can call them. */
 int libqnxcompat_close_internal(int fd);
-/* send()/socket() weak interposers are declared by <sys/socket.h>. */
+/* send()/sendmsg()/socket() weak interposers are declared by
+ * <sys/socket.h>. */
 
 #ifdef __cplusplus
 }

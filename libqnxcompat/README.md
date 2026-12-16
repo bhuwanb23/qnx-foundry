@@ -10,8 +10,9 @@ Linux binaries do not run on QNX.
 
 Sources live in `src/`: the FD state table and `close()` interposer
 (`fd_table.c`, section 4.3), the one-line wrappers (`misc.c`,
-section 4.8: `getrandom`, `accept4`, `send` with `MSG_NOSIGNAL`,
-`socket` with `SOCK_NONBLOCK`/`SOCK_CLOEXEC`), `memfd_create`
+section 4.8: `getrandom`, `accept4`, `send`/`sendmsg` with
+`MSG_NOSIGNAL`, `socket` with `SOCK_NONBLOCK`/`SOCK_CLOEXEC`),
+`memfd_create`
 (`memfd.c`, section 4.7), `epoll` (`epoll.c`, section 4.4),
 `eventfd` (`eventfd.c`, section 4.5, shared `read`/`write`
 interposers), and `timerfd` (`timerfd.c`, section 4.6, QNX pulse
@@ -39,7 +40,7 @@ facts below (64-bit runmask, native `pipe2`).
 | `getrandom` | implemented (cached `/dev/urandom` fd) | `GRND_NONBLOCK` accepted, never blocks on QNX; `GRND_RANDOM` returns `EINVAL` |
 | `accept4` | implemented | flag setting is not atomic with `accept()` |
 | `pipe2` | native in QNX 8.0 libc | no wrapper needed on QNX |
-| `MSG_NOSIGNAL` (`send`) | weak interposer | per-thread `pthread_sigmask` block, not per-call kernel flag |
+| `MSG_NOSIGNAL` (`send`, `sendmsg`) | weak interposer | per-thread `pthread_sigmask` block, not per-call kernel flag |
 | `socket` `SOCK_*` flags | weak interposer | flags applied with `fcntl()` after creation |
 | `memfd_create` | implemented | `MFD_ALLOW_SEALING` accepted, not enforced (section 4.7.6); `MFD_HUGETLB` rejected `EINVAL` |
 | FD table + `close()` | implemented (weak interposer) | app with its own `close()` must call `libqnxcompat_close_internal()` |

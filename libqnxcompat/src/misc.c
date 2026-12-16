@@ -1,6 +1,7 @@
 /*
  * misc.c - section 4.8 one-line APIs: getrandom, accept4,
- * MSG_NOSIGNAL send interposer, socket() SOCK_* flag interposer.
+ * MSG_NOSIGNAL send()/sendmsg() interposers, socket() SOCK_*
+ * flag interposer.
  *
  * pipe2(): QNX 8.0 libc already provides pipe2() natively, so no
  * wrapper is compiled here (a duplicate would clash). Applications
@@ -136,12 +137,12 @@ fail:;
 	return -1;
 }
 
-/* ---- send() MSG_NOSIGNAL interposer (section 4.8.4) ----
- * Weak symbol, like close(). Linux passes MSG_NOSIGNAL to the
+/* ---- send()/sendmsg() MSG_NOSIGNAL interposers (section 4.8.4) ----
+ * Weak symbols, like close(). Linux passes MSG_NOSIGNAL to the
  * kernel; QNX has no such flag. We block SIGPIPE in the calling
  * thread only (pthread_sigmask), strip the flag, call the real
- * send() via dlsym(RTLD_NEXT), then restore the mask. The real
- * send() result and errno are preserved. */
+ * function via dlsym(RTLD_NEXT), then restore the mask. The real
+ * result and errno are preserved. */
 #if defined(__linux__) || defined(__QNX__)
 #include <dlfcn.h>
 
@@ -182,6 +183,51 @@ __attribute__((weak)) ssize_t send(int fd, const void *buf, size_t len,
 	{
 		ssize_t rc = call_real_send(fd, buf, len,
 					    flags & ~MSG_NOSIGNAL);
+		saved_errno = errno;
+		pthread_sigmask(SIG_SETMASK, &old_set, NULL);
+		errno = saved_errno;
+		return rc;
+	}
+}
+
+typedef ssize_t (*sendmsg_fn)(int, const struct msghdr *, int);
+static sendmsg_fn real_sendmsg_fn;
+static pthread_once_t real_sendmsg_once = PTHREAD_ONCE_INIT;
+
+static void resolve_real_sendmsg(void)
+{
+	real_sendmsg_fn = (sendmsg_fn)dlsym(RTLD_NEXT, "sendmsg");
+}
+
+static ssize_t call_real_sendmsg(int fd, const struct msghdr *msg,
+				 int flags)
+{
+	if (pthread_once(&real_sendmsg_once, resolve_real_sendmsg) != 0 ||
+	    !real_sendmsg_fn) {
+		errno = ENOSYS;
+		return -1;
+	}
+	return real_sendmsg_fn(fd, msg, flags);
+}
+
+__attribute__((weak)) ssize_t sendmsg(int fd, const struct msghdr *msg,
+				      int flags)
+{
+	sigset_t block_set, old_set;
+	int saved_errno;
+
+	if (!(flags & MSG_NOSIGNAL))
+		return call_real_sendmsg(fd, msg, flags);
+
+	sigemptyset(&block_set);
+	sigaddset(&block_set, SIGPIPE);
+	if (pthread_sigmask(SIG_BLOCK, &block_set, &old_set) != 0)
+		return call_real_sendmsg(fd, msg, flags & ~MSG_NOSIGNAL);
+
+	{
+		ssize_t rc = call_real_sendmsg(fd, msg,
+					       flags & ~MSG_NOSIGNAL);
+
 		saved_errno = errno;
 		pthread_sigmask(SIG_SETMASK, &old_set, NULL);
 		errno = saved_errno;
