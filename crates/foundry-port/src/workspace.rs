@@ -199,7 +199,7 @@ mod tests {
         let dir = prepare_workspace(root, "ws", None).unwrap();
         std::fs::write(dir.join("marker"), "keep me").unwrap();
         let again = prepare_workspace(root, "ws", Some(&|_| WorkspaceChoice::Reuse)).unwrap();
-        assert_eq!(again.join("marker").exists(), true);
+        assert!(again.join("marker").exists());
     }
 
     #[test]

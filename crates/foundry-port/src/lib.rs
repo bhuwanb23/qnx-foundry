@@ -36,16 +36,24 @@
 //!
 //! ## Status
 //!
-//! Only Stage 1 (§5.3: input validation, pre-flight, workspace,
-//! progress display) is implemented so far. Stages 2–12 (§5.4–§5.14)
-//! exist as typed stubs in [`pipeline`] that stop the run with a clear
-//! "not yet implemented" outcome — a stub never looks like a port.
+//! Stages 1–5 are implemented: validation/pre-flight (§5.3), clone
+//! (§5.4), build-system detection (§5.5), toolchain generation
+//! (§5.6), and the streamed initial build (§5.7). Stages 6–12
+//! (§5.8–§5.14) are typed stubs in [`pipeline`] that stop the run
+//! with a clear "not yet implemented" outcome — a stub never looks
+//! like a port. Pre-build source fixes (§5.6.6) are recorded in
+//! [`PortState`] for the Stage 8 patcher; Stage 4 itself edits no
+//! source files.
 
+pub mod build;
+pub mod clone;
 pub mod convergence;
+pub mod detect;
 pub mod pipeline;
 pub mod preflight;
 pub mod progress;
 pub mod state;
+pub mod toolchain;
 pub mod validate;
 pub mod workspace;
 

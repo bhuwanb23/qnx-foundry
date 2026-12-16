@@ -7,6 +7,8 @@ description = "QNX Foundry porting engine: build-system detection, qcc builds, f
 
 [dependencies]
 anyhow.workspace = true
+chrono.workspace = true
+regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 indicatif.workspace = true

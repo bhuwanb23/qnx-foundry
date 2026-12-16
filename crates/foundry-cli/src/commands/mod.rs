@@ -64,7 +64,15 @@ mod tests {
             .find_subcommand("port")
             .expect("port subcommand exists");
         let names: Vec<&str> = port.get_arguments().map(|a| a.get_id().as_str()).collect();
-        for expected in ["url", "fix_strategy", "max_iterations", "no_qemu", "smoke_test", "yes"] {
+        for expected in [
+            "url",
+            "fix_strategy",
+            "max_iterations",
+            "no_qemu",
+            "smoke_test",
+            "yes",
+            "full_clone",
+        ] {
             assert!(names.contains(&expected), "port is missing --{expected}: {names:?}");
         }
     }

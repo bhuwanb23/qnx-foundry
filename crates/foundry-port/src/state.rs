@@ -65,6 +65,8 @@ pub struct PortOptions {
     pub report: bool,
     /// Answer "fresh workspace" without prompting (§5.3.2).
     pub yes: bool,
+    /// Clone with full history instead of depth 1 (§5.4.1).
+    pub full_clone: bool,
 }
 
 impl PortOptions {
@@ -79,6 +81,7 @@ impl PortOptions {
             smoke_test: false,
             report: true,
             yes: false,
+            full_clone: false,
         }
     }
 }
@@ -113,6 +116,77 @@ pub struct IterationRecord {
     pub applied_fixes: Vec<String>,
 }
 
+/// Whether a pre-build fix (§5.6.6) is fully handled by the generated
+/// toolchain configuration, or still needs a source edit in Stage 8.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PrebuildFixStatus {
+    /// Encoded in the toolchain/cross/env configuration; no source
+    /// edit needed.
+    AppliedViaToolchain,
+    /// Recorded now, applied by the Stage 8 AST patcher (§5.10).
+    PendingStage8,
+}
+
+/// One pre-build fix computed in Stage 4 (§5.6.6), before the first
+/// compile attempt. Fixes handled via toolchain injection are
+/// `AppliedViaToolchain`; the rest wait for Stage 8.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrebuildFix {
+    /// What the fix does, in human-readable form.
+    pub description: String,
+    /// Whether Stage 4 already handles it or Stage 8 must.
+    pub status: PrebuildFixStatus,
+}
+
+/// Classification of the first build attempt (§5.7.3). Stage 6 (§5.8)
+/// consumes the captured output behind `CompileErrors`/`LinkerErrors`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FirstBuildOutcome {
+    /// Clean port: the project built with no source changes (§5.7.4).
+    Success,
+    /// qcc reported compile errors (expected case → Stage 6).
+    CompileErrors {
+        /// Error lines counted in the streamed output.
+        count: usize,
+    },
+    /// Compilation progressed but linking failed.
+    LinkerErrors {
+        /// Linker error lines counted in the streamed output.
+        count: usize,
+    },
+    /// The configure step failed before any C file compiled.
+    ConfigureFailed {
+        /// Tail of the configure output, for the report.
+        tail: String,
+    },
+    /// A required tool (cmake, make, …) was not found.
+    ToolNotFound {
+        /// Program that could not be spawned.
+        tool: String,
+    },
+    /// The build ran out of disk space.
+    OutOfDisk,
+}
+
+impl FirstBuildOutcome {
+    /// Short label for progress output and the report.
+    pub fn as_str(&self) -> String {
+        match self {
+            FirstBuildOutcome::Success => "success (clean port)".into(),
+            FirstBuildOutcome::CompileErrors { count } => {
+                format!("compile errors ({count} error lines)")
+            }
+            FirstBuildOutcome::LinkerErrors { count } => {
+                format!("linker errors ({count} error lines)")
+            }
+            FirstBuildOutcome::ConfigureFailed { .. } => "configure failed".into(),
+            FirstBuildOutcome::ToolNotFound { tool } => format!("tool not found: {tool}"),
+            FirstBuildOutcome::OutOfDisk => "out of disk space".into(),
+        }
+    }
+}
+
 /// The central pipeline state (§5.2.2), accumulated across all stages
 /// and serialized into the final report by Stage 12 (§5.14).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,10 +199,24 @@ pub struct PortState {
     pub workspace: Option<PathBuf>,
     /// Repository clone inside the workspace (Stage 2, §5.4).
     pub repo_path: Option<PathBuf>,
-    /// Detected build system and its confidence (Stage 3, §5.5).
-    pub build_system: Option<String>,
+    /// Full SHA cloned in Stage 2, for the report and PR text (§5.4.3).
+    pub clone_sha: Option<String>,
+    /// Upstream default branch, read from the clone (§5.4.3).
+    pub default_branch: Option<String>,
+    /// Porting branch created in Stage 2 (§5.4.4).
+    pub port_branch: Option<String>,
+    /// Build-system detection report (Stage 3, §5.5).
+    pub detection: Option<crate::detect::DetectionReport>,
     /// Generated toolchain configuration path (Stage 4, §5.6).
     pub toolchain_config: Option<PathBuf>,
+    /// Build directory inside the clone (Stage 4, §5.6).
+    pub build_dir: Option<PathBuf>,
+    /// Pre-build fixes computed in Stage 4 (§5.6.6).
+    pub prebuild_fixes: Vec<PrebuildFix>,
+    /// Classification of the first build (Stage 5, §5.7.3).
+    pub first_build: Option<FirstBuildOutcome>,
+    /// Complete captured output of the first build, for Stage 6.
+    pub first_build_output: Option<String>,
     /// One record per completed auto-fix iteration.
     pub iterations: Vec<IterationRecord>,
     /// Errors no rule has matched yet (manual work remaining).
@@ -146,8 +234,15 @@ impl PortState {
             repo_name: String::new(),
             workspace: None,
             repo_path: None,
-            build_system: None,
+            clone_sha: None,
+            default_branch: None,
+            port_branch: None,
+            detection: None,
             toolchain_config: None,
+            build_dir: None,
+            prebuild_fixes: Vec::new(),
+            first_build: None,
+            first_build_output: None,
             iterations: Vec::new(),
             unresolved: Vec::new(),
             verdict: None,

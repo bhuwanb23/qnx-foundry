@@ -190,6 +190,18 @@ impl Git {
         Ok(())
     }
 
+    /// Checks out an existing branch (resume a previous run).
+    pub fn checkout(&self, repo: &Path, name: &str) -> Result<()> {
+        self.run_in(repo, &["checkout", name])?;
+        Ok(())
+    }
+
+    /// Full SHA of HEAD. Fails on an empty repository (unborn branch),
+    /// which is how callers detect "cloned but has no commits".
+    pub fn head_sha(&self, repo: &Path) -> Result<String> {
+        self.run_in(repo, &["rev-parse", "HEAD"])
+    }
+
     /// Files with tracked modifications or additions.
     pub fn changed_files(&self, repo: &Path) -> Result<Vec<PathBuf>> {
         let text = self.run_in(repo, &["diff", "--name-only", "HEAD"])?;

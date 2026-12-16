@@ -1,14 +1,16 @@
 //! `foundry port` — port a Linux C/C++ project to QNX 8.0 (Phase 5).
 //!
-//! This pass implements Stage 1 (§5.3) end to end: URL and flag
-//! validation, environment pre-flight, workspace preparation, and
-//! the progress display. Stages 2–12 are typed stubs in
-//! `foundry-port`; a run that passes Stage 1 stops there with exit
-//! code 3, so the stub can never look like a finished port.
+//! Stages 1–5 are implemented: validation/pre-flight/workspace
+//! (§5.3), clone + porting branch (§5.4), build-system detection
+//! (§5.5), toolchain generation (§5.6), and the streamed initial
+//! build (§5.7) with failure classification. Stages 6–12 are typed
+//! stubs in `foundry-port`; a run that gets through Stage 5 stops
+//! there with exit code 3, so a stub can never look like a
+//! finished port.
 //!
-//! Exit codes: 0 = port complete (later phases), 1 = pre-flight or
-//! workspace failure, 2 = validation failure, 3 = Stage 1 complete,
-//! pipeline incomplete (later stages not yet built).
+//! Exit codes: 0 = port complete (later phases), 1 = stage failure
+//! (pre-flight, workspace, clone, toolchain, build), 2 = validation
+//! failure, 3 = stopped after the last implemented stage.
 
 use std::io::{BufRead, IsTerminal, Write};
 
@@ -70,6 +72,10 @@ pub struct PortArgs {
     /// Start from a fresh workspace without asking (§5.3.2).
     #[arg(long)]
     pub yes: bool,
+
+    /// Clone with full history instead of the default shallow clone.
+    #[arg(long)]
+    pub full_clone: bool,
 }
 
 pub async fn run(args: &PortArgs, ctx: &Context) -> Result<i32> {
@@ -90,6 +96,7 @@ pub async fn run(args: &PortArgs, ctx: &Context) -> Result<i32> {
         smoke_test,
         report: true,
         yes: args.yes,
+        full_clone: args.full_clone,
     };
 
     let paths = Paths::platform();
@@ -122,28 +129,40 @@ pub async fn run(args: &PortArgs, ctx: &Context) -> Result<i32> {
         progress: progress.as_ref(),
         prompter,
         preflight_override: None,
+        toolchain_override: None,
+        clone_source_override: None,
     };
     let mut state = PortState::new(options);
     let outcome = pipeline::run_pipeline(&mut state, &services).await;
 
     Ok(match outcome {
-        pipeline::PipelineOutcome::IncompleteAfterStage1 { workspace } => {
+        pipeline::PipelineOutcome::Stopped {
+            last_completed,
+            workspace,
+            note,
+        } => {
             if ctx.json {
                 println!(
                     "{}",
                     serde_json::json!({
-                        "status": "incomplete_after_stage1",
-                        "stages_completed": 1,
+                        "status": "stopped_after_stage",
+                        "last_completed_stage": last_completed.label(),
+                        "last_completed_spec_section": last_completed.spec_section(),
                         "repo": state.repo_name,
                         "strategy": state.options.strategy.to_string(),
                         "workspace": workspace.display().to_string(),
-                        "next_stage": "Repository Clone (§5.4) is not implemented yet",
+                        "clone_sha": state.clone_sha,
+                        "port_branch": state.port_branch,
+                        "build_system": state.detection.as_ref().map(|d| d.system().as_str().to_string()),
+                        "first_build": state.first_build.as_ref().map(|b| b.as_str()),
+                        "note": note,
                     })
                 );
             } else if !ctx.quiet {
                 eprintln!(
-                    "Stage 1 complete. Workspace {} is ready; Stage 2 (Repository Clone, \
-                     §5.4) is not implemented yet, so the port stops here.",
+                    "Stopped after stage {} ({}). Workspace: {}",
+                    last_completed.number(),
+                    last_completed,
                     workspace.display()
                 );
             }
@@ -165,7 +184,7 @@ pub async fn run(args: &PortArgs, ctx: &Context) -> Result<i32> {
             }
             match kind {
                 FailureKind::Validation => 2,
-                FailureKind::Preflight | FailureKind::Workspace => 1,
+                _ => 1,
             }
         }
     })

@@ -53,8 +53,8 @@ enum Commands {
     /// Generate a new QNX project from a template (Phase 3).
     Scaffold(Box<commands::scaffold::ScaffoldArgs>),
     /// Port a Linux C/C++ project to QNX 8.0 (Phase 5, star feature;
-    /// Stage 1 validation/pre-flight implemented, later stages in
-    /// progress — see docs/plan/phase_5.md).
+    /// stages 1–5 implemented through the initial build, later
+    /// stages in progress — see docs/plan/phase_5.md).
     Port(Box<commands::port::PortArgs>),
     /// Scan a QNX 7.x codebase for 8.0 migration issues (Phase 6).
     Migrate,
