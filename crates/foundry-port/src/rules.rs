@@ -1018,9 +1018,12 @@ fn resolve_conflicts(items: &mut Vec<FixPlanItem>, rules: &[Rule]) -> Vec<u32> {
 /// the message-match step is cached; probes, cascade suppression,
 /// conflict resolution, and ordering are recomputed every call
 /// (they depend on the whole diagnostic set / current files).
+/// Cached per-diagnostic winner: `(rule_id, captures)`.
+type CachedWinner = (u32, HashMap<String, String>);
+
 #[derive(Debug, Default)]
 pub struct MatchCache {
-    map: HashMap<(u64, u64, u8), Option<(u32, HashMap<String, String>)>>,
+    map: HashMap<(u64, u64, u8), Option<CachedWinner>>,
 }
 
 fn strategy_key(strategy: FixStrategy) -> u8 {

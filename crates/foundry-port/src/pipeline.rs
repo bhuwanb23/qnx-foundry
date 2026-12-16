@@ -130,24 +130,6 @@ impl fmt::Display for Stage {
     }
 }
 
-/// Returned by stage stubs until their phase lands them (§5.8–§5.14).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StageNotYetImplemented {
-    /// The stage that is not implemented yet.
-    pub stage: Stage,
-}
-
-impl fmt::Display for StageNotYetImplemented {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "stage {} ({}) is not implemented yet; it is built per {}",
-            self.stage.number(),
-            self.stage,
-            self.stage.spec_section()
-        )
-    }
-}
 
 /// External services the pipeline needs. Everything the outside
 /// world can inject lives here, so tests run the whole flow with
@@ -179,6 +161,10 @@ pub struct PipelineServices<'a> {
     /// Stage 10 transport seam (§5.12). `None` deploys for real via
     /// `SshDeployer`; tests inject a recording fake.
     pub deployer: Option<&'a dyn crate::deploy::Deployer>,
+    /// Stage 11 smoke seam (§5.13). `None` smoke-tests for real via
+    /// `SshSmokeRunner` on the deployed instance; tests inject a
+    /// scripted fake.
+    pub smoke_runner: Option<&'a dyn crate::smoke::SmokeRunner>,
 }
 
 /// Why a stage failed, for exit-code mapping in the CLI.
@@ -206,9 +192,22 @@ pub enum FailureKind {
 /// How a pipeline run ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PipelineOutcome {
-    /// Everything implemented so far succeeded; the run stopped at
-    /// the first unimplemented stage. Distinct from both success
-    /// and failure so a stub can never be mistaken for a port.
+    /// The port completed FULLY PORTED (§5.18): clean build, loop
+    /// success, smoke passed or legitimately skipped, and the
+    /// Stage 12 report set written. CLI exit 0.
+    Completed {
+        /// Workspace the port ran in.
+        workspace: PathBuf,
+        /// Report directory (`<workspace>/report`); `None` when
+        /// `--no-report` suppressed generation.
+        report_dir: Option<PathBuf>,
+        /// Final verdict (always `FullyPorted` here).
+        verdict: crate::state::Verdict,
+        /// Human-readable summary.
+        note: String,
+    },
+    /// The run stopped part-way (partial port, deployment or smoke
+    /// unavailable/skipped, report generated). CLI exit 3.
     Stopped {
         /// Last stage that completed.
         last_completed: Stage,
@@ -350,6 +349,22 @@ pub async fn run_pipeline(state: &mut PortState, svc: &PipelineServices<'_>) -> 
     progress.stage_started(Stage::BuildSystemDetection);
     let detection = detect::detect_build_systems(&repo_path);
     progress.note(&detection.render());
+    // §5.17.3: existing QNX support is good news, not a problem —
+    // record it so the report can say so and the matcher avoids
+    // duplicate branches.
+    state.existing_qnx_support = !detection.existing_qnx_files.is_empty();
+    if state.existing_qnx_support {
+        progress.note(&format!(
+            "Existing QNX support detected in: {}",
+            detection.existing_qnx_files.join(", ")
+        ));
+    }
+    if detection.header_only {
+        progress.note(&format!(
+            "Header-only project detected (§5.17.1); main header: {}",
+            detection.main_header.as_deref().unwrap_or("(all public headers)")
+        ));
+    }
     state.detection = Some(detection.clone());
     progress.stage_finished(Stage::BuildSystemDetection, true);
 
@@ -473,6 +488,9 @@ pub async fn run_pipeline(state: &mut PortState, svc: &PipelineServices<'_>) -> 
 
     // ---------------- Stages 6–9: auto-fix loop (§5.11) ----------------
     let engine = crate::patch::PureRustFixEngine::new();
+    // §5.16.2: one match cache across iterations (per-diagnostic
+    // winners are file-content-addressed; ordering is recomputed).
+    let mut match_cache = crate::rules::MatchCache::default();
     let mut rebuild_env = tool_outcome.environment.clone();
     let mut current_output = execution.output.clone();
     let mut consecutive_regressions: u32 = 0;
@@ -496,9 +514,14 @@ pub async fn run_pipeline(state: &mut PortState, svc: &PipelineServices<'_>) -> 
 
         // ---- Stage 7: rule matching (§5.9) ----
         progress.stage_started(Stage::RuleMatching);
-        let plan =
-            crate::rules::match_diagnostics(&ordered, &repo_path, state.options.strategy);
+        let plan = crate::rules::match_diagnostics_cached(
+            &ordered,
+            &repo_path,
+            state.options.strategy,
+            &mut match_cache,
+        );
         state.unresolved = plan.unresolved.clone();
+        state.conflicts_dropped = plan.conflicts_dropped.clone();
         if plan.items.is_empty() {
             progress.stage_finished(Stage::RuleMatching, false);
             loop_exit = Some(LoopExit::NoMatchingRules);
@@ -514,6 +537,13 @@ pub async fn run_pipeline(state: &mut PortState, svc: &PipelineServices<'_>) -> 
             detection: detection.clone(),
         };
         let report = engine.apply(&repo_path, &plan, &ctx);
+        // (rule_id, file) pairs actually written — correlates plan
+        // items with applied fixes for §5.15.2 outcome recording.
+        let applied_keys: Vec<(u32, String)> = report
+            .applied
+            .iter()
+            .map(|a| (a.rule_id, a.file.clone()))
+            .collect();
         for flag in &report.link_flags {
             merge_ldflag(&mut rebuild_env, flag);
         }
@@ -586,11 +616,25 @@ pub async fn run_pipeline(state: &mut PortState, svc: &PipelineServices<'_>) -> 
                     &report,
                 );
                 progress.stage_finished(Stage::Rebuild, true);
+                state.rule_outcomes.extend(rule_outcomes_for(
+                    iteration,
+                    &plan.items,
+                    &applied_keys,
+                    &new_set,
+                    &[],
+                ));
                 loop_exit = Some(LoopExit::Success);
                 break;
             }
             Convergence::Stall => {
                 progress.stage_finished(Stage::Rebuild, false);
+                state.rule_outcomes.extend(rule_outcomes_for(
+                    iteration,
+                    &plan.items,
+                    &applied_keys,
+                    &new_set,
+                    &[],
+                ));
                 loop_exit = Some(LoopExit::Stall);
                 break;
             }
@@ -610,6 +654,13 @@ pub async fn run_pipeline(state: &mut PortState, svc: &PipelineServices<'_>) -> 
                     &report,
                 );
                 progress.stage_finished(Stage::Rebuild, true);
+                state.rule_outcomes.extend(rule_outcomes_for(
+                    iteration,
+                    &plan.items,
+                    &applied_keys,
+                    &new_set,
+                    &[],
+                ));
                 current_output = exec2.output;
                 if iteration >= max_iterations {
                     loop_exit = Some(LoopExit::MaxIterations);
@@ -624,6 +675,11 @@ pub async fn run_pipeline(state: &mut PortState, svc: &PipelineServices<'_>) -> 
                 let added = added_ids.len() as u32;
                 let mut latest_output = exec2.output.clone();
                 let mut reverted_progress = false;
+                // §5.15.2 outcome inputs for this arm: the final
+                // post-rebuild fingerprint set (set3 when the
+                // revert-rebuild ran) and any reverted files.
+                let mut final_present = new_set.clone();
+                let mut reverted_files: Vec<String> = Vec::new();
                 if added > 2 * fixed {
                     // §5.11.3: the fixes made things much worse — revert
                     // this iteration's edits in files carrying new errors.
@@ -632,7 +688,6 @@ pub async fn run_pipeline(state: &mut PortState, svc: &PipelineServices<'_>) -> 
                         .filter(|d| added_ids.contains(&d.id))
                         .map(|d| d.file.clone())
                         .collect();
-                    let mut reverted_files: Vec<String> = Vec::new();
                     if let Ok(git) = Git::discover() {
                         for file in &report.modified_files {
                             let Ok(rel) = file.strip_prefix(&repo_path) else {
@@ -680,14 +735,29 @@ pub async fn run_pipeline(state: &mut PortState, svc: &PipelineServices<'_>) -> 
                         let diags3 =
                             crate::diagnostics::parse_diagnostics(&latest_output, &repo_path);
                         let set3 = crate::diagnostics::fingerprint_set(&diags3);
+                        final_present = set3.clone();
                         match crate::convergence::compare(&prev_set, &set3) {
                             Convergence::Success => {
                                 progress.stage_finished(Stage::Rebuild, true);
+                                state.rule_outcomes.extend(rule_outcomes_for(
+                                    iteration,
+                                    &plan.items,
+                                    &applied_keys,
+                                    &set3,
+                                    &reverted_files,
+                                ));
                                 loop_exit = Some(LoopExit::Success);
                                 break 'iterations;
                             }
                             Convergence::Stall => {
                                 progress.stage_finished(Stage::Rebuild, false);
+                                state.rule_outcomes.extend(rule_outcomes_for(
+                                    iteration,
+                                    &plan.items,
+                                    &applied_keys,
+                                    &set3,
+                                    &reverted_files,
+                                ));
                                 loop_exit = Some(LoopExit::Stall);
                                 break 'iterations;
                             }
@@ -701,6 +771,13 @@ pub async fn run_pipeline(state: &mut PortState, svc: &PipelineServices<'_>) -> 
                 }
                 if reverted_progress {
                     progress.stage_finished(Stage::Rebuild, true);
+                    state.rule_outcomes.extend(rule_outcomes_for(
+                        iteration,
+                        &plan.items,
+                        &applied_keys,
+                        &final_present,
+                        &reverted_files,
+                    ));
                     current_output = latest_output;
                     if iteration >= max_iterations {
                         loop_exit = Some(LoopExit::MaxIterations);
@@ -713,6 +790,13 @@ pub async fn run_pipeline(state: &mut PortState, svc: &PipelineServices<'_>) -> 
                 // case, counting toward the spiral (§5.11.3).
                 consecutive_regressions += 1;
                 progress.stage_finished(Stage::Rebuild, false);
+                state.rule_outcomes.extend(rule_outcomes_for(
+                    iteration,
+                    &plan.items,
+                    &applied_keys,
+                    &final_present,
+                    &reverted_files,
+                ));
                 if consecutive_regressions >= 2 {
                     loop_exit = Some(LoopExit::RegressionSpiral);
                     break;
@@ -734,11 +818,11 @@ pub async fn run_pipeline(state: &mut PortState, svc: &PipelineServices<'_>) -> 
                 .filter(|d| d.severity.is_error())
                 .collect::<Vec<_>>();
         }
-        return PipelineOutcome::Stopped {
-            last_completed: Stage::Rebuild,
-            workspace,
-            note: partial_note(exit, state),
-        };
+        // Partial port: still run the Stage 12 tail (stats merge +
+        // report) so the user gets the full §5.14 artifact set;
+        // the verdict computes to PartiallyPorted → Stopped.
+        let note = partial_note(exit, state);
+        return finish_tail(state, svc, workspace, Stage::Rebuild, None, note).await;
     }
     finish_after_loop(state, svc, workspace, &tool_outcome.build_dir).await
 }
@@ -827,12 +911,60 @@ fn commit_iteration(
     }
 }
 
+/// Computes this iteration's per-rule effectiveness outcomes
+/// (§5.15.2) from the applied plan items and the post-rebuild
+/// diagnostic fingerprint set: all addressed diagnostics gone →
+/// `Fixed`; any still present → `Persisted`; edits reverted by
+/// the §5.11.3 handler → `Regressed`. Only rules with at least
+/// one actually-applied fix get an outcome.
+fn rule_outcomes_for(
+    iteration: u32,
+    items: &[crate::rules::FixPlanItem],
+    applied: &[(u32, String)],
+    present: &std::collections::HashSet<u64>,
+    reverted_files: &[String],
+) -> Vec<crate::state::RuleOutcome> {
+    use crate::state::{RuleEffect, RuleOutcome};
+    let mut by_rule: Vec<(u32, Vec<&crate::rules::FixPlanItem>)> = Vec::new();
+    for item in items {
+        if !applied
+            .iter()
+            .any(|(r, f)| *r == item.rule_id && f == &item.file)
+        {
+            continue;
+        }
+        match by_rule.iter_mut().find(|(r, _)| *r == item.rule_id) {
+            Some((_, group)) => group.push(item),
+            None => by_rule.push((item.rule_id, vec![item])),
+        }
+    }
+    by_rule
+        .into_iter()
+        .map(|(rule_id, group)| {
+            let effect = if group
+                .iter()
+                .any(|i| reverted_files.iter().any(|f| f == &i.file))
+            {
+                RuleEffect::Regressed
+            } else if group.iter().all(|i| !present.contains(&i.diagnostic_id)) {
+                RuleEffect::Fixed
+            } else {
+                RuleEffect::Persisted
+            };
+            RuleOutcome {
+                rule_id,
+                iteration,
+                effect,
+            }
+        })
+        .collect()
+}
+
 /// The note for a partial port (loop exited without success).
 fn partial_note(exit: LoopExit, state: &PortState) -> String {
     let mut note = format!(
         "Auto-fix loop exited: {} ({} iteration(s) recorded); \
-         {} unresolved error(s). Stage 12 report generation (§5.14) \
-         is not implemented yet.",
+         {} unresolved error(s).",
         exit.as_str(),
         state.iterations.len().saturating_sub(1),
         state.unresolved.len()
@@ -862,13 +994,15 @@ async fn finish_after_loop(
 ) -> PipelineOutcome {
     let progress = svc.progress;
     if state.options.no_qemu {
-        return PipelineOutcome::Stopped {
-            last_completed: Stage::Rebuild,
+        return finish_tail(
+            state,
+            svc,
             workspace,
-            note: "Build clean; QEMU deployment skipped (--no-qemu). \
-                   Stage 11 smoke testing (§5.13) is not implemented yet."
-                .to_string(),
-        };
+            Stage::Rebuild,
+            None,
+            "Build clean; QEMU deployment skipped (--no-qemu).".to_string(),
+        )
+        .await;
     }
     let instance = InstanceStore::new(svc.paths.instances_dir())
         .list()
@@ -878,13 +1012,17 @@ async fn finish_after_loop(
                 .find(|instance| instance.status == InstanceStatus::Ready)
         });
     let Some(instance) = instance else {
-        return PipelineOutcome::Stopped {
-            last_completed: Stage::Rebuild,
+        return finish_tail(
+            state,
+            svc,
             workspace,
-            note: "Build clean, but no QEMU instance is running; deployment \
-                   skipped. Start one with `foundry qemu` and re-run to deploy."
+            Stage::Rebuild,
+            None,
+            "Build clean, but no QEMU instance is running; deployment \
+             skipped. Start one with `foundry qemu` and re-run to deploy."
                 .to_string(),
-        };
+        )
+        .await;
     };
     progress.stage_started(Stage::QemuDeployment);
     let outcome = match svc.deployer {
@@ -921,52 +1059,170 @@ async fn finish_after_loop(
         }
         Ok(crate::deploy::DeploymentOutcome::NoBinary) => {
             progress.stage_finished(Stage::QemuDeployment, true);
-            PipelineOutcome::Stopped {
-                last_completed: Stage::QemuDeployment,
+            finish_tail(
+                state,
+                svc,
                 workspace,
-                note: "Build succeeded but no binary was produced \
-                       (header-only library?); deployment skipped. \
-                       Stage 11 smoke testing (§5.13) is not implemented yet."
+                Stage::QemuDeployment,
+                Some(instance.ssh_port),
+                "Build succeeded but no binary was produced \
+                 (header-only library?); deployment skipped."
                     .to_string(),
-            }
+            )
+            .await
         }
         Ok(crate::deploy::DeploymentOutcome::Deployed(report)) => {
             progress.stage_finished(Stage::QemuDeployment, true);
             let note = format!(
-                "Deployed {} artifact(s) to instance '{}' at {}; \
-                 Stage 11 smoke testing (§5.13) is not implemented yet.",
+                "Deployed {} artifact(s) to instance '{}' at {}.",
                 report.artifacts.len(),
                 report.instance,
                 report.remote_dir
             );
             state.deployment = Some(report);
-            PipelineOutcome::Stopped {
-                last_completed: Stage::QemuDeployment,
+            finish_tail(
+                state,
+                svc,
                 workspace,
+                Stage::QemuDeployment,
+                Some(instance.ssh_port),
                 note,
+            )
+            .await
+        }
+    }
+}
+
+/// Stages 11–12 tail (§5.13–§5.14): smoke gate → §5.15 rule-stats
+/// merge → report generation → Completed/Stopped outcome. Reached
+/// from both the loop-success path (`finish_after_loop`) and the
+/// partial-port path, so a report exists for every non-Failed
+/// ending (unless `--no-report`).
+async fn finish_tail(
+    state: &mut PortState,
+    svc: &PipelineServices<'_>,
+    workspace: PathBuf,
+    mut last_completed: Stage,
+    ssh_port: Option<u16>,
+    mut note: String,
+) -> PipelineOutcome {
+    let progress = svc.progress;
+
+    // ---- Stage 11: smoke tests (§5.13) ----
+    let deployed_binary: Option<String> = state.deployment.as_ref().and_then(|report| {
+        report
+            .artifacts
+            .iter()
+            .find(|name| !name.ends_with(".so"))
+            .map(|name| format!("{}/{}", report.remote_dir.trim_end_matches('/'), name))
+    });
+    if state.options.smoke_test && state.deployment.is_some() {
+        progress.stage_started(Stage::SmokeTest);
+        let result = match deployed_binary.clone() {
+            None => crate::smoke::SmokeResult::skipped(
+                "",
+                "no non-library binary artifact deployed",
+            ),
+            Some(binary) => {
+                let ssh_owned = if svc.smoke_runner.is_none() {
+                    ssh_port.and_then(|p| crate::smoke::SshSmokeRunner::new(svc.config, p).ok())
+                } else {
+                    None
+                };
+                let runner: Option<&dyn crate::smoke::SmokeRunner> = match svc.smoke_runner {
+                    Some(r) => Some(r),
+                    None => ssh_owned
+                        .as_ref()
+                        .map(|r| r as &dyn crate::smoke::SmokeRunner),
+                };
+                match runner {
+                    Some(runner) => crate::smoke::run_smoke_tests(runner, &binary).await,
+                    None => crate::smoke::SmokeResult::skipped(
+                        binary,
+                        "no smoke runner available (no guest SSH endpoint)",
+                    ),
+                }
             }
+        };
+        let passed = matches!(result.verdict, crate::smoke::SmokeVerdict::Passed);
+        note.push_str(&format!(" Smoke: {}.", result.verdict.label()));
+        state.smoke = Some(result);
+        last_completed = Stage::SmokeTest;
+        progress.stage_finished(Stage::SmokeTest, passed);
+    } else if state.options.smoke_test {
+        state.smoke = Some(crate::smoke::SmokeResult::skipped(
+            deployed_binary.unwrap_or_default(),
+            "deployment skipped or unavailable",
+        ));
+    } else if state.deployment.is_some() {
+        state.smoke = Some(crate::smoke::SmokeResult::skipped(
+            deployed_binary.unwrap_or_default(),
+            "not requested (--smoke-test not set)",
+        ));
+    }
+
+    // §5.15.2: merge this run's rule outcomes into the persisted
+    // cross-run store. Best-effort — stats never fail the pipeline.
+    {
+        let mut store = crate::rule_stats::RuleStatsStore::load(svc.paths);
+        if let Some(backup) = &store.corrupt_backup {
+            progress.note(&format!(
+                "rule-stats file was corrupt; backed up to {} and started fresh",
+                backup.display()
+            ));
+        }
+        store.record(&state.rule_outcomes, &state.repo_name);
+        if let Err(err) = store.save(svc.paths) {
+            progress.note(&format!("rule stats not saved: {err}"));
+        }
+    }
+
+    // ---- Stage 12: report, PR text, patch set (§5.14) ----
+    state.verdict = Some(crate::report::compute_verdict(state));
+    if state.options.report {
+        progress.stage_started(Stage::ReportGeneration);
+        match crate::report::write_report_set(state, &workspace) {
+            Ok(dir) => {
+                progress.note(&format!(
+                    "Report written to {} (Markdown/HTML/JSON, PR description, patches)",
+                    dir.display()
+                ));
+                state.report_dir = Some(dir);
+                progress.stage_finished(Stage::ReportGeneration, true);
+            }
+            Err(err) => {
+                progress.note(&format!("report generation failed: {err}"));
+                progress.stage_finished(Stage::ReportGeneration, false);
+            }
+        }
+        last_completed = Stage::ReportGeneration;
+    }
+    if let Some(dir) = &state.report_dir {
+        note.push_str(&format!(" Report: {}", dir.join("port-report.md").display()));
+    }
+
+    let verdict = state.verdict.unwrap_or(crate::state::Verdict::PartiallyPorted);
+    if verdict == crate::state::Verdict::FullyPorted {
+        PipelineOutcome::Completed {
+            workspace,
+            report_dir: state.report_dir.clone(),
+            verdict,
+            note,
+        }
+    } else {
+        PipelineOutcome::Stopped {
+            last_completed,
+            workspace,
+            note,
         }
     }
 }
 
 // ---------------------------------------------------------------------
-// Stage stubs (§5.13–§5.14). Stages 6–10 now run for real inside
-// `run_pipeline` (diagnostics/rules/patch modules + the loop above +
-// Stage 10 gating); these two remain typed not-implemented outcomes.
-
-/// Stage 11 (§5.13): run smoke tests on the guest.
-pub fn stage_smoke_test(_state: &PortState) -> StageNotYetImplemented {
-    StageNotYetImplemented {
-        stage: Stage::SmokeTest,
-    }
-}
-
-/// Stage 12 (§5.14): porting report, PR description, patch set.
-pub fn stage_report_generation(_state: &PortState) -> StageNotYetImplemented {
-    StageNotYetImplemented {
-        stage: Stage::ReportGeneration,
-    }
-}
+// Stages 11–12 (§5.13–§5.14) run inside `finish_tail` above
+// (smoke → rule-stats merge → report), driven from both the
+// loop-success path (`finish_after_loop`) and the partial-port
+// path at the end of the auto-fix loop.
 
 #[cfg(test)]
 mod tests {
@@ -1154,6 +1410,7 @@ mod tests {
             toolchain_override: None,
             clone_source_override: None,
             deployer: None,
+            smoke_runner: None,
         }
     }
 
@@ -1177,6 +1434,7 @@ mod tests {
             )),
             clone_source_override: Some(src.display().to_string()),
             deployer: None,
+            smoke_runner: None,
         }
     }
 
@@ -1210,12 +1468,14 @@ mod tests {
     }
 
     /// Runs the pipeline against a fixture repo with a recording
-    /// runner; `mutate` adjusts options, `deployer` injects Stage 10.
+    /// runner; `mutate` adjusts options, `deployer` injects Stage 10,
+    /// `smoke_runner` injects Stage 11.
     async fn run_fixture_with<F: FnOnce(&mut PortOptions)>(
         tmp: &Path,
         files: &[(&str, &str)],
         runner: &RecordedRunner,
         deployer: Option<&dyn crate::deploy::Deployer>,
+        smoke_runner: Option<&dyn crate::smoke::SmokeRunner>,
         mutate: F,
     ) -> (PortState, PipelineOutcome, PlainProgress, Paths) {
         let src = make_source_repo(&tmp.join("src"), files);
@@ -1224,6 +1484,7 @@ mod tests {
         let progress = PlainProgress::new(false);
         let mut svc = full_services(&config, &paths, runner, &progress, &src);
         svc.deployer = deployer;
+        svc.smoke_runner = smoke_runner;
         let mut opts = PortOptions::new("https://github.com/gabime/spdlog");
         mutate(&mut opts);
         let mut state = PortState::new(opts);
@@ -1236,7 +1497,7 @@ mod tests {
         files: &[(&str, &str)],
         runner: &RecordedRunner,
     ) -> (PortState, PipelineOutcome, PlainProgress, Paths) {
-        run_fixture_with(tmp, files, runner, None, |_| {}).await
+        run_fixture_with(tmp, files, runner, None, None, |_| {}).await
     }
 
     /// Saves a Ready instance into the standard test `Paths` root.
@@ -1287,6 +1548,48 @@ mod tests {
                 remote_dir: remote_dir.to_string(),
                 artifacts: names,
             })
+        }
+    }
+
+    /// Scripted Stage 11 runner: pops canned outputs in order and
+    /// records every command it was asked to run.
+    struct FakeSmokeRunner {
+        outputs: Mutex<std::collections::VecDeque<Result<ProcessOutput, String>>>,
+        commands: Mutex<Vec<String>>,
+    }
+
+    impl FakeSmokeRunner {
+        fn new(outputs: Vec<Result<ProcessOutput, String>>) -> Self {
+            Self {
+                outputs: Mutex::new(outputs.into()),
+                commands: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::smoke::SmokeRunner for FakeSmokeRunner {
+        async fn run(
+            &self,
+            command: &str,
+            _timeout_secs: u32,
+        ) -> Result<ProcessOutput, String> {
+            self.commands.lock().unwrap().push(command.to_string());
+            self.outputs
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| Err("script exhausted".into()))
+        }
+    }
+
+    fn smoke_out(exit: i32, stdout: &str, stderr: &str) -> ProcessOutput {
+        ProcessOutput {
+            exit_code: Some(exit),
+            stdout: stdout.to_string(),
+            stderr: stderr.to_string(),
+            duration_ms: 50,
+            timed_out: false,
         }
     }
 
@@ -1365,7 +1668,7 @@ mod tests {
     // ---------------- Stages 2–5 end-to-end scenarios ----------------
 
     #[tokio::test]
-    async fn cmake_happy_path_stops_after_clean_build() {
+    async fn cmake_happy_path_completes_with_report() {
         let tmp = tempfile::tempdir().unwrap();
         let runner = RecordedRunner::success();
         let (state, outcome, _progress, _paths) = run_fixture(
@@ -1382,18 +1685,34 @@ mod tests {
         .await;
 
         match &outcome {
-            PipelineOutcome::Stopped {
-                last_completed,
+            PipelineOutcome::Completed {
+                workspace,
+                report_dir,
+                verdict,
                 note,
-                ..
             } => {
-                // Clean port (§5.7.4): loop skipped, Stage 10 stops at
-                // the gate because no QEMU instance runs on this host.
-                assert_eq!(*last_completed, Stage::Rebuild);
+                // Clean port (§5.7.4): loop skipped; no QEMU instance
+                // on this host, so deployment/smoke are legitimately
+                // absent — still FULLY PORTED with a report (§5.18).
+                assert_eq!(*verdict, crate::state::Verdict::FullyPorted);
                 assert!(note.contains("no QEMU instance is running"), "{note}");
+                let dir = report_dir.as_ref().expect("report dir");
+                assert_eq!(*dir, workspace.join("report"));
+                for name in [
+                    "port-report.md",
+                    "port-report.html",
+                    "port-report.json",
+                    "pr-description.md",
+                ] {
+                    assert!(dir.join(name).is_file(), "missing {name}");
+                }
+                let pr = std::fs::read_to_string(dir.join("pr-description.md")).unwrap();
+                assert!(pr.contains("NOT VERIFIED"), "PR text must not overclaim: {pr}");
             }
             other => panic!("unexpected outcome: {other:?}"),
         }
+        assert_eq!(state.verdict, Some(crate::state::Verdict::FullyPorted));
+        assert!(state.report_dir.is_some());
         assert_eq!(state.loop_exit, Some(LoopExit::Success));
         assert_eq!(state.first_build, Some(FirstBuildOutcome::Success));
         assert_eq!(state.repo_name, "spdlog");
@@ -1446,7 +1765,7 @@ mod tests {
             .lock()
             .unwrap()
             .push_back((0, String::new()));
-        let (state, outcome, _progress, _paths) = run_fixture(
+        let (state, outcome, _progress, paths) = run_fixture(
             tmp.path(),
             &[
                 (
@@ -1463,16 +1782,27 @@ mod tests {
         .await;
 
         match &outcome {
-            PipelineOutcome::Stopped {
-                last_completed,
-                note,
-                ..
-            } => {
-                assert_eq!(*last_completed, Stage::Rebuild);
+            PipelineOutcome::Completed { verdict, note, .. } => {
+                assert_eq!(*verdict, crate::state::Verdict::FullyPorted);
                 assert!(note.contains("no QEMU instance is running"), "{note}");
             }
             other => panic!("unexpected outcome: {other:?}"),
         }
+        // §5.15.2: rule 5's outcome was recorded and merged into
+        // the persisted cross-run store at Stage 12.
+        assert!(
+            state
+                .rule_outcomes
+                .iter()
+                .any(|o| o.rule_id == 5 && o.effect == crate::state::RuleEffect::Fixed),
+            "{:?}",
+            state.rule_outcomes
+        );
+        let stats_path = paths.rule_stats_path();
+        assert!(stats_path.is_file(), "rule-stats not written: {stats_path:?}");
+        let stats = std::fs::read_to_string(&stats_path).unwrap();
+        assert!(stats.contains("\"5\""), "rule 5 missing from stats: {stats}");
+        assert!(stats.contains("fixed"), "{stats}");
         assert_eq!(state.loop_exit, Some(LoopExit::Success));
         assert_eq!(
             state.first_build,
@@ -1549,7 +1879,7 @@ mod tests {
         )
         .await;
 
-        assert!(matches!(outcome, PipelineOutcome::Stopped { .. }), "{outcome:?}");
+        assert!(matches!(outcome, PipelineOutcome::Completed { .. }), "{outcome:?}");
         assert_eq!(
             state.detection.as_ref().unwrap().system(),
             foundry_core::buildsys::BuildSystem::Meson
@@ -1577,7 +1907,7 @@ mod tests {
         )
         .await;
 
-        assert!(matches!(outcome, PipelineOutcome::Stopped { .. }), "{outcome:?}");
+        assert!(matches!(outcome, PipelineOutcome::Completed { .. }), "{outcome:?}");
         assert_eq!(
             state.detection.as_ref().unwrap().system(),
             foundry_core::buildsys::BuildSystem::Autotools
@@ -1614,7 +1944,7 @@ mod tests {
         )
         .await;
 
-        assert!(matches!(outcome, PipelineOutcome::Stopped { .. }), "{outcome:?}");
+        assert!(matches!(outcome, PipelineOutcome::Completed { .. }), "{outcome:?}");
         assert_eq!(
             state.detection.as_ref().unwrap().system(),
             foundry_core::buildsys::BuildSystem::Make
@@ -1656,7 +1986,8 @@ mod tests {
         // loop exits with NoMatchingRules without ever rebuilding.
         assert_eq!(state.loop_exit, Some(LoopExit::NoMatchingRules));
         match &outcome {
-            PipelineOutcome::Stopped { note, .. } => {
+            PipelineOutcome::Stopped { last_completed, note, .. } => {
+                assert_eq!(*last_completed, Stage::ReportGeneration);
                 assert!(note.contains("no matching rules"), "{note}");
             }
             other => panic!("unexpected outcome: {other:?}"),
@@ -1706,15 +2037,12 @@ mod tests {
     }
 
     #[test]
-    fn remaining_stages_have_stubs() {
-        let state = PortState::new(PortOptions::new("https://github.com/a/b"));
-        let stubs: Vec<Stage> = [
-            stage_smoke_test(&state).stage,
-            stage_report_generation(&state).stage,
-        ]
-        .into_iter()
-        .collect();
-        assert_eq!(stubs, Stage::ALL[10..].to_vec());
+    fn all_twelve_stages_implemented() {
+        // Phase 5 complete: Stages 11–12 run for real in
+        // `finish_tail`; no typed stubs remain.
+        assert_eq!(Stage::ALL.len(), 12);
+        assert_eq!(Stage::ALL[10], Stage::SmokeTest);
+        assert_eq!(Stage::ALL[11], Stage::ReportGeneration);
     }
 
     // ---------------- Stage 9 loop scenarios ----------------
@@ -1752,7 +2080,7 @@ mod tests {
         assert_eq!(runner.build_invocations(), 2);
         match &outcome {
             PipelineOutcome::Stopped { last_completed, note, .. } => {
-                assert_eq!(*last_completed, Stage::Rebuild);
+                assert_eq!(*last_completed, Stage::ReportGeneration);
                 assert!(note.contains("stall"), "{note}");
             }
             other => panic!("unexpected outcome: {other:?}"),
@@ -1772,7 +2100,8 @@ mod tests {
         assert_eq!(runner.build_invocations(), 1);
         assert_eq!(state.unresolved.len(), 1);
         match &outcome {
-            PipelineOutcome::Stopped { note, .. } => {
+            PipelineOutcome::Stopped { last_completed, note, .. } => {
+                assert_eq!(*last_completed, Stage::ReportGeneration);
                 assert!(note.contains("no matching rules"), "{note}");
             }
             other => panic!("unexpected outcome: {other:?}"),
@@ -1808,6 +2137,7 @@ mod tests {
             &files,
             &runner,
             None,
+            None,
             |opts| opts.max_iterations = 2,
         )
         .await;
@@ -1815,7 +2145,8 @@ mod tests {
         assert_eq!(runner.build_invocations(), 3);
         assert_eq!(state.iterations.len(), 3);
         match &outcome {
-            PipelineOutcome::Stopped { note, .. } => {
+            PipelineOutcome::Stopped { last_completed, note, .. } => {
+                assert_eq!(*last_completed, Stage::ReportGeneration);
                 assert!(note.contains("max iterations"), "{note}");
             }
             other => panic!("unexpected outcome: {other:?}"),
@@ -1856,6 +2187,15 @@ mod tests {
             .expect("iteration 1");
         assert!(!record1.reverted_fixes.is_empty(), "{record1:?}");
         assert!(!state.regressions.is_empty());
+        // §5.15.2: the reverted rule recorded a Regressed outcome.
+        assert!(
+            state
+                .rule_outcomes
+                .iter()
+                .any(|o| o.effect == crate::state::RuleEffect::Regressed),
+            "{:?}",
+            state.rule_outcomes
+        );
         match &outcome {
             PipelineOutcome::Stopped { note, .. } => {
                 assert!(note.contains("stall"), "{note}");
@@ -1882,18 +2222,19 @@ mod tests {
             ("main.c", "int main(void){return 0;}\n"),
         ];
         let (state, outcome, _p, _paths) =
-            run_fixture_with(tmp.path(), &files, &runner, Some(&fake), |_| {}).await;
+            run_fixture_with(tmp.path(), &files, &runner, Some(&fake), None, |_| {}).await;
         match &outcome {
-            PipelineOutcome::Stopped {
-                last_completed,
-                note,
-                ..
-            } => {
-                assert_eq!(*last_completed, Stage::QemuDeployment);
+            PipelineOutcome::Completed { verdict, note, .. } => {
+                // Deployed; smoke not requested → FULLY PORTED.
+                assert_eq!(*verdict, crate::state::Verdict::FullyPorted);
                 assert!(note.contains("Deployed"), "{note}");
             }
             other => panic!("unexpected outcome: {other:?}"),
         }
+        assert!(matches!(
+            state.smoke.as_ref().map(|s| &s.verdict),
+            Some(crate::smoke::SmokeVerdict::Skipped(_))
+        ));
         let deployment = state.deployment.expect("deployment recorded");
         assert_eq!(deployment.remote_dir, "/tmp/foundry-port/spdlog");
         assert!(deployment.artifacts.contains(&"demo".to_string()));
@@ -1919,7 +2260,7 @@ mod tests {
             ("main.c", "int main(void){return 0;}\n"),
         ];
         let (_state, outcome, _p, _paths) =
-            run_fixture_with(tmp.path(), &files, &runner, Some(&fake), |_| {}).await;
+            run_fixture_with(tmp.path(), &files, &runner, Some(&fake), None, |_| {}).await;
         match &outcome {
             PipelineOutcome::Failed {
                 stage,
@@ -1955,21 +2296,205 @@ mod tests {
             &files,
             &runner,
             Some(&fake),
+            None,
             |opts| opts.no_qemu = true,
         )
         .await;
         assert_eq!(state.loop_exit, Some(LoopExit::Success));
         match &outcome {
-            PipelineOutcome::Stopped {
-                last_completed,
-                note,
-                ..
-            } => {
-                assert_eq!(*last_completed, Stage::Rebuild);
+            PipelineOutcome::Completed { verdict, note, .. } => {
+                assert_eq!(*verdict, crate::state::Verdict::FullyPorted);
                 assert!(note.contains("--no-qemu"), "{note}");
             }
             other => panic!("unexpected outcome: {other:?}"),
         }
         assert!(fake.calls.lock().unwrap().is_empty());
+    }
+
+    // ---------------- Stages 11–12 + §5.17 scenarios ----------------
+
+    fn demo_files() -> [(&'static str, &'static str); 2] {
+        [
+            (
+                "CMakeLists.txt",
+                "cmake_minimum_required(VERSION 3.24)\nproject(demo)\nadd_executable(demo main.c)\n",
+            ),
+            ("main.c", "int main(void){return 0;}\n"),
+        ]
+    }
+
+    #[tokio::test]
+    async fn smoke_help_pass_completes_fully_ported() {
+        let tmp = tempfile::tempdir().unwrap();
+        save_ready_instance(tmp.path());
+        let runner = RecordedRunner::success();
+        let deployer = FakeDeployer {
+            calls: Mutex::new(Vec::new()),
+        };
+        let smoke = FakeSmokeRunner::new(vec![Ok(smoke_out(
+            0,
+            "usage: demo [-h] [--help]\n",
+            "",
+        ))]);
+        let (state, outcome, _p, _paths) = run_fixture_with(
+            tmp.path(),
+            &demo_files(),
+            &runner,
+            Some(&deployer),
+            Some(&smoke),
+            |opts| opts.smoke_test = true,
+        )
+        .await;
+        match &outcome {
+            PipelineOutcome::Completed { verdict, note, .. } => {
+                assert_eq!(*verdict, crate::state::Verdict::FullyPorted);
+                assert!(note.contains("Smoke: PASSED"), "{note}");
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        let result = state.smoke.clone().expect("smoke recorded");
+        assert_eq!(result.verdict, crate::smoke::SmokeVerdict::Passed);
+        assert_eq!(
+            result.strategy,
+            Some(crate::smoke::SmokeStrategy::HelpFlag)
+        );
+        assert!(result.binary.ends_with("/demo"), "{}", result.binary);
+        assert_eq!(smoke.commands.lock().unwrap().len(), 1);
+        // With a real smoke pass the PR text may say so (§5.14.2).
+        let pr = std::fs::read_to_string(
+            state.report_dir.clone().unwrap().join("pr-description.md"),
+        )
+        .unwrap();
+        assert!(pr.contains("Smoke-tested on QNX 8.0 in QEMU"), "{pr}");
+    }
+
+    #[tokio::test]
+    async fn smoke_library_failure_is_partial_with_named_library() {
+        let tmp = tempfile::tempdir().unwrap();
+        save_ready_instance(tmp.path());
+        let runner = RecordedRunner::success();
+        let deployer = FakeDeployer {
+            calls: Mutex::new(Vec::new()),
+        };
+        let lib_err = "libfoo.so.1: cannot open shared object file: No such file or directory\n";
+        let smoke = FakeSmokeRunner::new(vec![
+            Ok(smoke_out(127, "", lib_err)),
+            Ok(smoke_out(127, "", lib_err)),
+            Ok(smoke_out(127, "", lib_err)),
+            Ok(smoke_out(127, "", lib_err)),
+            Ok(smoke_out(127, "", lib_err)),
+            Ok(smoke_out(127, "FOUNDRY_GONE:127\n", lib_err)),
+        ]);
+        let (state, outcome, _p, _paths) = run_fixture_with(
+            tmp.path(),
+            &demo_files(),
+            &runner,
+            Some(&deployer),
+            Some(&smoke),
+            |opts| opts.smoke_test = true,
+        )
+        .await;
+        match &outcome {
+            PipelineOutcome::Stopped {
+                last_completed, note, ..
+            } => {
+                assert_eq!(*last_completed, Stage::ReportGeneration);
+                assert!(
+                    note.contains("library not found: libfoo.so.1"),
+                    "{note}"
+                );
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        assert_eq!(
+            state.verdict,
+            Some(crate::state::Verdict::PartiallyPorted)
+        );
+        assert_eq!(
+            state.smoke.as_ref().map(|s| &s.verdict),
+            Some(&crate::smoke::SmokeVerdict::FailedLibrary(
+                "libfoo.so.1".into()
+            ))
+        );
+        let md = std::fs::read_to_string(
+            state.report_dir.clone().unwrap().join("port-report.md"),
+        )
+        .unwrap();
+        assert!(md.contains("libfoo.so.1"), "report must name the library:\n{md}");
+    }
+
+    #[tokio::test]
+    async fn header_only_project_builds_compile_check() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runner = RecordedRunner::success();
+        let (state, outcome, _p, _paths) = run_fixture(
+            tmp.path(),
+            &[
+                (
+                    "CMakeLists.txt",
+                    "cmake_minimum_required(VERSION 3.24)\nproject(myjson)\nfind_package(nlohmann_json REQUIRED)\n",
+                ),
+                (
+                    "include/myjson/json.hpp",
+                    "#pragma once\nnamespace myjson { struct value {}; }\n",
+                ),
+            ],
+            &runner,
+        )
+        .await;
+        assert!(
+            matches!(outcome, PipelineOutcome::Completed { .. }),
+            "{outcome:?}"
+        );
+        let detection = state.detection.as_ref().unwrap();
+        assert!(detection.header_only, "{detection:?}");
+        assert_eq!(
+            detection.main_header.as_deref(),
+            Some("include/myjson/json.hpp")
+        );
+        // The generated compile-check program exists in the build
+        // dir and was handed to qcc.
+        let build_dir = state.build_dir.clone().expect("build dir");
+        let check = std::fs::read_to_string(build_dir.join("foundry_header_check.c"))
+            .expect("header check source");
+        assert!(check.contains("#include \"include/myjson/json.hpp\""), "{check}");
+        assert!(check.contains("int main(void)"), "{check}");
+        assert!(
+            runner.find("qcc", "foundry_header_check.c").is_some(),
+            "qcc compile-check invocation missing: {:?}",
+            runner.recorded()
+        );
+    }
+
+    #[tokio::test]
+    async fn existing_qnx_support_recorded_in_state_and_report() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runner = RecordedRunner::success();
+        let (state, outcome, _p, _paths) = run_fixture(
+            tmp.path(),
+            &[
+                (
+                    "CMakeLists.txt",
+                    "cmake_minimum_required(VERSION 3.24)\nproject(demo)\nadd_executable(demo main.c)\n",
+                ),
+                ("main.c", "int main(void){return 0;}\n"),
+                (
+                    "src/platform.c",
+                    "#if defined(__QNX__) || defined(__QNXNTO__)\nint qnx_path(void){return 1;}\n#endif\n",
+                ),
+            ],
+            &runner,
+        )
+        .await;
+        assert!(
+            matches!(outcome, PipelineOutcome::Completed { .. }),
+            "{outcome:?}"
+        );
+        assert!(state.existing_qnx_support);
+        let md = std::fs::read_to_string(
+            state.report_dir.clone().unwrap().join("port-report.md"),
+        )
+        .unwrap();
+        assert!(md.contains("**Existing QNX support:** yes"), "{md}");
     }
 }

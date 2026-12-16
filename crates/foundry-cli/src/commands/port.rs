@@ -1,19 +1,19 @@
 //! `foundry port` — port a Linux C/C++ project to QNX 8.0 (Phase 5).
 //!
-//! Stages 1–10 are implemented: validation/pre-flight/workspace
-//! (§5.3), clone + porting branch (§5.4), build-system detection
-//! (§5.5), toolchain generation (§5.6), the streamed initial
-//! build (§5.7) with failure classification, diagnostic parsing
-//! (§5.8), the 37-rule matcher (§5.9), structure-aware patching
-//! (§5.10), the rebuild/convergence auto-fix loop (§5.11), and
-//! QEMU deployment (§5.12). Stages 11–12 are typed stubs in
-//! `foundry-port`; a run that finishes deployment (or stops at a
-//! deployment gate) ends with exit code 3, so a stub can never
-//! look like a finished port.
+//! All twelve stages are implemented: validation/pre-flight/
+//! workspace (§5.3), clone + porting branch (§5.4), build-system
+//! detection (§5.5), toolchain generation (§5.6), the streamed
+//! initial build (§5.7) with failure classification, diagnostic
+//! parsing (§5.8), the 37-rule matcher (§5.9), structure-aware
+//! patching (§5.10), the rebuild/convergence auto-fix loop
+//! (§5.11), QEMU deployment (§5.12), guest smoke tests (§5.13),
+//! and report/PR/patch generation (§5.14).
 //!
-//! Exit codes: 0 = port complete (later phases), 1 = stage failure
-//! (pre-flight, workspace, clone, toolchain, build), 2 = validation
-//! failure, 3 = stopped after the last implemented stage.
+//! Exit codes: 0 = FULLY PORTED (clean build, loop success, smoke
+//! passed or legitimately skipped, report written), 1 = stage
+//! failure (pre-flight, workspace, clone, toolchain, build,
+//! deploy), 2 = validation failure, 3 = stopped (partial port;
+//! report still generated).
 
 use std::io::{BufRead, IsTerminal, Write};
 
@@ -79,6 +79,10 @@ pub struct PortArgs {
     /// Clone with full history instead of the default shallow clone.
     #[arg(long)]
     pub full_clone: bool,
+
+    /// Skip initializing git submodules after cloning (§5.17.2).
+    #[arg(long)]
+    pub no_submodules: bool,
 }
 
 pub async fn run(args: &PortArgs, ctx: &Context) -> Result<i32> {
@@ -100,6 +104,7 @@ pub async fn run(args: &PortArgs, ctx: &Context) -> Result<i32> {
         report: true,
         yes: args.yes,
         full_clone: args.full_clone,
+        submodules: !args.no_submodules,
     };
 
     let paths = Paths::platform();
@@ -135,11 +140,60 @@ pub async fn run(args: &PortArgs, ctx: &Context) -> Result<i32> {
         toolchain_override: None,
         clone_source_override: None,
         deployer: None,
+        smoke_runner: None,
     };
     let mut state = PortState::new(options);
     let outcome = pipeline::run_pipeline(&mut state, &services).await;
 
     Ok(match outcome {
+        pipeline::PipelineOutcome::Completed {
+            workspace,
+            report_dir,
+            verdict,
+            note,
+        } => {
+            if ctx.json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "status": "completed",
+                        "verdict": verdict.as_str(),
+                        "repo": state.repo_name,
+                        "strategy": state.options.strategy.to_string(),
+                        "workspace": workspace.display().to_string(),
+                        "clone_sha": state.clone_sha,
+                        "port_branch": state.port_branch,
+                        "build_system": state.detection.as_ref().map(|d| d.system().as_str().to_string()),
+                        "first_build": state.first_build.as_ref().map(|b| b.as_str()),
+                        "loop_exit": state.loop_exit.as_ref().map(|e| e.as_str()),
+                        "unresolved_count": state.unresolved.len(),
+                        "deployment": state.deployment.as_ref().map(|d| serde_json::json!({
+                            "instance": d.instance,
+                            "remote_dir": d.remote_dir,
+                            "artifacts": d.artifacts,
+                        })),
+                        "smoke": state.smoke.as_ref().map(|s| serde_json::json!({
+                            "binary": s.binary,
+                            "strategy": s.strategy.map(|st| st.label()),
+                            "verdict": s.verdict.label(),
+                            "detail": s.detail,
+                        })),
+                        "report_dir": report_dir.as_ref().map(|d| d.display().to_string()),
+                        "note": note,
+                    })
+                );
+            } else if !ctx.quiet {
+                eprintln!(
+                    "Port complete ({}). Workspace: {}",
+                    verdict.as_str(),
+                    workspace.display()
+                );
+                if let Some(dir) = &report_dir {
+                    eprintln!("Report: {}", dir.join("port-report.md").display());
+                }
+            }
+            0
+        }
         pipeline::PipelineOutcome::Stopped {
             last_completed,
             workspace,
@@ -166,6 +220,14 @@ pub async fn run(args: &PortArgs, ctx: &Context) -> Result<i32> {
                             "remote_dir": d.remote_dir,
                             "artifacts": d.artifacts,
                         })),
+                        "verdict": state.verdict.as_ref().map(|v| v.as_str()),
+                        "smoke": state.smoke.as_ref().map(|s| serde_json::json!({
+                            "binary": s.binary,
+                            "strategy": s.strategy.map(|st| st.label()),
+                            "verdict": s.verdict.label(),
+                            "detail": s.detail,
+                        })),
+                        "report_dir": state.report_dir.as_ref().map(|d| d.display().to_string()),
                         "note": note,
                     })
                 );

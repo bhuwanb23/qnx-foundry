@@ -53,7 +53,7 @@ pub struct FixGroup {
     pub description: String,
     /// Whether the fix is safe to upstream.
     pub upstream_friendly: bool,
-    ///-number of files touched and their change descriptions.
+    /// Number of files touched and their change descriptions.
     pub files: Vec<(String, String)>,
 }
 
@@ -258,7 +258,6 @@ pub fn build_report(state: &PortState) -> PortReport {
         }
     }
     let fixes: Vec<FixGroup> = groups.into_values().collect();
-    let upstream = fixes.iter().filter(|g| g.upstream_friendly).count();
     // Count individual fixes, not groups, for the §6 split.
     let (mut upstream_fixes, mut not_upstream_fixes) = (0usize, 0usize);
     {
@@ -278,7 +277,6 @@ pub fn build_report(state: &PortState) -> PortReport {
             }
         }
     }
-    let _ = upstream;
 
     let mut fixes_by_category: BTreeMap<String, usize> = BTreeMap::new();
     for record in state.iterations.iter().filter(|r| r.number > 0) {
