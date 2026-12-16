@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod doctor;
+pub mod migrate;
 pub mod port;
 pub mod scaffold;
 
@@ -31,7 +32,7 @@ pub async fn run(command: &Commands, ctx: &Context) -> Result<i32> {
         Commands::Doctor(args) => doctor::run(args, ctx).await,
         Commands::Scaffold(args) => scaffold::run(args, ctx),
         Commands::Port(args) => port::run(args, ctx).await,
-        Commands::Migrate => stub("migrate", "Phase 6"),
+        Commands::Migrate(args) => migrate::run(args, ctx),
         Commands::Analyze => stub("analyze", "Phase 7"),
         Commands::Qemu => stub("qemu", "Phase 8"),
         Commands::Trace => stub("trace", "Phase 9"),
@@ -49,9 +50,9 @@ mod tests {
 
     #[test]
     fn stubs_report_not_implemented() {
-        let err = stub("migrate", "Phase 6").unwrap_err();
+        let err = stub("analyze", "Phase 7").unwrap_err();
         assert!(err.to_string().contains("not implemented yet"));
-        assert!(err.to_string().contains("Phase 6"));
+        assert!(err.to_string().contains("Phase 7"));
     }
 
     #[test]

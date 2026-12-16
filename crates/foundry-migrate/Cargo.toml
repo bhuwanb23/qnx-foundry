@@ -9,4 +9,12 @@ description = "QNX Foundry migration scanner: QNX 7.x to 8.0 breaking-change det
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# §6.1 traversal (respects .gitignore/.ignore/.foundryignore) and
+# §6.2 Engine A regexes. `ignore` 0.4 already appears in Cargo.lock
+# as a transitive dependency, so this resolves without new downloads.
+ignore = "0.4"
+regex.workspace = true
 foundry-core = { path = "../foundry-core" }
+
+[dev-dependencies]
+tempfile.workspace = true

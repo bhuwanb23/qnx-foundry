@@ -57,8 +57,8 @@ enum Commands {
     /// loop → QEMU deployment → smoke tests → report/PR/patches —
     /// see docs/plan/phase_5.md).
     Port(Box<commands::port::PortArgs>),
-    /// Scan a QNX 7.x codebase for 8.0 migration issues (Phase 6).
-    Migrate,
+    /// Scan a QNX 7.x codebase for 8.0 migration issues (§6.1–§6.5).
+    Migrate(Box<commands::migrate::MigrateArgs>),
     /// Lint QNX buildfiles and analyze slog2 logs (Phase 7).
     Analyze,
     /// Boot, deploy to, and stop QNX QEMU instances (Phase 8).
