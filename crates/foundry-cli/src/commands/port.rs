@@ -97,7 +97,9 @@ pub async fn run(args: &PortArgs, ctx: &Context) -> Result<i32> {
             .fix_strategy
             .map(Strategy::from)
             .unwrap_or(ctx.config.port.strategy),
-        max_iterations: args.max_iterations.unwrap_or(ctx.config.port.max_iterations),
+        max_iterations: args
+            .max_iterations
+            .unwrap_or(ctx.config.port.max_iterations),
         arch: ctx.config.qnx.arch,
         no_qemu: args.no_qemu,
         smoke_test,
@@ -241,7 +243,11 @@ pub async fn run(args: &PortArgs, ctx: &Context) -> Result<i32> {
             }
             3
         }
-        pipeline::PipelineOutcome::Failed { stage, kind, message } => {
+        pipeline::PipelineOutcome::Failed {
+            stage,
+            kind,
+            message,
+        } => {
             if ctx.json {
                 println!(
                     "{}",

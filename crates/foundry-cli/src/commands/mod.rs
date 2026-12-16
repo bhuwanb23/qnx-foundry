@@ -64,9 +64,7 @@ mod tests {
         // it silently falling back to the stub dispatch.
         use clap::CommandFactory;
         let cmd = crate::Cli::command();
-        let port = cmd
-            .find_subcommand("port")
-            .expect("port subcommand exists");
+        let port = cmd.find_subcommand("port").expect("port subcommand exists");
         let names: Vec<&str> = port.get_arguments().map(|a| a.get_id().as_str()).collect();
         for expected in [
             "url",
@@ -77,7 +75,10 @@ mod tests {
             "yes",
             "full_clone",
         ] {
-            assert!(names.contains(&expected), "port is missing --{expected}: {names:?}");
+            assert!(
+                names.contains(&expected),
+                "port is missing --{expected}: {names:?}"
+            );
         }
     }
 }

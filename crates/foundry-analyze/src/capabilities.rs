@@ -152,6 +152,10 @@ impl CapabilitiesDb {
                 CapabilityEntry::exact("random", &[], false),
                 CapabilityEntry::exact("mqueue", &[], false),
                 CapabilityEntry::exact("devc-pty", &[], false),
+                // DoD-required entries (contents NOT VERIFIED
+                // against a real SDP 8.0 install — see audit §4):
+                CapabilityEntry::exact("sshd", &["io_net"], false),
+                CapabilityEntry::exact("pci-server", &["io_priv"], false),
                 CapabilityEntry::prefix("devn-", &["net_config"], &["io_net"], true),
                 CapabilityEntry::prefix("devnp-", &["net_config"], &["io_net"], true),
                 CapabilityEntry::prefix("deva-", &[], &[], false),
@@ -355,6 +359,28 @@ mod tests {
         assert!(db.is_known_ability("my_ability"));
         // Built-ins not mentioned survive.
         assert!(db.entry_for("slogger2").is_some());
+    }
+
+    #[test]
+    fn dod_nine_service_entries_present() {
+        // Phase 7 DoD: built-in DB contains at least these nine.
+        let db = CapabilitiesDb::builtin();
+        for name in [
+            "slogger2",
+            "io-sock",
+            "io-blk",
+            "pipe",
+            "random",
+            "mqueue",
+            "devc-pty",
+            "sshd",
+            "pci-server",
+        ] {
+            assert!(db.entry_for(name).is_some(), "missing DB entry for {name}");
+        }
+        // DoD did-you-mean case: transposed letters are distance 2.
+        assert_eq!(db.did_you_mean("net_cofig").as_deref(), Some("net_config"));
+        assert_eq!(db.did_you_mean("completely_different"), None);
     }
 
     #[test]

@@ -247,6 +247,41 @@ ksh\n";
     }
 
     #[test]
+    fn sec001_detects_missing_ability_for_dod_services() {
+        // DoD: BF-SEC-001 detects a missing ability for each
+        // named service whose DB entry declares requirements.
+        // (pipe/random/mqueue/devc-pty correctly require none —
+        // see audit deviation; their entry presence is asserted
+        // in capabilities.rs.)
+        let cases: &[(&str, &str)] = &[
+            // (executable, declared-but-insufficient known ability)
+            ("io-sock", "diskaccess"),
+            ("slogger2", "io_net"),
+            ("io-blk", "io_net"),
+            ("sshd", "diskaccess"),
+            ("pci-server", "io_net"),
+        ];
+        for (exe, declared) in cases {
+            let src = format!("[image]\n${{QNX_TARGET}}/usr/bin/{exe} [abilities={declared}]\n");
+            let findings = lint(&src);
+            assert!(
+                fires(&findings, "BF-SEC-001"),
+                "{exe} must trip BF-SEC-001; got {:?}",
+                findings.iter().map(|f| f.rule_id).collect::<Vec<_>>()
+            );
+        }
+        // Zero-requirement services: no SEC-001 (nothing required).
+        for exe in ["pipe", "random", "mqueue", "devc-pty"] {
+            let src = format!("[image]\n${{QNX_TARGET}}/usr/bin/{exe} [abilities=diskaccess]\n");
+            let findings = lint(&src);
+            assert!(
+                !fires(&findings, "BF-SEC-001"),
+                "{exe} requires no abilities; SEC-001 must not fire"
+            );
+        }
+    }
+
+    #[test]
     fn sec001_fix_snippet_names_missing_ability() {
         let findings = lint("[image]\n${QNX_TARGET}/io-sock [abilities=io_net]\n");
         let f = findings.iter().find(|f| f.rule_id == "BF-SEC-001").unwrap();

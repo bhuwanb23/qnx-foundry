@@ -337,6 +337,9 @@ impl Parser {
         });
     }
 
+    // Recursive include grafting carries parser state (section
+    // context + conditional stamp) alongside the file identity.
+    #[allow(clippy::too_many_arguments)]
     fn parse_file(
         &mut self,
         fs_path: &Path,
@@ -344,7 +347,13 @@ impl Parser {
         text: String,
         depth: u32,
         stack: &mut Vec<PathBuf>,
+        ctx: &mut Ctx,
+        parent_conditional: bool,
     ) {
+        // Grafting semantics (§7.1.1): an included file inherits
+        // the includer's current section (and non-taken-branch
+        // stamp); section headers inside it switch context for
+        // what follows, exactly as textual inclusion would.
         self.sources.insert(display.clone(), text.clone());
         let display_path = PathBuf::from(&display);
         if self.seen_files.insert(display_path.clone()) {
@@ -359,7 +368,6 @@ impl Parser {
         let lines = logical_lines(&text);
         self.logical_lines += lines.len();
         let mut frames: Vec<CondFrame> = Vec::new();
-        let mut ctx = Ctx::None;
         let mut recovering = false;
 
         for line in &lines {
@@ -385,7 +393,7 @@ impl Parser {
                     depth,
                 )
             };
-            let conditional = !Self::active(&frames);
+            let conditional = parent_conditional || !Self::active(&frames);
 
             // --- directives -------------------------------------------------
             if is_directive {
@@ -423,6 +431,8 @@ impl Parser {
                                         child_text,
                                         depth + 1,
                                         stack,
+                                        ctx,
+                                        conditional,
                                     );
                                 }
                                 Err(e) => {
@@ -498,7 +508,7 @@ impl Parser {
             if is_sectionish {
                 match self.try_section(code_trim, &display, line, conditional, depth) {
                     Ok(Some(new_ctx)) => {
-                        ctx = new_ctx;
+                        *ctx = new_ctx;
                         continue;
                     }
                     Ok(None) => {
@@ -775,7 +785,16 @@ pub fn parse_buildfile(path: &Path) -> Result<ParseOutcome, String> {
         defines: HashSet::new(),
     };
     let mut stack = Vec::new();
-    parser.parse_file(path, path.display().to_string(), text, 0, &mut stack);
+    let mut ctx = Ctx::None;
+    parser.parse_file(
+        path,
+        path.display().to_string(),
+        text,
+        0,
+        &mut stack,
+        &mut ctx,
+        false,
+    );
     Ok(ParseOutcome {
         root: parser.root,
         errors: parser.errors,
@@ -973,6 +992,97 @@ mod tests {
             "{:?}",
             out2.errors
         );
+    }
+
+    #[test]
+    fn dod_synthetic_full_structure() {
+        // DoD: all five section types, three %includes, one
+        // %ifdef, three continuations -> clean parse, expected
+        // ABT node counts, grafted nodes at true source lines.
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        fs::write(
+            d.join("inc1.buildfile"),
+            "[image]\n${QNX_TARGET}/usr/bin/random [perms=0755]\n",
+        )
+        .unwrap();
+        fs::write(d.join("inc2.buildfile"), "pipe\nrandom2-svc\n").unwrap();
+        fs::write(d.join("inc3.buildfile"), "[+script]\nextra-svc\n").unwrap();
+        let main = "\
+%define FROM_MAIN\n\
+[image]\n\
+${QNX_TARGET}/usr/bin/io-sock \\\n\
+    [perms=0755 abilities=io_net,net_config,net_control]\n\
+%include \"inc1.buildfile\"\n\
+[virtual cpu=x86_64]\n\
+${QNX_TARGET}/procnto-smp-instr\n\
+[+script]\n\
+slogger2 -b 64k \\\n\
+&\n\
+waitfor /dev/slog2\n\
+%include \"inc2.buildfile\"\n\
+[+script_postload]\n\
+myapp --init \\\n\
+    --verbose\n\
+[+defaults]\n\
+[perms=0644]\n\
+%ifdef FROM_MAIN\n\
+%include \"inc3.buildfile\"\n\
+%endif\n";
+        let main_path = d.join("main.buildfile");
+        fs::write(&main_path, main).unwrap();
+        let out = parse_buildfile(&main_path).unwrap();
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        // Sections: Image(main), Image(inc1), Virtual, Script,
+        // ScriptPostload, Defaults, Script(inc3).
+        assert_eq!(out.root.sections.len(), 7);
+        // Image entries grafted from inc1 keep their true source.
+        let entries = out.root.image_entries();
+        assert_eq!(entries.len(), 3);
+        let random = entries
+            .iter()
+            .find_map(|e| match e {
+                crate::abt::ImageEntry::File(f) if f.target.contains("random") => Some(f),
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            random.meta.file.ends_with("inc1.buildfile"),
+            "{}",
+            random.meta.file
+        );
+        assert_eq!(random.meta.physical_line, 2);
+        // Script invocations: slogger2, waitfor, pipe, random2-svc
+        // (inc2, same section), myapp (postload), extra-svc (inc3).
+        let invocations = out.root.script_invocations(true);
+        assert_eq!(invocations.len(), 6);
+        let slogger2 = invocations.first().unwrap();
+        assert_eq!(slogger2.meta.physical_line, 9);
+        assert!(slogger2.background, "continuation-joined &");
+        let extra = invocations.last().unwrap();
+        assert!(extra.meta.file.ends_with("inc3.buildfile"));
+        assert!(!extra.meta.conditional, "taken %ifdef branch");
+    }
+
+    #[test]
+    fn dod_three_malformed_lines_recover() {
+        // DoD: 3 malformed lines -> 3 parse errors; correctly
+        // formed lines after sync points still produce nodes.
+        let out = parse_str(
+            "[image\n\
+             ${QNX_TARGET}/usr/bin/io-sock [perms=0755]\n\
+             %endif\n\
+             [+script]\n\
+             slogger &\n\
+             %ifdef NEVER_DEFINED\n\
+             pipe\n",
+        );
+        assert_eq!(out.errors.len(), 3, "{:?}", out.errors);
+        let invocations = out.root.script_invocations(true);
+        let names: Vec<&str> = invocations.iter().map(|i| i.exe.as_str()).collect();
+        assert!(names.contains(&"slogger"), "{names:?}");
+        assert!(names.contains(&"pipe"), "both branches parsed: {names:?}");
+        assert!(invocations.last().unwrap().meta.conditional);
     }
 
     #[test]

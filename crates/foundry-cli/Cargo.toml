@@ -23,3 +23,6 @@ foundry-port = { path = "../foundry-port" }
 foundry-analyze = { path = "../foundry-analyze" }
 foundry-migrate = { path = "../foundry-migrate" }
 foundry-dashboard = { path = "../foundry-dashboard" }
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -273,8 +273,7 @@ pub fn run(args: &MigrateArgs, ctx: &Context) -> Result<i32> {
 
     // --- GitHub Actions annotations (§6.8, CI env gate) ---------------------
     if std::env::var_os("CI").is_some_and(|v| !v.is_empty()) {
-        for line in github_annotations(&report, &patterns, min_severity, args.include_comments)
-        {
+        for line in github_annotations(&report, &patterns, min_severity, args.include_comments) {
             eprintln!("{line}");
         }
     }
@@ -304,9 +303,7 @@ pub fn run(args: &MigrateArgs, ctx: &Context) -> Result<i32> {
         let text = match fmt {
             Fmt::Terminal => render_terminal(&report, &patterns, min_severity, &render_opts),
             Fmt::Json => render_json(&report, &patterns, min_severity, &render_opts),
-            Fmt::Markdown => {
-                render_markdown(&report, &patterns, min_severity, &render_opts)
-            }
+            Fmt::Markdown => render_markdown(&report, &patterns, min_severity, &render_opts),
             Fmt::Html => render_html(&report, &patterns, min_severity, &render_opts),
         };
         match fmt {
@@ -356,8 +353,7 @@ fn exit_code(
     if !args.ci {
         return 0;
     }
-    let (breaking, warning, _) =
-        summary_counts(report, min_severity, args.include_comments);
+    let (breaking, warning, _) = summary_counts(report, min_severity, args.include_comments);
     if breaking > 0 {
         2
     } else if warning > 0 {

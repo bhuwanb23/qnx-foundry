@@ -5,9 +5,9 @@
 //!   deprecated components, capability declarations, service
 //!   ordering, structure, and best practices; renders the §7.1.5
 //!   five-section report (terminal/markdown/html/json).
-//! - `logs` (Tool 7B, §7.2): slog2 log analysis — declared here,
-//!   built in Phase 7.2; dispatching to it today prints an
-//!   explicit not-implemented message and exits 2.
+//! - `logs` (Tool 7B, §7.2): slog2 log analysis — severity
+//!   histogram, burst detection, health verdict (HEALTHY /
+//!   DEGRADED / CRITICAL), per-component analysis, rate trend.
 //!
 //! `foundry analyze` with no sub-command prints the parent help
 //! (both tools + examples) and exits 0.
@@ -28,12 +28,18 @@ use clap::{Args, CommandFactory, Subcommand};
 use foundry_analyze::abt::LintSeverity;
 use foundry_analyze::capabilities::CapabilitiesDb;
 use foundry_analyze::engine::run_rules;
+use foundry_analyze::log_output::{
+    analyze_session, render_html as render_log_html, render_json as render_log_json,
+    render_markdown as render_log_markdown, render_terminal as render_log_terminal, LogReport,
+};
+use foundry_analyze::loganalysis::{AnalysisOptions, HealthVerdict};
 use foundry_analyze::output::{
     render_html, render_json, render_markdown, render_terminal, RenderOptions,
 };
 use foundry_analyze::parser::parse_buildfile;
 use foundry_analyze::report::LintReport;
 use foundry_analyze::rules::{RuleContext, ServicesProfile, ALL_RULE_IDS};
+use foundry_analyze::slog2::{load_session, parse_boot_epoch_value, parse_iso8601};
 
 use crate::commands::Context;
 
@@ -104,7 +110,7 @@ pub struct LogsArgs {
     #[arg(long)]
     pub output: Option<String>,
 
-    /// Analysis window (minutes), e.g. `60`.
+    /// Burst-detection sliding window in seconds (default 60).
     #[arg(long)]
     pub window: Option<String>,
 
@@ -120,11 +126,18 @@ pub struct LogsArgs {
     #[arg(long)]
     pub component: Vec<String>,
 
-    /// Only messages since this time (RFC 3339).
+    /// Only messages since this time (ISO 8601). Requires a
+    /// known boot epoch (header line or `--boot-epoch`).
     #[arg(long)]
     pub since: Option<String>,
 
-    /// CI mode.
+    /// System boot time as ISO 8601 or unix milliseconds; used
+    /// to convert monotonic log timestamps to wall time.
+    #[arg(long)]
+    pub boot_epoch: Option<String>,
+
+    /// CI mode: exit 0 = HEALTHY, 1 = DEGRADED, 2 = CRITICAL,
+    /// 3 = parse failure. Forces JSON output.
     #[arg(long)]
     pub ci: bool,
 }
@@ -144,6 +157,14 @@ impl Fmt {
             Fmt::Markdown => "buildfile-report.md",
             Fmt::Html => "buildfile-report.html",
             Fmt::Terminal => "buildfile-report.txt",
+        }
+    }
+    fn log_default_filename(self) -> &'static str {
+        match self {
+            Fmt::Json => "log-report.json",
+            Fmt::Markdown => "log-report.md",
+            Fmt::Html => "log-report.html",
+            Fmt::Terminal => "log-report.txt",
         }
     }
     fn label(self) -> &'static str {
@@ -169,6 +190,106 @@ fn write_file(path: &str, text: &str, what: &str) -> Result<(), i32> {
     })
 }
 
+/// Shared §7.3 format validation for both analyze tools:
+/// dedup, `--ci` forces JSON, default terminal (JSON under
+/// global `--json`). `Err(2)` on an unknown format.
+fn parse_formats(list: &[String], ci: bool, ctx_json: bool) -> std::result::Result<Vec<Fmt>, i32> {
+    let mut formats: Vec<Fmt> = Vec::new();
+    for f in list {
+        let fmt = match f.to_ascii_lowercase().as_str() {
+            "terminal" => Fmt::Terminal,
+            "json" => Fmt::Json,
+            "markdown" => Fmt::Markdown,
+            "html" => Fmt::Html,
+            other => {
+                eprintln!(
+                    "analyze: unknown --format '{other}' (expected terminal, markdown, html, or json)"
+                );
+                return Err(2);
+            }
+        };
+        if !formats.contains(&fmt) {
+            formats.push(fmt);
+        }
+    }
+    if ci {
+        // §7.0: --ci forces JSON (shared CI infrastructure, §7.3).
+        formats = vec![Fmt::Json];
+    } else if formats.is_empty() {
+        formats.push(if ctx_json { Fmt::Json } else { Fmt::Terminal });
+    }
+    Ok(formats)
+}
+
+/// True when `--output` would have to serve multiple file
+/// formats (bad argument, exit 2 — checked before any work).
+fn output_conflict(formats: &[Fmt], output: &Option<String>) -> bool {
+    let file_count = formats.iter().filter(|f| **f != Fmt::Terminal).count();
+    if output.is_some() && file_count > 1 {
+        eprintln!(
+            "analyze: --output accepts a single file format, but {file_count} file formats were requested"
+        );
+        return true;
+    }
+    false
+}
+
+/// Shared §7.3 output routing for both analyze tools: terminal
+/// → stdout (or `--output` when sole format); file formats →
+/// `--output`, else stdout when sole, else the tool's default
+/// filename in cwd.
+fn emit_formats<F>(
+    formats: &[Fmt],
+    output: &Option<String>,
+    default_name: impl Fn(Fmt) -> &'static str,
+    render: F,
+) -> std::result::Result<(), i32>
+where
+    F: Fn(Fmt) -> String,
+{
+    if output_conflict(formats, output) {
+        return Err(2);
+    }
+    let only_format = formats.len() == 1;
+    for fmt in formats {
+        let text = render(*fmt);
+        match fmt {
+            Fmt::Terminal => {
+                if only_format {
+                    match output {
+                        Some(p) => write_file(p, &text, "terminal")?,
+                        None => out(&text),
+                    }
+                } else {
+                    out(&text);
+                }
+            }
+            file_fmt => {
+                let dest: Option<String> = match output {
+                    Some(p) => Some(p.clone()),
+                    None if only_format => None, // stdout
+                    None => Some(default_name(*file_fmt).to_string()),
+                };
+                match dest {
+                    Some(dest_path) => {
+                        write_file(&dest_path, &text, file_fmt.label())?;
+                        eprintln!(
+                            "analyze: {} report written to {dest_path}",
+                            file_fmt.label()
+                        );
+                    }
+                    None => out(&text),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ci_enabled() -> bool {
+    std::env::var_os("CI").is_some_and(|v| !v.is_empty())
+}
+
 pub fn run(action: Option<&AnalyzeAction>, ctx: &Context) -> Result<i32> {
     match action {
         None => {
@@ -179,62 +300,25 @@ pub fn run(action: Option<&AnalyzeAction>, ctx: &Context) -> Result<i32> {
                 None => cmd.render_long_help().to_string(),
             };
             out(&help);
-            out(
-                "Examples:\n  \
+            out("Examples:\n  \
                  foundry analyze buildfile image.buildfile\n  \
                  foundry analyze buildfile image.buildfile --ci\n  \
                  foundry analyze buildfile image.buildfile --format json --output report.json\n  \
-                 foundry analyze logs slog2.log --component io-sock",
-            );
+                 foundry analyze logs slog2.log --component io-sock");
             Ok(0)
         }
-        Some(AnalyzeAction::Logs(_args)) => {
-            // Declared per §7.0; the analyzer itself is §7.2.
-            eprintln!(
-                "foundry analyze logs is not implemented yet; it is built in Phase 7.2. See docs/plan/phase_7.md"
-            );
-            Ok(2)
-        }
+        Some(AnalyzeAction::Logs(args)) => run_logs(args, ctx),
         Some(AnalyzeAction::Buildfile(args)) => run_buildfile(args, ctx),
     }
 }
 
 fn run_buildfile(args: &BuildfileArgs, ctx: &Context) -> Result<i32> {
     // --- validate formats ---------------------------------------------------
-    let mut formats: Vec<Fmt> = Vec::new();
-    for f in &args.format {
-        let fmt = match f.to_ascii_lowercase().as_str() {
-            "terminal" => Fmt::Terminal,
-            "json" => Fmt::Json,
-            "markdown" => Fmt::Markdown,
-            "html" => Fmt::Html,
-            other => {
-                eprintln!(
-                    "analyze: unknown --format '{other}' (expected terminal, markdown, html, or json)"
-                );
-                return Ok(2);
-            }
-        };
-        if !formats.contains(&fmt) {
-            formats.push(fmt);
-        }
-    }
-    if args.ci {
-        // §7.0: --ci forces JSON.
-        formats = vec![Fmt::Json];
-    } else if formats.is_empty() {
-        formats.push(if ctx.json { Fmt::Json } else { Fmt::Terminal });
-    }
-    let file_formats: Vec<Fmt> = formats
-        .iter()
-        .copied()
-        .filter(|f| *f != Fmt::Terminal)
-        .collect();
-    if args.output.is_some() && file_formats.len() > 1 {
-        eprintln!(
-            "analyze: --output accepts a single file format, but {} file formats were requested",
-            file_formats.len()
-        );
+    let formats = match parse_formats(&args.format, args.ci, ctx.json) {
+        Ok(f) => f,
+        Err(code) => return Ok(code),
+    };
+    if output_conflict(&formats, &args.output) {
         return Ok(2);
     }
 
@@ -322,7 +406,7 @@ fn run_buildfile(args: &BuildfileArgs, ctx: &Context) -> Result<i32> {
     let report = LintReport::new(outcome, findings, profile);
 
     // --- GitHub Actions annotations (CI env gate) -----------------------------
-    if std::env::var_os("CI").is_some_and(|v| !v.is_empty()) {
+    if ci_enabled() {
         for line in ci_annotations(&report) {
             eprintln!("{line}");
         }
@@ -333,46 +417,14 @@ fn run_buildfile(args: &BuildfileArgs, ctx: &Context) -> Result<i32> {
         color: ctx.color && formats.contains(&Fmt::Terminal),
         fix_hints: args.fix_hints,
     };
-    let only_format = formats.len() == 1;
-    for fmt in &formats {
-        let text = match fmt {
-            Fmt::Terminal => render_terminal(&report, &db, &render_opts),
-            Fmt::Json => render_json(&report, &db),
-            Fmt::Markdown => render_markdown(&report, &db, &render_opts),
-            Fmt::Html => render_html(&report, &db, &render_opts),
-        };
-        match fmt {
-            Fmt::Terminal => {
-                if only_format {
-                    match &args.output {
-                        Some(p) => {
-                            if let Err(code) = write_file(p, &text, "terminal") {
-                                return Ok(code);
-                            }
-                        }
-                        None => out(&text),
-                    }
-                } else {
-                    out(&text);
-                }
-            }
-            file_fmt => {
-                let dest: Option<String> = match &args.output {
-                    Some(p) => Some(p.clone()),
-                    None if only_format => None, // stdout
-                    None => Some(file_fmt.default_filename().to_string()),
-                };
-                match dest {
-                    Some(dest_path) => {
-                        if let Err(code) = write_file(&dest_path, &text, file_fmt.label()) {
-                            return Ok(code);
-                        }
-                        eprintln!("analyze: {} report written to {dest_path}", file_fmt.label());
-                    }
-                    None => out(&text),
-                }
-            }
-        }
+    let render = |fmt: Fmt| match fmt {
+        Fmt::Terminal => render_terminal(&report, &db, &render_opts),
+        Fmt::Json => render_json(&report, &db),
+        Fmt::Markdown => render_markdown(&report, &db, &render_opts),
+        Fmt::Html => render_html(&report, &db, &render_opts),
+    };
+    if let Err(code) = emit_formats(&formats, &args.output, Fmt::default_filename, render) {
+        return Ok(code);
     }
 
     // --- exit codes ------------------------------------------------------------
@@ -386,6 +438,175 @@ fn run_buildfile(args: &BuildfileArgs, ctx: &Context) -> Result<i32> {
         }
     }
     Ok(0)
+}
+
+fn parse_flag_u64(
+    value: &Option<String>,
+    default: u64,
+    name: &str,
+    min: u64,
+) -> std::result::Result<u64, i32> {
+    match value {
+        None => Ok(default),
+        Some(s) => match s.trim().parse::<u64>() {
+            Ok(v) if v >= min => Ok(v),
+            _ => {
+                eprintln!("analyze: invalid --{name} '{s}' (expected an integer >= {min})");
+                Err(2)
+            }
+        },
+    }
+}
+
+fn run_logs(args: &LogsArgs, ctx: &Context) -> Result<i32> {
+    // --- validate numeric + time flags -------------------------------------
+    let window_secs = match parse_flag_u64(&args.window, 60, "window", 1) {
+        Ok(v) => v,
+        Err(code) => return Ok(code),
+    };
+    let burst_threshold = match parse_flag_u64(&args.burst_threshold, 10, "burst-threshold", 1) {
+        Ok(v) => v as usize,
+        Err(code) => return Ok(code),
+    };
+    let critical_threshold =
+        match parse_flag_u64(&args.critical_threshold, 1, "critical-threshold", 1) {
+            Ok(v) => v as usize,
+            Err(code) => return Ok(code),
+        };
+    let boot_epoch = match &args.boot_epoch {
+        None => None,
+        Some(s) => match parse_boot_epoch_value(s) {
+            Some(v) => Some(v),
+            None => {
+                eprintln!(
+                    "analyze: invalid --boot-epoch '{s}' (expected ISO 8601 timestamp or unix milliseconds)"
+                );
+                return Ok(2);
+            }
+        },
+    };
+    let since = match &args.since {
+        None => None,
+        Some(s) => match parse_iso8601(s) {
+            Some(v) => Some(v),
+            None => {
+                eprintln!("analyze: invalid --since '{s}' (expected an ISO 8601 timestamp)");
+                return Ok(2);
+            }
+        },
+    };
+    let formats = match parse_formats(&args.format, args.ci, ctx.json) {
+        Ok(f) => f,
+        Err(code) => return Ok(code),
+    };
+    if output_conflict(&formats, &args.output) {
+        return Ok(2);
+    }
+
+    // --- parse ---------------------------------------------------------------
+    let path = Path::new(&args.path);
+    let mut session = match load_session(path, boot_epoch) {
+        Ok(s) => s,
+        Err(e) => {
+            // Parse failure: exit 3 in both modes (§7.0/§7.2).
+            eprintln!("analyze: {e}");
+            return Ok(3);
+        }
+    };
+
+    // --- filters ---------------------------------------------------------------
+    if since.is_some() && session.boot_epoch.is_none() {
+        eprintln!(
+            "analyze: --since requires a known boot epoch (the log carries none); pass --boot-epoch or use a header-carrying capture"
+        );
+        return Ok(2);
+    }
+    if !args.component.is_empty() {
+        session
+            .entries
+            .retain(|e| args.component.iter().any(|c| c == &e.component));
+        session.recompute_stats();
+    }
+    if let Some(since_ms) = since {
+        session
+            .entries
+            .retain(|e| e.wall_time.is_some_and(|w| w >= since_ms));
+        session.recompute_stats();
+    }
+    if session.entries.is_empty() {
+        eprintln!("analyze: no log entries match the requested filters");
+        return Ok(3);
+    }
+
+    // --- analyze ---------------------------------------------------------------
+    let opts = AnalysisOptions {
+        window_ms: window_secs * 1000,
+        burst_threshold,
+        critical_threshold,
+    };
+    let report = analyze_session(&session, &opts);
+
+    // --- GitHub Actions annotations (CI env gate) -----------------------------
+    if ci_enabled() {
+        for line in log_ci_annotations(&report) {
+            eprintln!("{line}");
+        }
+    }
+
+    // --- render + route -------------------------------------------------------
+    let render_opts = RenderOptions {
+        color: ctx.color && formats.contains(&Fmt::Terminal),
+        fix_hints: false,
+    };
+    let render = |fmt: Fmt| match fmt {
+        Fmt::Terminal => render_log_terminal(&report, &render_opts),
+        Fmt::Json => render_log_json(&report),
+        Fmt::Markdown => render_log_markdown(&report, &render_opts),
+        Fmt::Html => render_log_html(&report, &render_opts),
+    };
+    if let Err(code) = emit_formats(&formats, &args.output, Fmt::log_default_filename, render) {
+        return Ok(code);
+    }
+
+    // --- exit codes ------------------------------------------------------------
+    if args.ci {
+        return Ok(match report.analysis.verdict.verdict {
+            HealthVerdict::Healthy => 0,
+            HealthVerdict::Degraded => 1,
+            HealthVerdict::Critical => 2,
+        });
+    }
+    Ok(0)
+}
+
+/// GitHub Actions annotations for logs: a verdict line
+/// (`::error` CRITICAL / `::warning` DEGRADED; HEALTHY emits
+/// nothing) plus one line per burst event at the same level.
+fn log_ci_annotations(report: &LogReport) -> Vec<String> {
+    let a = &report.analysis;
+    let level = match a.verdict.verdict {
+        HealthVerdict::Critical => "::error",
+        HealthVerdict::Degraded => "::warning",
+        HealthVerdict::Healthy => return Vec::new(),
+    };
+    let mut lines = vec![format!(
+        "{level}::analyze-logs {} verdict ({}): {}",
+        a.verdict.verdict.label(),
+        a.verdict.confidence.label(),
+        escape_annotation(&a.verdict.triggers.join("; "))
+    )];
+    for b in &a.bursts {
+        lines.push(format!(
+            "{level}::burst at +{}s: {} errors in {}ms from {} — dominant: \"{}\" ({} occurrences)",
+            b.start_ms / 1000,
+            b.count,
+            b.end_ms - b.start_ms,
+            b.components.join(", "),
+            escape_annotation(&b.dominant_pattern),
+            b.dominant_count
+        ));
+    }
+    lines
 }
 
 /// GitHub Actions workflow commands: `::error` for ERROR findings
@@ -473,6 +694,7 @@ mod tests {
             "critical_threshold",
             "component",
             "since",
+            "boot_epoch",
             "ci",
         ] {
             assert!(
@@ -489,12 +711,19 @@ mod tests {
         let cli = crate::Cli::try_parse_from(["foundry", "analyze"]).unwrap();
         assert!(matches!(cli.command, Commands::Analyze { action: None }));
         let cli =
-            crate::Cli::try_parse_from(["foundry", "analyze", "buildfile", "x.buildfile"])
-                .unwrap();
+            crate::Cli::try_parse_from(["foundry", "analyze", "buildfile", "x.buildfile"]).unwrap();
         assert!(matches!(
             cli.command,
             Commands::Analyze {
                 action: Some(AnalyzeAction::Buildfile(_))
+            }
+        ));
+        let cli = crate::Cli::try_parse_from(["foundry", "analyze", "logs", "slog2.log", "--ci"])
+            .unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Analyze {
+                action: Some(AnalyzeAction::Logs(_))
             }
         ));
     }

@@ -158,12 +158,21 @@ pub fn render_terminal(report: &LintReport, db: &CapabilitiesDb, opts: &RenderOp
     // 1. Summary
     let verdict = report.verdict();
     let _ = writeln!(out, "\n{}", bold("1. SUMMARY"));
+    // §7.3 shared verdict display (same styling helper as logs).
+    let styled_label = if opts.color {
+        format!(
+            "\x1b[1m\x1b[{}m{}\x1b[0m",
+            crate::report::verdict_ansi_code(verdict.label()),
+            verdict.label()
+        )
+    } else {
+        verdict.label().to_string()
+    };
     let _ = writeln!(
         out,
-        "{} Verdict: {} {} ({})",
+        "{} Verdict: {} ({})",
         verdict.glyph(),
-        bold(verdict.label()),
-        sev_token_for_verdict(verdict, opts.color),
+        styled_label,
         counts_phrase(report)
     );
 
@@ -287,20 +296,6 @@ pub fn render_terminal(report: &LintReport, db: &CapabilitiesDb, opts: &RenderOp
         let _ = writeln!(out, "{line}");
     }
     out
-}
-
-fn sev_token_for_verdict(v: crate::report::Verdict, color: bool) -> String {
-    if color {
-        match v {
-            crate::report::Verdict::Invalid | crate::report::Verdict::Unsafe => {
-                "\x1b[31m".to_string()
-            }
-            crate::report::Verdict::Warnings => "\x1b[33m".to_string(),
-            crate::report::Verdict::Clean => "\x1b[32m".to_string(),
-        }
-    } else {
-        String::new()
-    }
 }
 
 // ---------------------------------------------------------------- markdown
@@ -461,6 +456,8 @@ pub fn render_html(report: &LintReport, db: &CapabilitiesDb, opts: &RenderOption
         &mut body,
         pulldown_cmark::Parser::new_ext(&markdown, options),
     );
+    // §7.3/DoD: collapsible <details> around finding-category groups.
+    let body = crate::log_output::wrap_h3_details(&body);
     let verdict = report.verdict();
     format!(
         "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>Buildfile lint — {}</title>\n<style>{}</style>\n</head>\n<body>\n<header><h1>Buildfile lint</h1><p>{} {} — {}</p></header>\n<main>\n{}\n</main>\n</body>\n</html>\n",
@@ -473,7 +470,7 @@ pub fn render_html(report: &LintReport, db: &CapabilitiesDb, opts: &RenderOption
     )
 }
 
-const HTML_CSS: &str = "body{font-family:system-ui,sans-serif;margin:2em auto;max-width:60em;padding:0 1em;color:#1a1a1a;line-height:1.5}header{border-bottom:2px solid #333;padding-bottom:.5em}table{border-collapse:collapse;margin:1em 0}th,td{border:1px solid #999;padding:.3em .6em;text-align:left}code{background:#f0f0f0;padding:.1em .3em;border-radius:3px}pre{background:#f6f6f6;padding:.6em;overflow-x:auto}pre code{background:none}h2{margin-top:1.6em}";
+const HTML_CSS: &str = "body{font-family:system-ui,sans-serif;margin:2em auto;max-width:60em;padding:0 1em;color:#1a1a1a;line-height:1.5}header{border-bottom:2px solid #333;padding-bottom:.5em}table{border-collapse:collapse;margin:1em 0}th,td{border:1px solid #999;padding:.3em .6em;text-align:left}code{background:#f0f0f0;padding:.1em .3em;border-radius:3px}pre{background:#f6f6f6;padding:.6em;overflow-x:auto}pre code{background:none}h2{margin-top:1.6em}details{margin:.6em 0}summary{cursor:pointer;font-weight:600}";
 
 fn html_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -522,6 +519,11 @@ pub fn render_json(report: &LintReport, db: &CapabilitiesDb) -> String {
     let (e, w, i) = report.counts();
     out.push_str("{\n");
     let _ = writeln!(out, "  \"tool\": \"foundry-analyze buildfile\",");
+    let _ = writeln!(
+        out,
+        "  \"tool_id\": \"{}\",",
+        crate::report::TOOL_ID_BUILDFILE
+    );
     let _ = writeln!(out, "  \"schema_version\": 1,");
     let _ = writeln!(out, "  \"buildfile\": {},", jstr(&report.buildfile));
     let _ = writeln!(
@@ -536,6 +538,15 @@ pub fn render_json(report: &LintReport, db: &CapabilitiesDb) -> String {
         jstr(report.services_profile.as_str())
     );
     let _ = writeln!(out, "  \"verdict\": {},", jstr(verdict.label()));
+    let _ = writeln!(
+        out,
+        "  \"summary\": {{\"buildfile\": {}, \"includes\": {}, \"logical_lines\": {}, \"parse_errors\": {}, \"services_profile\": {}}},",
+        jstr(&report.buildfile),
+        report.include_chain.len(),
+        report.logical_lines,
+        report.parse_errors.len(),
+        jstr(report.services_profile.as_str())
+    );
     let _ = writeln!(
         out,
         "  \"counts\": {{\"errors\": {e}, \"warnings\": {w}, \"infos\": {i}}},"
@@ -736,6 +747,10 @@ slogger &\n\
         let html = render_html(&report, &db, &opts);
         assert!(html.starts_with("<!DOCTYPE html>"), "{html}");
         assert!(html.contains("<table"), "{html}");
+        assert!(
+            html.contains("<details open>"),
+            "collapsible groups:\n{html}"
+        );
         assert!(html.contains("Capability summary"), "{html}");
         assert!(
             !html.contains("http://") && !html.contains("https://"),

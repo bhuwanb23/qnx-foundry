@@ -7,6 +7,22 @@ use crate::abt::{BuildfileRoot, LintSeverity, ParseError, ParseOutcome};
 use crate::capabilities::CapabilitiesDb;
 use crate::rules::{executable_nodes, Finding, ServicesProfile};
 
+/// §7.3 shared report-envelope identifiers for both analyze
+/// tools (JSON `tool_id`).
+pub const TOOL_ID_BUILDFILE: &str = "analyze-buildfile";
+pub const TOOL_ID_LOGS: &str = "analyze-logs";
+
+/// Shared §7.3 verdict styling: ANSI color code for a verdict
+/// label from either tool's vocabulary (7A: INVALID/UNSAFE/
+/// WARNINGS/CLEAN; 7B: CRITICAL/DEGRADED/HEALTHY).
+pub fn verdict_ansi_code(label: &str) -> &'static str {
+    match label {
+        "INVALID" | "UNSAFE" | "CRITICAL" => "31",
+        "WARNINGS" | "DEGRADED" => "33",
+        _ => "32",
+    }
+}
+
 /// Overall verdict (§7.1.5): INVALID (parse errors) >
 /// UNSAFE (any ERROR finding) > WARNINGS (any WARNING) > CLEAN.
 /// INFO-only reports are CLEAN.

@@ -20,6 +20,12 @@ use foundry_core::scaffold::{
     TemplateKind,
 };
 
+use foundry_analyze::abt::LintSeverity;
+use foundry_analyze::capabilities::CapabilitiesDb;
+use foundry_analyze::engine::run_rules;
+use foundry_analyze::parser::parse_buildfile;
+use foundry_analyze::rules::{RuleContext, ServicesProfile};
+
 use super::Context as CmdContext;
 
 #[derive(Args, Debug)]
@@ -177,8 +183,107 @@ pub fn run(args: &ScaffoldArgs, ctx: &CmdContext) -> Result<i32> {
     } else {
         "not run (pass --build-test to try)".to_string()
     };
+    // §7.4 integration: generated buildfiles (when a template
+    // emits any) must pass the buildfile linter's ERROR gate as
+    // the final generation step. WARNINGs are noted; ERRORs fail
+    // the scaffold (files stay on disk for fixing).
+    match lint_generated_buildfiles(&plan.root) {
+        Ok(outcome) => {
+            for w in &outcome.warnings {
+                eprintln!("scaffold: buildfile lint warning: {w}");
+            }
+        }
+        Err(summary) => {
+            eprintln!("scaffold: generated buildfile failed lint (ERROR findings):\n{summary}");
+            eprintln!(
+                "scaffold: fix the buildfile(s) above; generated files were left in place at {}",
+                plan.root.display()
+            );
+            return Ok(2);
+        }
+    }
     print_report(ctx, &plan, &labels, &git_note, &build_note, &env_problems);
     Ok(0)
+}
+
+/// Outcome of the §7.4 buildfile lint gate over a generated tree.
+#[derive(Debug)]
+struct LintGateOutcome {
+    warnings: Vec<String>,
+}
+
+/// §7.4: lint every buildfile in the generated tree (standard
+/// profile, built-in capabilities DB). `Err(summary)` lists the
+/// ERROR findings (including parse failures) when any exist;
+/// WARNING findings are returned for noting, not failing.
+fn lint_generated_buildfiles(root: &Path) -> std::result::Result<LintGateOutcome, String> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    collect_buildfiles(root, &mut files);
+    files.sort();
+    let db = CapabilitiesDb::builtin();
+    let mut warnings: Vec<String> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    for path in &files {
+        match parse_buildfile(path) {
+            Err(e) => errors.push(format!("{}: {e}", path.display())),
+            Ok(outcome) => {
+                for e in &outcome.errors {
+                    errors.push(format!(
+                        "{}:{}: parse error — expected {}, found {}",
+                        e.file, e.physical_line, e.expected, e.found
+                    ));
+                }
+                let mut rule_ctx =
+                    RuleContext::new(ServicesProfile::Standard, path.display().to_string());
+                rule_ctx.qnx_target = std::env::var_os("QNX_TARGET")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from);
+                for f in run_rules(&outcome.root, &db, &rule_ctx) {
+                    let line = format!(
+                        "{}:{} {} {}: {}",
+                        f.file,
+                        f.physical_line,
+                        f.severity.as_str(),
+                        f.rule_id,
+                        f.description
+                    );
+                    match f.severity {
+                        LintSeverity::Error => errors.push(line),
+                        LintSeverity::Warning => warnings.push(line),
+                        LintSeverity::Info => {}
+                    }
+                }
+            }
+        }
+    }
+    if errors.is_empty() {
+        Ok(LintGateOutcome { warnings })
+    } else {
+        Err(errors.join("\n"))
+    }
+}
+
+fn collect_buildfiles(dir: &Path, out: &mut Vec<PathBuf>) {
+    let rd = match std::fs::read_dir(dir) {
+        Ok(r) => r,
+        Err(_) => return,
+    };
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if p.is_dir() {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name == ".git" || name == "build" || name == "target" {
+                continue;
+            }
+            collect_buildfiles(&p, out);
+        } else if p
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("buildfile") || e.eq_ignore_ascii_case("ifs"))
+        {
+            out.push(p);
+        }
+    }
 }
 
 /// Builds options + root from flags (spec 3.3.4 order is in
@@ -932,5 +1037,54 @@ mod wizard_tests {
         assert_eq!(parse_upstream("ninja"), None);
         assert_eq!(parse_upstream("9"), None);
         assert_eq!(UPSTREAM_MENU.len(), 5);
+    }
+}
+
+#[cfg(test)]
+mod lint_gate_tests {
+    use super::*;
+
+    #[test]
+    fn gate_passes_without_buildfiles() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("main.c"), "int main(void){return 0;}\n").unwrap();
+        let out = lint_generated_buildfiles(tmp.path()).unwrap();
+        assert!(out.warnings.is_empty());
+    }
+
+    #[test]
+    fn gate_fails_on_error_buildfile() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("img.buildfile"), "[+script]\nslogger &\n").unwrap();
+        let err = lint_generated_buildfiles(tmp.path()).unwrap_err();
+        assert!(
+            err.contains("BF-DEP-001") || err.contains("slogger"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn gate_warns_but_passes_on_warning_only() {
+        // slogger2 + random present with abilities; pipe missing
+        // is a WARNING (BF-SVC-003) at standard profile only.
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("img.buildfile"),
+            "[image]\n\
+             ${QNX_TARGET}/usr/bin/slogger2 [perms=0755 abilities=slog2_write]\n\
+             ${QNX_TARGET}/usr/bin/random [perms=0755]\n\
+             ${QNX_TARGET}/bin/ksh [perms=0750]\n\
+             [+script]\n\
+             slogger2 -b 1k\n\
+             random\n\
+             ksh\n",
+        )
+        .unwrap();
+        let out = lint_generated_buildfiles(tmp.path()).unwrap();
+        assert!(
+            out.warnings.iter().any(|w| w.contains("BF-SVC-003")),
+            "{:?}",
+            out.warnings
+        );
     }
 }
