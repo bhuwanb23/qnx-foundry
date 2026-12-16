@@ -4,7 +4,7 @@
 //! are declared with their final argument shape and return an explicit
 //! "built in Phase 8.x" error until their sub-phases land.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,8 +13,8 @@ use clap::{Args, CommandFactory, Subcommand};
 use foundry_core::guest::{self, DeployOptions, TestOptions, TestVerdict};
 use foundry_core::proc::SystemRunner;
 use foundry_core::qemu::{
-    BootOptions, InstanceStatus, InstanceStatusEntry, InstanceStore, QemuManager, SystemBackend,
-    TcpHealthProbe, WaitPolicy, VmBackend,
+    BootOptions, InstanceStatus, InstanceStatusEntry, InstanceStore, QemuManager, StopMethod,
+    StopOptions, StopOutcome, SystemBackend, TcpHealthProbe, WaitPolicy, VmBackend,
 };
 use foundry_core::ssh::SshExecutor;
 
@@ -34,14 +34,7 @@ pub enum QemuAction {
     /// Show instance state (Phase 8.8).
     Status(StatusArgs),
     /// Stop a running instance (Phase 8.9).
-    Stop(NamedArgs),
-}
-
-/// Arguments shared by every subcommand that acts on one instance.
-#[derive(Args, Debug)]
-pub struct NamedArgs {
-    /// Instance name (default: "default").
-    pub name: Option<String>,
+    Stop(StopArgs),
 }
 
 /// `foundry qemu status` flags (spec 8.8).
@@ -55,6 +48,22 @@ pub struct StatusArgs {
     /// Output format: `terminal` (default) or `json` (NDJSON).
     #[arg(long, value_name = "FMT")]
     pub format: Option<String>,
+}
+
+/// `foundry qemu stop` flags (spec 8.9).
+#[derive(Args, Debug)]
+pub struct StopArgs {
+    /// Instance name (default: "default"; omit together with `--all`).
+    pub name: Option<String>,
+    /// Kill immediately with SIGKILL, skipping graceful shutdown.
+    #[arg(long)]
+    pub force: bool,
+    /// Graceful shutdown budget in seconds (default 15).
+    #[arg(long, value_name = "SECS")]
+    pub timeout: Option<u64>,
+    /// Stop every running instance concurrently.
+    #[arg(long)]
+    pub all: bool,
 }
 
 /// `foundry qemu deploy` flags (spec 8.5).
@@ -196,15 +205,83 @@ pub async fn run(action: Option<&QemuAction>, ctx: &Context) -> Result<i32> {
         Some(QemuAction::Test(args)) => run_test_command(args, ctx).await,
         Some(QemuAction::Shell(args)) => run_shell(args, ctx).await,
         Some(QemuAction::Status(args)) => run_status(args, ctx).await,
-        Some(QemuAction::Stop(_)) => stub("stop", "Phase 8.9"),
+        Some(QemuAction::Stop(args)) => run_stop(args, ctx).await,
     }
 }
 
-fn stub(name: &str, phase: &str) -> Result<i32> {
-    eprintln!(
-        "foundry qemu {name} is not implemented yet; it is built in {phase}. See docs/plan/phase_8.md"
+/// One-line stop summary (spec 8.9 step 5; text-only house style).
+fn print_stopped(name: &str, outcome: &StopOutcome) {
+    println!(
+        "Stopped instance '{name}' ({}, {:.2}s)",
+        outcome.method.label(),
+        outcome.duration.as_secs_f64()
     );
-    Ok(2)
+    println!(
+        "Was: {} for {}",
+        outcome.was_status.as_str(),
+        humanize_ago(outcome.uptime_secs)
+    );
+}
+
+async fn run_stop(args: &StopArgs, ctx: &Context) -> Result<i32> {
+    if args.all && args.name.is_some() {
+        eprintln!("foundry: --all cannot be combined with an instance name");
+        return Ok(2);
+    }
+    let opts = StopOptions {
+        force: args.force,
+        timeout: std::time::Duration::from_secs(args.timeout.unwrap_or(15)),
+    };
+    let store = InstanceStore::new(InstanceStore::default_dir());
+    let manager = std::sync::Arc::new(QemuManager::new(
+        ctx.config.clone(),
+        store,
+        std::sync::Arc::new(SystemBackend),
+        std::sync::Arc::new(TcpHealthProbe::default()),
+        WaitPolicy::default(),
+    ));
+    if args.all {
+        let results = manager.stop_all(&opts).await;
+        let mut failed = false;
+        for (name, result) in &results {
+            match result {
+                Ok(outcome) => {
+                    if !ctx.quiet {
+                        if outcome.method == StopMethod::AlreadyStopped {
+                            println!("Instance '{name}' is already stopped");
+                        } else {
+                            print_stopped(name, outcome);
+                        }
+                    }
+                }
+                Err(err) => {
+                    failed = true;
+                    eprintln!("foundry: failed to stop '{name}': {err:#}");
+                }
+            }
+        }
+        if results.is_empty() && !ctx.quiet {
+            println!("No running instances to stop.");
+        }
+        return Ok(if failed { 1 } else { 0 });
+    }
+    let name = args.name.clone().unwrap_or_else(|| "default".to_string());
+    match manager.stop(&name, &opts).await {
+        Ok(outcome) => {
+            if !ctx.quiet {
+                if outcome.method == StopMethod::AlreadyStopped {
+                    println!("Instance '{name}' is already stopped");
+                } else {
+                    print_stopped(&name, &outcome);
+                }
+            }
+            Ok(0)
+        }
+        Err(err) => {
+            eprintln!("foundry: {err:#}");
+            Ok(exit_code_for(&err))
+        }
+    }
 }
 
 /// Builds the SSH executor for a guest operation (spec 8.5–8.7): user
@@ -234,6 +311,217 @@ fn guest_executor(
 /// PID liveness against the real host (guest pre-checks, spec 8.5).
 fn pid_alive(pid: u32) -> bool {
     SystemBackend.is_running(pid)
+}
+
+/// Lints one buildfile, returning (errors, warnings) in the scaffold
+/// gate's line format. Mirrors `lint_generated_buildfiles` for a single
+/// file (spec 8.11 / 7.4).
+fn lint_one_buildfile(path: &Path) -> (Vec<String>, Vec<String>) {
+    use foundry_analyze::abt::LintSeverity;
+    use foundry_analyze::capabilities::CapabilitiesDb;
+    use foundry_analyze::engine::run_rules;
+    use foundry_analyze::parser::parse_buildfile;
+    use foundry_analyze::rules::{RuleContext, ServicesProfile};
+    let mut errors = Vec::new();
+    let mut warnings = Vec::new();
+    match parse_buildfile(path) {
+        Err(e) => errors.push(format!("{}: {e}", path.display())),
+        Ok(outcome) => {
+            for e in &outcome.errors {
+                errors.push(format!(
+                    "{}:{}: parse error — expected {}, found {}",
+                    e.file, e.physical_line, e.expected, e.found
+                ));
+            }
+            let db = CapabilitiesDb::builtin();
+            let mut rule_ctx =
+                RuleContext::new(ServicesProfile::Standard, path.display().to_string());
+            rule_ctx.qnx_target = std::env::var_os("QNX_TARGET")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from);
+            for f in run_rules(&outcome.root, &db, &rule_ctx) {
+                let line = format!(
+                    "{}:{} {} {}: {}",
+                    f.file,
+                    f.physical_line,
+                    f.severity.as_str(),
+                    f.rule_id,
+                    f.description
+                );
+                match f.severity {
+                    LintSeverity::Error => errors.push(line),
+                    LintSeverity::Warning => warnings.push(line),
+                    LintSeverity::Info => {}
+                }
+            }
+        }
+    }
+    (errors, warnings)
+}
+
+/// Boot manifest gate (spec 8.11, contract from 7.4): when
+/// `.foundry-build-manifest` sits beside the boot image and names a
+/// buildfile, lint that buildfile first. ERROR findings block the boot;
+/// WARNINGs are printed as notes. An absent manifest (the common case —
+/// no build step writes one yet) is a silent no-op, as are unreadable
+/// manifests or missing buildfiles (noted on stderr, boot proceeds).
+/// Returns true when boot may proceed.
+fn manifest_gate(image: &Path) -> bool {
+    let dir = image
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let manifest = dir.join(".foundry-build-manifest");
+    if !manifest.is_file() {
+        return true;
+    }
+    let text = match std::fs::read_to_string(&manifest) {
+        Ok(t) => t,
+        Err(err) => {
+            eprintln!(
+                "warning: could not read {} ({err}); skipping buildfile lint",
+                manifest.display()
+            );
+            return true;
+        }
+    };
+    let named = serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|v| v.get("buildfile").and_then(|b| b.as_str()).map(str::to_string));
+    let Some(named) = named else {
+        eprintln!(
+            "warning: {} names no buildfile; skipping buildfile lint",
+            manifest.display()
+        );
+        return true;
+    };
+    let buildfile = {
+        let p = PathBuf::from(&named);
+        if p.is_absolute() {
+            p
+        } else {
+            dir.join(p)
+        }
+    };
+    if !buildfile.is_file() {
+        eprintln!(
+            "warning: manifest buildfile {} not found; skipping buildfile lint",
+            buildfile.display()
+        );
+        return true;
+    }
+    let (errors, warnings) = lint_one_buildfile(&buildfile);
+    for w in &warnings {
+        eprintln!("warning: {w}");
+    }
+    if !errors.is_empty() {
+        for e in &errors {
+            eprintln!("error: {e}");
+        }
+        eprintln!(
+            "foundry: refusing to boot: {} buildfile error(s) in {} (fix with `foundry analyze buildfile {}`)",
+            errors.len(),
+            buildfile.display(),
+            buildfile.display()
+        );
+        return false;
+    }
+    true
+}
+
+/// Boot failure kind for the spec 8.12 diagnosis block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BootFailureKind {
+    /// QEMU exited before SSH became reachable.
+    ExitedEarly,
+    /// SSH never answered within the boot timeout.
+    TimedOut,
+}
+
+fn boot_failure_kind(message: &str) -> Option<BootFailureKind> {
+    if message.contains("exited early") {
+        Some(BootFailureKind::ExitedEarly)
+    } else if message.contains("did not become ready") {
+        Some(BootFailureKind::TimedOut)
+    } else {
+        None
+    }
+}
+
+/// Diagnosis lines for a failed boot (spec 8.12): likely causes, the
+/// serial-log tail when a log file exists, and next commands. Text-only
+/// house style (the spec's emoji/bullets are flattened). `foundry doctor`
+/// has no `--check` flag, so the pointer is to the plain command.
+fn boot_diagnosis_lines(
+    kind: BootFailureKind,
+    name: &str,
+    image: Option<&Path>,
+    serial_tail: Option<&str>,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    lines.push(String::new());
+    lines.push(format!("Boot failed  instance '{name}'"));
+    match kind {
+        BootFailureKind::ExitedEarly => {
+            lines.push("   QEMU exited before SSH became reachable.".to_string());
+            lines.push("   Likely causes:".to_string());
+            lines.push(format!(
+                "   - Image file not found or invalid format (check: file {})",
+                image
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "<image>".to_string())
+            ));
+            lines.push("   - Machine type incompatible with image architecture".to_string());
+            lines.push("   - Insufficient memory (try --memory 1024)".to_string());
+        }
+        BootFailureKind::TimedOut => {
+            lines.push("   SSH not ready within the boot timeout.".to_string());
+            lines.push("   Possible causes:".to_string());
+            lines.push(
+                "   - QNX image did not configure SSH (check if sshd is in +script)"
+                    .to_string(),
+            );
+            lines.push(
+                "   - Network not configured in the image (check for io-sock in +script)"
+                    .to_string(),
+            );
+            lines.push("   - Boot is slow — try --timeout 120".to_string());
+        }
+    }
+    if let Some(tail) = serial_tail {
+        lines.push("   Serial console log (last 20 lines):".to_string());
+        for line in tail_lines(tail, 20) {
+            lines.push(format!("   {line}"));
+        }
+    }
+    match kind {
+        BootFailureKind::ExitedEarly => {
+            lines.push("   Troubleshoot: foundry doctor".to_string());
+        }
+        BootFailureKind::TimedOut => {
+            lines.push("   The QEMU process may still be running. To stop it:".to_string());
+            lines.push(format!("     foundry qemu stop {name}"));
+            lines.push("   To view the full serial log:".to_string());
+            lines.push(format!("     foundry qemu status {name} --logs"));
+        }
+    }
+    lines
+}
+
+fn print_boot_diagnosis(
+    name: &str,
+    err: &anyhow::Error,
+    image: Option<&Path>,
+    store_dir: &Path,
+) {
+    let Some(kind) = boot_failure_kind(&format!("{err:#}")) else {
+        return;
+    };
+    let log_path = store_dir.join(format!("{name}-serial.log"));
+    let serial = std::fs::read_to_string(&log_path).ok();
+    for line in boot_diagnosis_lines(kind, name, image, serial.as_deref()) {
+        eprintln!("{line}");
+    }
 }
 
 async fn run_boot(args: &BootArgs, ctx: &Context) -> Result<i32> {
@@ -305,6 +593,14 @@ async fn run_boot(args: &BootArgs, ctx: &Context) -> Result<i32> {
             }
         };
     }
+    // §8.11 manifest gate: lint the buildfile that produced this image
+    // (when a `.foundry-build-manifest` beside it says so) before boot.
+    let boot_image = args.image.clone().or_else(|| ctx.config.qemu.image.clone());
+    if let Some(image) = &boot_image {
+        if !manifest_gate(image) {
+            return Ok(2);
+        }
+    }
     match manager.boot(&name, &opts).await {
         Ok(outcome) => {
             for warning in &outcome.warnings {
@@ -338,6 +634,13 @@ async fn run_boot(args: &BootArgs, ctx: &Context) -> Result<i32> {
         }
         Err(err) => {
             eprintln!("foundry: {err:#}");
+            // §8.12: boot-failure diagnosis (early-exit / timeout variants).
+            print_boot_diagnosis(
+                &name,
+                &err,
+                boot_image.as_deref(),
+                manager.store().dir(),
+            );
             // Preflight failures (spec 8.4 step 1) exit 2; runtime failures
             // after the STARTING write exit 1.
             let preflight = err
@@ -961,14 +1264,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unbuilt_subcommands_report_their_phase() {
+    async fn stop_usage_errors_exit_2() {
         let ctx = test_ctx();
-        for (action, phase) in [
-            (QemuAction::Stop(NamedArgs { name: None }), "8.9"),
-        ] {
-            let code = run(Some(&action), &ctx).await.unwrap();
-            assert_eq!(code, 2, "{phase} stub must exit 2");
-        }
+        // Name together with --all is a usage error.
+        let action = QemuAction::Stop(StopArgs {
+            name: Some("default".to_string()),
+            force: false,
+            timeout: None,
+            all: true,
+        });
+        assert_eq!(run(Some(&action), &ctx).await.unwrap(), 2);
+        // Unknown instance is a preflight error.
+        let action = QemuAction::Stop(StopArgs {
+            name: Some("definitely-not-there-xyz".to_string()),
+            force: false,
+            timeout: None,
+            all: false,
+        });
+        assert_eq!(run(Some(&action), &ctx).await.unwrap(), 2);
     }
 
     #[tokio::test]
@@ -1105,5 +1418,93 @@ mod tests {
         assert_eq!(humanize_ago(42 * 60), "42 minutes ago");
         assert_eq!(humanize_short(45), "45s");
         assert_eq!(humanize_short(3 * 3600), "3h");
+    }
+
+    #[test]
+    fn manifest_gate_absent_manifest_proceeds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let image = tmp.path().join("demo.qcow2");
+        assert!(manifest_gate(&image));
+    }
+
+    #[test]
+    fn manifest_gate_blocks_on_error_buildfile() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("img.buildfile"), "[+script]\nslogger &\n").unwrap();
+        std::fs::write(
+            tmp.path().join(".foundry-build-manifest"),
+            "{\"buildfile\": \"img.buildfile\"}",
+        )
+        .unwrap();
+        assert!(!manifest_gate(&tmp.path().join("demo.qcow2")));
+    }
+
+    #[test]
+    fn manifest_gate_proceeds_on_warning_only_buildfile() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("img.buildfile"),
+            "[image]\n\
+             ${QNX_TARGET}/usr/bin/slogger2 [perms=0755 abilities=slog2_write]\n\
+             ${QNX_TARGET}/usr/bin/random [perms=0755]\n\
+             ${QNX_TARGET}/bin/ksh [perms=0750]\n\
+             [+script]\n\
+             slogger2 -b 1k\n\
+             random\n\
+             ksh\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.path().join(".foundry-build-manifest"),
+            "{\"buildfile\": \"img.buildfile\"}",
+        )
+        .unwrap();
+        assert!(manifest_gate(&tmp.path().join("demo.qcow2")));
+        let (errors, warnings) = lint_one_buildfile(&tmp.path().join("img.buildfile"));
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(warnings.iter().any(|w| w.contains("BF-SVC-003")), "{warnings:?}");
+    }
+
+    #[test]
+    fn boot_diagnosis_early_exit_variant() {
+        assert_eq!(
+            boot_failure_kind("QEMU exited early (pid 42) before SSH became reachable"),
+            Some(BootFailureKind::ExitedEarly)
+        );
+        assert_eq!(boot_failure_kind("Image not found: 'x'"), None);
+        let serial: String = (0..25).map(|i| format!("boot line {i}\n")).collect();
+        let lines = boot_diagnosis_lines(
+            BootFailureKind::ExitedEarly,
+            "default",
+            Some(Path::new("demo.qcow2")),
+            Some(&serial),
+        );
+        let joined = lines.join("\n");
+        assert!(joined.contains("Boot failed  instance 'default'"), "{joined}");
+        assert!(joined.contains("Likely causes:"), "{joined}");
+        assert!(joined.contains("file demo.qcow2"), "{joined}");
+        assert!(joined.contains("--memory 1024"), "{joined}");
+        // Last 20 of 25 lines: line 5 .. line 24.
+        assert!(joined.contains("boot line 5"), "{joined}");
+        assert!(joined.contains("boot line 24"), "{joined}");
+        assert!(!joined.contains("boot line 4\n"), "{joined}");
+        assert!(joined.contains("Troubleshoot: foundry doctor"), "{joined}");
+    }
+
+    #[test]
+    fn boot_diagnosis_timeout_variant() {
+        assert_eq!(
+            boot_failure_kind("instance 'vm' did not become ready within 60s"),
+            Some(BootFailureKind::TimedOut)
+        );
+        let lines = boot_diagnosis_lines(BootFailureKind::TimedOut, "vm", None, None);
+        let joined = lines.join("\n");
+        assert!(joined.contains("Possible causes:"), "{joined}");
+        assert!(joined.contains("sshd is in +script"), "{joined}");
+        assert!(joined.contains("io-sock in +script"), "{joined}");
+        assert!(joined.contains("--timeout 120"), "{joined}");
+        assert!(joined.contains("foundry qemu stop vm"), "{joined}");
+        assert!(joined.contains("foundry qemu status vm --logs"), "{joined}");
+        assert!(!joined.contains("Serial console log"), "{joined}");
     }
 }

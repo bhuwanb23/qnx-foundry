@@ -36,7 +36,7 @@ pub async fn run(command: &Commands, ctx: &Context) -> Result<i32> {
         Commands::Port(args) => port::run(args, ctx).await,
         Commands::Migrate(args) => migrate::run(args, ctx),
         Commands::Analyze { action } => analyze::run(action.as_ref(), ctx),
-        Commands::Qemu { action } => qemu::run(action.as_ref(), ctx).await,
+        Commands::Qemu { action } => qemu::run(action.as_deref(), ctx).await,
         Commands::Trace => stub("trace", "Phase 9"),
         Commands::Dashboard => stub("dashboard", "Phase 10"),
     }

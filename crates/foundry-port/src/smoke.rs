@@ -137,11 +137,8 @@ impl SshSmokeRunner {
 #[async_trait::async_trait]
 impl SmokeRunner for SshSmokeRunner {
     async fn run(&self, command: &str, timeout_secs: u32) -> Result<ProcessOutput, String> {
-        let guest_command = if timeout_secs > 0 {
-            format!("timeout -s KILL {timeout_secs}s {command}")
-        } else {
-            command.to_string()
-        };
+        // §8.11: the guest-`timeout` wrap is the shared core helper.
+        let guest_command = foundry_core::guest::wrap_with_timeout(command, timeout_secs);
         let result = self
             .executor
             .run(&guest_command)

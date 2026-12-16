@@ -261,6 +261,47 @@ pub async fn deploy(
     })
 }
 
+/// Creates a guest directory tree (`mkdir -p remote_dir`).
+///
+/// Shared with foundry-port's multi-artifact deployer (spec 8.11),
+/// which needs the whole remote directory to exist before uploading;
+/// [`deploy`] transfers to a single file path instead.
+pub async fn mkdir_p(executor: &SshExecutor, remote_dir: &str) -> Result<()> {
+    executor
+        .run_checked(&format!("mkdir -p {remote_dir}"))
+        .await?;
+    Ok(())
+}
+
+/// Uploads one artifact and marks it executable: arrival-verified
+/// [`SshExecutor::upload`] (one retry) then guest `chmod +x`.
+///
+/// Shared with foundry-port's deployer (spec 8.11). [`deploy`] does not
+/// use this: `qemu deploy` needs its own spec-shaped 3-attempt retry
+/// loop with attempt/duration reporting, while the port pipeline keeps
+/// `upload()`'s verify semantics. Paths are interpolated unquoted,
+/// matching the port pipeline's long-standing behavior.
+pub async fn upload_and_chmod(executor: &SshExecutor, source: &Path, dest: &str) -> Result<()> {
+    executor.upload(source, dest).await?;
+    executor
+        .run_checked(&format!("chmod +x {dest}"))
+        .await?;
+    Ok(())
+}
+
+/// Wraps a raw guest shell command with the guest `timeout` utility
+/// (`timeout -s KILL <n>s <command>`), returning it unchanged when
+/// `timeout_secs` is 0. Shared with foundry-port's smoke runner
+/// (spec 8.11); [`build_remote_command`] builds the `qemu test`
+/// equivalent inline because it also handles quoting and env prefixes.
+pub fn wrap_with_timeout(command: &str, timeout_secs: u32) -> String {
+    if timeout_secs > 0 {
+        format!("timeout -s KILL {timeout_secs}s {command}")
+    } else {
+        command.to_string()
+    }
+}
+
 /// Verdict of a remote test run (spec 8.6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -895,5 +936,35 @@ mod tests {
         let seen = seen.lock().unwrap();
         assert!(seen.contains(&(false, "out line".to_string())), "{seen:?}");
         assert!(seen.contains(&(true, "err line".to_string())), "{seen:?}");
+    }
+
+    #[tokio::test]
+    async fn upload_and_chmod_uploads_verifies_then_chmods() {
+        let (_d, _store, runner, executor, source) = harness(|_| out(0, "", ""));
+        upload_and_chmod(&executor, &source, "/tmp/foundry-port/demo/demo")
+            .await
+            .unwrap();
+        assert_eq!(runner.count("scp"), 1);
+        let calls = runner.calls.lock().unwrap();
+        // scp upload, ssh `ls -l` arrival check, ssh chmod.
+        assert_eq!(calls.len(), 3, "calls: {:?}", calls.iter().map(|c| c.args.join(" ")).collect::<Vec<_>>());
+        let joined = calls.iter().map(|c| c.args.join(" ")).collect::<Vec<_>>().join("\n");
+        assert!(joined.contains("chmod +x /tmp/foundry-port/demo/demo"), "{joined}");
+        assert!(joined.contains("ls -l"), "{joined}");
+    }
+
+    #[tokio::test]
+    async fn mkdir_p_runs_guest_mkdir() {
+        let (_d, _store, runner, executor, _source) = harness(|_| out(0, "", ""));
+        mkdir_p(&executor, "/tmp/foundry-port/demo").await.unwrap();
+        let calls = runner.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].args.join(" ").contains("mkdir -p /tmp/foundry-port/demo"));
+    }
+
+    #[test]
+    fn wrap_with_timeout_matches_port_smoke_form() {
+        assert_eq!(wrap_with_timeout("/bin/demo --help", 5), "timeout -s KILL 5s /bin/demo --help");
+        assert_eq!(wrap_with_timeout("/bin/demo", 0), "/bin/demo");
     }
 }

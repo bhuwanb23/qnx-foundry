@@ -211,8 +211,12 @@ impl InstanceStore {
         }
         let text = std::fs::read_to_string(&path)
             .with_context(|| format!("could not read {}", path.display()))?;
-        let state = serde_json::from_str(&text)
-            .with_context(|| format!("corrupt state file {}", path.display()))?;
+        let state = serde_json::from_str(&text).with_context(|| {
+            format!(
+                "State file for instance '{name}' is corrupt. Remove it and retry: rm {}",
+                path.display()
+            )
+        })?;
         Ok(Some(state))
     }
 
@@ -274,8 +278,17 @@ impl InstanceLock {
                     let _ = writeln!(file, "{}", std::process::id());
                     return Ok(Self { path });
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if lock_is_stale(&path) {
+                // `AccessDenied` is also transient: on Windows a
+                // `create_new` racing the holder's delete of the previous
+                // lock file fails with ERROR_ACCESS_DENIED instead of
+                // AlreadyExists. Both mean "someone else holds it (or is
+                // releasing it)" — retry until the deadline.
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::AlreadyExists
+                        || err.kind() == std::io::ErrorKind::PermissionDenied
+                        || err.raw_os_error() == Some(5) =>
+                {
+                    if err.kind() == std::io::ErrorKind::AlreadyExists && lock_is_stale(&path) {
                         let _ = std::fs::remove_file(&path);
                         continue;
                     }
@@ -948,7 +961,7 @@ pub async fn qmp_handshake(port: u16) -> bool {
         if attempt == 1 {
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
-        if qmp_execute(port, "qmp_capabilities").await.is_some() {
+        if qmp_open(port).await.is_some() {
             return true;
         }
     }
@@ -964,18 +977,25 @@ pub async fn qmp_command(port: u16, command: &str) -> Option<String> {
     qmp_execute(port, command).await
 }
 
-async fn qmp_execute(port: u16, command: &str) -> Option<String> {
+/// Connects and performs the greeting + `qmp_capabilities` exchange,
+/// returning the stream ready for commands. `None` on any failure.
+async fn qmp_open(port: u16) -> Option<TcpStream> {
     let budget = Duration::from_secs(2);
-    let mut stream = match tokio::time::timeout(budget, TcpStream::connect(("127.0.0.1", port)))
-        .await
-    {
-        Ok(Ok(stream)) => stream,
-        _ => return None,
-    };
+    let mut stream =
+        match tokio::time::timeout(budget, TcpStream::connect(("127.0.0.1", port))).await {
+            Ok(Ok(stream)) => stream,
+            _ => return None,
+        };
     read_until_contains(&mut stream, "QMP", budget).await?;
-    let caps = format!("{{\"execute\":\"qmp_capabilities\"}}\n");
+    let caps = "{\"execute\":\"qmp_capabilities\"}\n";
     stream.write_all(caps.as_bytes()).await.ok()?;
     read_until_contains(&mut stream, "\"return\"", budget).await?;
+    Some(stream)
+}
+
+async fn qmp_execute(port: u16, command: &str) -> Option<String> {
+    let budget = Duration::from_secs(2);
+    let mut stream = qmp_open(port).await?;
     let request = format!("{{\"execute\":\"{command}\"}}\n");
     stream.write_all(request.as_bytes()).await.ok()?;
     read_until_contains(&mut stream, "\"return\"", budget).await
@@ -2233,7 +2253,9 @@ mod tests {
         let store = InstanceStore::new(dir.path());
         std::fs::write(store.dir().join("bad.json"), "{not json").unwrap();
         let err = store.load("bad").unwrap_err();
-        assert!(err.to_string().contains("corrupt state file"));
+        let msg = err.to_string();
+        assert!(msg.contains("instance 'bad' is corrupt"), "{msg}");
+        assert!(msg.contains(&format!("rm {}", store.dir().display())), "{msg}");
     }
 
     #[test]
@@ -3126,5 +3148,56 @@ mod tests {
             Some("paused")
         );
         assert_eq!(qmp_status_of("{\"return\": {}}"), None);
+    }
+
+    #[test]
+    fn concurrent_saves_never_produce_corrupt_reads() {
+        // DoD: racing writers on one state file (lock + temp + atomic
+        // rename) must never yield a torn read.
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(InstanceStore::new(dir.path()));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let store = Arc::clone(&store);
+            handles.push(std::thread::spawn(move || {
+                for i in 0..50 {
+                    let mut state = test_state("race", InstanceStatus::Ready);
+                    state.memory_mb = 512 + i;
+                    store
+                        .save(&state)
+                        .unwrap_or_else(|e| panic!("thread save iter {i}: {e:#}"));
+                    let loaded = store
+                        .load("race")
+                        .unwrap_or_else(|e| panic!("thread load iter {i}: {e:#}"))
+                        .expect("state exists");
+                    assert_eq!(loaded.name, "race");
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert!(store.load("race").unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn boot_fails_cleanly_when_ssh_ports_exhausted() {
+        // DoD: with every SSH port in range claimed by READY state files,
+        // boot fails with the exhaustion message — no hang, no stray
+        // STARTING record, no out-of-range bind.
+        let h = harness(true, 0);
+        for (i, port) in (SSH_PORT_RANGE.0..=SSH_PORT_RANGE.1).enumerate() {
+            let mut state = test_state(&format!("inst{i}"), InstanceStatus::Ready);
+            state.ssh_port = port;
+            state.image_path = h.image.clone();
+            h.manager.store().save(&state).unwrap();
+        }
+        let err = h.manager.boot("default", &opts()).await.unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("No available ports in range"), "{msg}");
+        assert!(
+            h.manager.store().load("default").unwrap().is_none(),
+            "failed boot must not leave a STARTING record"
+        );
     }
 }

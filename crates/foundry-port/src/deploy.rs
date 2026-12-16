@@ -98,8 +98,12 @@ impl Deployer for SshDeployer {
                 instance.name, instance.ssh_port
             )));
         }
-        executor
-            .run_checked(&format!("mkdir -p {remote_dir}"))
+        // §8.11: the mkdir/upload/chmod steps are the shared core guest
+        // helpers (`foundry_core::guest`); this deployer keeps its health
+        // pre-check and per-artifact loop because its semantics (arrival-
+        // verified upload, `upload()`'s own retry) differ from
+        // `qemu deploy`'s spec-shaped transfer loop.
+        foundry_core::guest::mkdir_p(&executor, remote_dir)
             .await
             .map_err(|e| DeployError::Connection(format!("{e:#}")))?;
         let mut names = Vec::new();
@@ -109,12 +113,7 @@ impl Deployer for SshDeployer {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "artifact".into());
             let remote = format!("{remote_dir}/{file_name}");
-            executor
-                .upload(artifact, &remote)
-                .await
-                .map_err(|e| DeployError::Connection(format!("{e:#}")))?;
-            executor
-                .run_checked(&format!("chmod +x {remote}"))
+            foundry_core::guest::upload_and_chmod(&executor, artifact, &remote)
                 .await
                 .map_err(|e| DeployError::Connection(format!("{e:#}")))?;
             names.push(file_name);
