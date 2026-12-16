@@ -103,17 +103,50 @@ pub struct DiagnosticFingerprint {
 
 /// Everything one auto-fix iteration (§5.2.1, stages 6–9) did.
 ///
-/// Populated by later stages; Stage 1 creates the empty history.
+/// Iteration 0 is the Stage 4 pre-build record (§5.6.6): no
+/// diagnostics, only toolchain-carried fixes.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IterationRecord {
-    /// Iteration number, starting at 1.
+    /// Iteration number; 0 for the pre-build record (§5.6.6).
     pub number: u32,
-    /// Diagnostics seen at the start of this iteration.
-    pub diagnostics: Vec<DiagnosticFingerprint>,
+    /// Diagnostics seen at the start of this iteration (§5.8).
+    pub diagnostics: Vec<crate::diagnostics::PortDiagnostic>,
     /// Rule ids matched against those diagnostics (§5.9).
-    pub matched_rules: Vec<String>,
+    pub matched_rules: Vec<u32>,
     /// Human-readable descriptions of the fixes applied (§5.10).
     pub applied_fixes: Vec<String>,
+    /// Fixes reverted by the regression handler (§5.11.3).
+    #[serde(default)]
+    pub reverted_fixes: Vec<String>,
+}
+
+/// How the auto-fix loop exited (§5.11.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoopExit {
+    /// Exit 1: zero errors after a rebuild — proceed to Stage 10.
+    Success,
+    /// Exit 2: same errors twice in a row.
+    Stall,
+    /// Exit 3: configured iteration bound reached (§5.2.3).
+    MaxIterations,
+    /// Exit 4: errors remain but no rule matches any of them.
+    NoMatchingRules,
+    /// Exit 5: consecutive regressions — recommend the other strategy.
+    RegressionSpiral,
+}
+
+impl LoopExit {
+    /// Human-readable label for notes and reports.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LoopExit::Success => "success",
+            LoopExit::Stall => "stall",
+            LoopExit::MaxIterations => "max iterations",
+            LoopExit::NoMatchingRules => "no matching rules",
+            LoopExit::RegressionSpiral => "regression spiral",
+        }
+    }
 }
 
 /// Whether a pre-build fix (§5.6.6) is fully handled by the generated
@@ -220,7 +253,15 @@ pub struct PortState {
     /// One record per completed auto-fix iteration.
     pub iterations: Vec<IterationRecord>,
     /// Errors no rule has matched yet (manual work remaining).
-    pub unresolved: Vec<DiagnosticFingerprint>,
+    pub unresolved: Vec<crate::diagnostics::PortDiagnostic>,
+    /// How the auto-fix loop exited (§5.11.5), once it has run.
+    pub loop_exit: Option<LoopExit>,
+    /// Regression-handler findings (§5.11.3), human-readable.
+    #[serde(default)]
+    pub regressions: Vec<String>,
+    /// QEMU deployment record (Stage 10, §5.12.4 step 6).
+    #[serde(default)]
+    pub deployment: Option<crate::deploy::DeploymentReport>,
     /// Set when the pipeline reaches an exit condition (§5.2.1).
     pub verdict: Option<Verdict>,
 }
@@ -245,6 +286,9 @@ impl PortState {
             first_build_output: None,
             iterations: Vec::new(),
             unresolved: Vec::new(),
+            loop_exit: None,
+            regressions: Vec::new(),
+            deployment: None,
             verdict: None,
         }
     }

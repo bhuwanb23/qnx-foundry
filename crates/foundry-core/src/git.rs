@@ -202,6 +202,16 @@ impl Git {
         self.run_in(repo, &["rev-parse", "HEAD"])
     }
 
+    /// Discards working-tree changes to one file, restoring the
+    /// indexed/committed version (`git checkout -- <path>`). Used by
+    /// the port loop's regression handler (§5.11.3) to revert a
+    /// single file without touching the rest of the tree.
+    pub fn restore_file(&self, repo: &Path, path: &Path) -> Result<()> {
+        let path_str = path.to_string_lossy();
+        self.run_in(repo, &["checkout", "--", &path_str])?;
+        Ok(())
+    }
+
     /// Files with tracked modifications or additions.
     pub fn changed_files(&self, repo: &Path) -> Result<Vec<PathBuf>> {
         let text = self.run_in(repo, &["diff", "--name-only", "HEAD"])?;

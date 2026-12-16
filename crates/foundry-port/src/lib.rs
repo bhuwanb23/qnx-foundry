@@ -36,22 +36,33 @@
 //!
 //! ## Status
 //!
-//! Stages 1–5 are implemented: validation/pre-flight (§5.3), clone
+//! Stages 1–10 are implemented: validation/pre-flight (§5.3), clone
 //! (§5.4), build-system detection (§5.5), toolchain generation
-//! (§5.6), and the streamed initial build (§5.7). Stages 6–12
-//! (§5.8–§5.14) are typed stubs in [`pipeline`] that stop the run
-//! with a clear "not yet implemented" outcome — a stub never looks
-//! like a port. Pre-build source fixes (§5.6.6) are recorded in
-//! [`PortState`] for the Stage 8 patcher; Stage 4 itself edits no
+//! (§5.6), streamed initial build (§5.7), diagnostic extraction
+//! (§5.8), the 37-rule matcher (§5.9), the patcher (§5.10), the
+//! auto-fix loop with convergence (§5.11), and QEMU deployment
+//! (§5.12). Stages 11–12 (§5.13–§5.14) are typed stubs in
+//! [`pipeline`] that stop the run with a clear "not yet
+//! implemented" outcome — a stub never looks like a port.
+//!
+//! The §5.10 patcher is a pure-Rust structure-aware engine behind
+//! the [`patch::FixEngine`] trait (tree-sitter needs a host C
+//! compiler; it can replace the engine later without touching
+//! rules or pipeline). Pre-build source fixes (§5.6.6) are recorded
+//! in [`PortState`] and applied by Stage 8; Stage 4 itself edits no
 //! source files.
 
 pub mod build;
 pub mod clone;
 pub mod convergence;
+pub mod deploy;
 pub mod detect;
+pub mod diagnostics;
+pub mod patch;
 pub mod pipeline;
 pub mod preflight;
 pub mod progress;
+pub mod rules;
 pub mod state;
 pub mod toolchain;
 pub mod validate;

@@ -1,12 +1,15 @@
 //! `foundry port` — port a Linux C/C++ project to QNX 8.0 (Phase 5).
 //!
-//! Stages 1–5 are implemented: validation/pre-flight/workspace
+//! Stages 1–10 are implemented: validation/pre-flight/workspace
 //! (§5.3), clone + porting branch (§5.4), build-system detection
-//! (§5.5), toolchain generation (§5.6), and the streamed initial
-//! build (§5.7) with failure classification. Stages 6–12 are typed
-//! stubs in `foundry-port`; a run that gets through Stage 5 stops
-//! there with exit code 3, so a stub can never look like a
-//! finished port.
+//! (§5.5), toolchain generation (§5.6), the streamed initial
+//! build (§5.7) with failure classification, diagnostic parsing
+//! (§5.8), the 37-rule matcher (§5.9), structure-aware patching
+//! (§5.10), the rebuild/convergence auto-fix loop (§5.11), and
+//! QEMU deployment (§5.12). Stages 11–12 are typed stubs in
+//! `foundry-port`; a run that finishes deployment (or stops at a
+//! deployment gate) ends with exit code 3, so a stub can never
+//! look like a finished port.
 //!
 //! Exit codes: 0 = port complete (later phases), 1 = stage failure
 //! (pre-flight, workspace, clone, toolchain, build), 2 = validation
@@ -131,6 +134,7 @@ pub async fn run(args: &PortArgs, ctx: &Context) -> Result<i32> {
         preflight_override: None,
         toolchain_override: None,
         clone_source_override: None,
+        deployer: None,
     };
     let mut state = PortState::new(options);
     let outcome = pipeline::run_pipeline(&mut state, &services).await;
@@ -155,6 +159,13 @@ pub async fn run(args: &PortArgs, ctx: &Context) -> Result<i32> {
                         "port_branch": state.port_branch,
                         "build_system": state.detection.as_ref().map(|d| d.system().as_str().to_string()),
                         "first_build": state.first_build.as_ref().map(|b| b.as_str()),
+                        "loop_exit": state.loop_exit.as_ref().map(|e| e.as_str()),
+                        "unresolved_count": state.unresolved.len(),
+                        "deployment": state.deployment.as_ref().map(|d| serde_json::json!({
+                            "instance": d.instance,
+                            "remote_dir": d.remote_dir,
+                            "artifacts": d.artifacts,
+                        })),
                         "note": note,
                     })
                 );
