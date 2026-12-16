@@ -1,210 +1,259 @@
-# Phase 7 Audit — `foundry analyze buildfile` Linter (§7.0–§7.1, Tool 7A)
+# Phase 7 Audit — `foundry analyze` (§7.0–§7.5, Tools 7A + 7B)
 
-Date: 16 Dec 2026. Spec: `docs/plan/phase_7.md` (§7.0 at line 22,
-§7.1 at line 91, §7.2 at line 321, §7.3 at line 589).
+Date: 16 Dec 2026. Spec: `docs/plan/phase_7.md` (713 lines).
 Code: `crates/foundry-analyze/` (`abt`, `parser`, `capabilities`,
-`rules`, `engine`, `report`, `output`), CLI in
-`crates/foundry-cli/src/commands/analyze.rs`, fixtures in
-`crates/foundry-analyze/tests/fixtures/`.
+`rules`, `engine`, `report`, `output` for 7A; `slog2`,
+`loganalysis`, `log_output` for 7B), CLI in
+`crates/foundry-cli/src/commands/analyze.rs`, scaffold gate in
+`crates/foundry-cli/src/commands/scaffold.rs`, fixtures in
+`crates/foundry-analyze/tests/fixtures/`, demo artifacts in
+`demo/demo.buildfile` + `demo/demo.log`.
 
-Result: **§7.0 (command interface) and §7.1 (Tool 7A buildfile
-linter) are complete on host evidence and verified against
-hand-built fixtures, per-rule spec samples (all 35 rules), a
-benign modern-image corpus, and manual CLI checks across every
-format/flag/exit code. §7.2 (log analyzer) is declared and wired
-to an explicit not-implemented stub; §7.3 (shared-infra
-unification) is not started.** This host (Windows) has no QNX
-SDP 8.0, no `mkifs`, and no real buildfile corpus, so every
-claim about real-buildfile grammar corners, capabilities-DB
-contents, and `mkifs` acceptance is NOT VERIFIED–real-SDP
-below, with the runbook to verify it (§4). A rule "counts" only
-after firing correctly on a real SDP 8.0 buildfile (crate
-policy) — §7.1.2's 35 rules are encoded and sample-tested, none
-is yet proven against a real image build. §6 maps the
-spec/plan definition-of-done honestly.
+Result: **Phase 7 is complete on host evidence (§7.0–§7.5
+implemented end-to-end) and validated item-by-item against the
+spec's Definition of Done: 7A (35 rules) and 7B (parser,
+histograms, bursts, verdict, components, trend) fire correctly
+on spec-shaped synthetic inputs, both CLIs pass their full
+format/flag/exit-code matrices manually, and performance smoke
+tests measure 103 ms (500-line buildfile, debug) and 0.70 s
+(200k-entry log, debug).** This host (Windows) has no QNX
+SDP 8.0, no `mkifs`, no `traceprinter`, and no real buildfile
+or `.kev` corpus, so claims about real-SDP contents and
+grammar corners remain NOT VERIFIED–real-SDP (§4 runbook).
+Two DoD wordings needed documented interpretations (§5):
+BF-SVC-002's `myapp` example and BF-SEC-001 for
+zero-requirement services. §6 maps every DoD item to evidence.
 
 ## 1. Status by section
 
 | Spec | Status | Evidence |
 |---|---|---|
-| 7.0 Command interface | DONE (host) | `foundry analyze` with no sub-command prints parent help (both tools + examples, exit 0, manually verified). `buildfile` sub-command complete (below). `logs` parses its full §7.0 flag set but dispatches to an explicit "built in Phase 7.2" error, exit 2 (§5). Clap wiring tests assert both sub-commands and every flag id |
-| 7.1.1 Parser + ABT | DONE (host) / NOT VERIFIED–real SDP grammar | `parser.rs` hand-written lexer/parser: `\`-continuations joined to logical lines with physical lines always reported; section headers vs inline attribute blocks distinguished; quote-aware tokenization; tolerant attribute grammar (`key=value`, `+setuid`, `abilities=a,b`, `+abilities=a b`); `NAME=VALUE` assignments; panic-mode recovery (skip to next blank/section/directive, parsing continues — proven by the broken fixture recovering to lint later lines). `%include` grafting relative to the including file (then CWD), nodes keep true source file/line/depth, cycles are parse errors. `%define`/`%ifdef`/`%ifndef`/`%else`/`%endif` evaluated in order with **both branches always parsed**; non-taken-branch nodes stamped `conditional = true`. 7 parser tests + fixture tests |
-| 7.1.2 Capabilities DB | DONE (host) / NOT VERIFIED–real SDP | `capabilities.rs`: built-in entries (io-sock, slogger2, io-blk, io-pkt legacy, pipe/random/mqueue/devc-pty, `devn-*`/`devnp-*`/`deva-*`/`devc-*` patterns) with required/recommended abilities and `logs_at_startup` flags; ~47-name known-abilities vocabulary. `--capabilities-db <toml>` merges `[[services]]` entries over built-ins (invalid TOML → exit 2). §7.1.4 did-you-mean: two-row DP Levenshtein, case-insensitive, suggests iff distance ≤ 2. **DB contents are NOT VERIFIED against a real SDP 8.0 install** (§4) |
-| 7.1.2/7.1.3 Rule database + engine | DONE (host, spec samples) / NOT VERIFIED–real buildfiles | `rules.rs`: all **35 rules** (DEP 10, SEC 6, SVC 8, STR 6, BP 5) at spec severities via a dedicated `LintSeverity` (error/warning/info), services-profile gating (minimal drops SVC-003/004 and downgrades SVC-001 to WARNING). `engine.rs` runs DEP→SEC→SVC→STR→BP and dedups by (rule, file, physical line, node kind, matched text). `every_rule_fires_on_its_spec_sample` asserts all 35 fire on §7.1.2-derived samples; a benign modern-image corpus produces **zero** findings at the standard profile |
-| 7.1.5 Report | DONE (host) | `report.rs` + `output.rs`: the five §7.1.5 sections in terminal/markdown/html/json — summary (verdict INVALID > UNSAFE > WARNINGS > CLEAN), parse errors, findings by category with ±3 context windows and optional fix before/after, capability summary table (✅/🔴/⚪), numbered startup order with SVC-002/SVC-005/STR-006 positions flagged. HTML is a self-contained pulldown-cmark wrap (tables enabled, zero external refs — asserted). JSON carries every §7.1.3 finding field plus verdict/counts/capabilities/startup order |
-| 7.2 Log analyzer (Tool 7B) | STUB (by design) | `analyze logs <path> --window/--burst-threshold/--critical-threshold/--component/--since/--ci` parses per §7.0 and exits 2 with the explicit Phase 7.2 message (manually verified). Implementation is the next pass |
-| 7.3 Shared infra unification | NOT STARTED | migrate/port/analyze still carry parallel output machinery (intentionally — §7.3 is its own pass; see §6 runbook) |
+| 7.0 Command interface | DONE (host) | `foundry analyze` (no sub-command) prints parent help listing both tools + examples, exit 0. `buildfile` and `logs` fully wired with every §7.0 flag (logs gained `--boot-epoch`, named in §7.2.1). Clap wiring tests assert both sub-commands and all flag ids; manual matrix in §3 |
+| 7.1.1 Parser + ABT | DONE (host) / NOT VERIFIED–real SDP grammar | Hand-written lexer/parser: continuations (physical lines reported), `[section]` vs `[attr]` blocks, quote-aware tokenization, tolerant attribute grammar, assignments, panic-mode recovery. `%include` grafts at the include site **inheriting the includer's section + conditional stamp** (fixed this pass: headerless includes previously errored), cycles are parse errors. `%ifdef` evaluation lints both branches, non-taken stamped `conditional`. DoD synthetic (5 sections, 3 includes, 1 ifdef, 3 continuations) parses clean with asserted node counts (7 sections / 3 image entries / 6 invocations); 3-malformed-lines fixture yields exactly 3 parse errors and still lints recovered content |
+| 7.1.2 Capabilities DB | DONE (host) / NOT VERIFIED–real SDP | Built-ins now include all nine DoD services (`slogger2, io-sock, io-blk, pipe, random, mqueue, devc-pty, sshd, pci-server` — sshd=`[io_net]`, pci-server=`[io_priv]` added this pass, **contents NOT VERIFIED**) + driver patterns; `--capabilities-db` TOML merge; Levenshtein did-you-mean ≤2 (DoD case `net_cofig`→`net_config` tested) |
+| 7.1.2/7.1.3 Rules + engine | DONE (host, spec samples) / NOT VERIFIED–real buildfiles | All **35 rules** (DEP 10, SEC 6, SVC 8, STR 6, BP 5), profile gating, DEP→SEC→SVC→STR→BP engine with dedup. `every_rule_fires_on_its_spec_sample`; benign corpus → zero findings; SEC-001 verified per DoD service with declared requirements (deviation for zero-requirement services, §5) |
+| 7.1.5 Buildfile report | DONE (host) | Five sections × terminal/markdown/html/json. HTML now wraps finding-category groups in `<details open>` (DoD gap closed this pass; shared `wrap_h3_details` with 7B). JSON carries §7.3 envelope (`tool_id`, `summary`) additively |
+| 7.2.1 slog2 parser | DONE (host) / NOT VERIFIED–real slog2info/traceprinter | `slog2.rs`: 4-way line classification (entry / continuation / header-metadata / warning), continuations joined, header matcher set documented (banner, `slog2 buffer`, wraparound, `***`, boot-epoch lines), >10% warnings → `session_warning`. **Entry shape wins over header matching** (bug found+fixed via demo.log: an entry whose message says "slog2 buffer" was eaten as metadata). Inputs: text file, directory merge (`.txt`+`.kev`, timestamp-sorted), `.kev` via `traceprinter` subprocess — missing tool → clear error, exit 3 (NOT VERIFIED: no traceprinter/.kev on this host) |
+| 7.2.2 Histograms + timeline | DONE (host) | Global + per-component counts (zero rows included); 20 buckets (10 when span <1000 ms), none + `single_timestamp` when span = 0. DoD cases tested (exact counts; 100 entries/100 s → 20 buckets ×5) |
+| 7.2.3 Burst detection | DONE (host, 1 documented interpretation) | Sliding window (defaults 60 s / 10) per spec, with maximal-extension on detection so a 20-error cluster = exactly 1 burst per DoD (literal step-3 reading would re-report the tail — §5). Dominant pattern: first 40 chars, digits→`<N>`, trailing punctuation stripped |
+| 7.2.4 Health verdict | DONE (host) | Literal decision tree (4 CRITICAL + 4 DEGRADED triggers, `critical_threshold` default 1) + HIGH/MEDIUM/LOW confidence. All six DoD branches unit-tested, plus SHUTDOWN trigger and threshold parameter |
+| 7.2.5 Per-component | DONE (host) | Distribution, rate/min (own-span, zero-guarded), first/last seen, per-component verdict (same algorithm on the subset), top-3 patterns. DoD 3-component case tested |
+| 7.2.6 Rate trend | DONE (host) | 10 buckets, closed-form least squares, ±0.1 direction thresholds, R². Perfect-linear (slope≈1, R²≈1) and constant (STABLE) DoD cases tested. Trend is report-only; verdict escalation is operationalized by §7.2.4's own triggers (§5) |
+| 7.2.7 Log report | DONE (host) | Six sections × 4 formats: session summary (verdict+confidence+triggers), histogram w/ ASCII bars, timeline sparkline (terminal) / intensity table (md/html), burst blocks, per-component table + non-HEALTHY detail blocks, trend + interpretation. HTML self-contained with `<details>` (asserted) |
+| 7.3 Shared infrastructure | DONE (host, bounded — §5) | Shared envelope in both JSONs (`tool_id`, `verdict`, `summary`); shared `verdict_ansi_code` verdict styling in both terminal renderers; shared CLI helpers in `analyze.rs` (`parse_formats` incl. `--ci` forces JSON, `output_conflict`, `emit_formats` routing, `ci_enabled`) used by both sub-commands; only exit-code mapping differs per tool |
+| 7.4 Integrations | DONE (host, scoped per user decision) | **Scaffold gate implemented**: post-generation sweep for `*.buildfile`/`*.ifs` in the generated tree; ERROR findings (or parse failures) fail scaffold with exit 2 and an itemized explanation (files left in place), WARNINGs noted on stderr, clean passes silently. 3 gate unit tests. **Contracts only** for qemu/trace/dashboard (below) — those commands are Phases 8–10 stubs |
+| 7.5 Performance | DONE (host smokes) / NOT VERIFIED–strict release targets | `tests/perf_smoke.rs`: 500-line/10-include buildfile parse+lint **103 ms** debug; 200k-entry (~10 MB) log parse+analyze **698 ms** debug. Both already inside the spec's release targets (<100 ms is marginal in debug only). Release-mode strict timings NOT VERIFIED |
 
-Implementation notes worth recording:
-
-- **Merged executable nodes.** Real buildfiles declare
-  abilities/perms on the `[image]` FileEntry line while
-  `+script` merely starts the binary. SEC/BP-001 therefore
-  evaluate a merged view (`ExecNode` in `rules.rs`): a FileEntry
-  and a same-basename script invocation combine into one node,
-  so `[abilities=…]` on the image line satisfies the started
-  service. The capability table (§7.1.5 §4) covers **started**
-  (+script) executables, per spec wording.
-- **SEC mutual exclusion.** SEC-001 (per missing ability) and
-  SEC-002 (known service, zero declarations) never double-fire
-  on one node, and SEC-003 is gated to executables with **no**
-  DB entry — otherwise one missing declaration produced up to
-  three findings for one root cause.
-- **`waitfor` is not a program.** BP-001/SEC skip `waitfor`
-  pseudo-invocations; STR-006 treats a following `waitfor` as
-  the synchronization point.
+**§7.4 contracts for future phases** (defined now, implemented
+when those phases land): `.foundry-build-manifest` JSON =
+`{"buildfile": "<path>", "image": "<path>", "timestamp": "<ISO8601>"}`
+written by the Phase 8 build step; `foundry qemu boot` optionally
+lints the manifest's buildfile and warns on ERRORs (proceed
+anyway). Library entry `foundry_analyze::analyze_logs(path, opts,
+boot_epoch) -> Result<LogReport, String>` (plus
+`slog2::load_session` / `loganalysis::analyze` /
+`log_output::analyze_session`) is the single analysis path
+Phase 9 `trace` must call after collecting logs via SCP, and
+Phase 10 dashboard cells read each tool's JSON `verdict`
+(buildfile per-build, logs polled ~30 s).
 
 ## 2. CLI surface and exit codes
 
-- `foundry analyze buildfile <path>` lints one buildfile (any
-  extension). `--format terminal|markdown|html|json`
-  (repeatable; default terminal, JSON under global `--json`).
-  Routing mirrors migrate: terminal → stdout (or `--output`
-  when sole format); file formats → `--output` when given,
-  else stdout when sole format, else `buildfile-report.{json,md,html}`
-  in cwd with a stderr note. `--output` with multiple file
-  formats is a bad-argument error (exit 2).
-- `--severity error|warning|info|all` (default `all`) and
-  repeatable `--rule <BF-id>` (validated against the 35 ids)
-  filter the **finding set** before reporting; parse errors
-  are always shown, and counts/verdict (hence `--ci` gating)
-  reflect the filtered set. `--fix-hints` adds the
-  before/after from each finding's `fix_snippet`.
-- `--capabilities-db <path>` merges a TOML override over the
-  built-in DB (invalid TOML or unreadable file → exit 2 with a
-  clear message). `--services-profile minimal|standard|full`
-  (default standard; invalid → exit 2). Global `--arch` feeds
-  BF-STR-004; `QNX_TARGET` env feeds BF-STR-003 (inert when
-  unset).
-- Exit codes: **0** interactively on a rendered report;
-  **2** on unreadable buildfile, unknown
-  `--format`/`--severity`/`--rule`/`--services-profile`,
-  invalid capabilities DB, or `--output` with multiple file
-  formats. **With `--ci`** (§7.0): output is **forced to
-  JSON** regardless of `--format`; 0 = no ERROR findings,
-  1 = ERROR findings present, 2 = parser failure (any parse
-  error, or unreadable file). Manually verified matrix on the
-  fixtures: bad → 1, good → 0, broken → 2, missing → 2.
-- GitHub annotations: whenever the `CI` environment variable
-  is set and non-empty, `::error` lines (ERROR findings and
-  parse errors) and `::warning` lines (WARNING findings) go
-  to stderr in `file=…,line=…` form (manually verified).
-  INFO findings are not annotated.
-- `foundry analyze logs <path> …` exits 2 with "not
-  implemented yet; it is built in Phase 7.2".
+- `foundry analyze buildfile <path>`: `--format` (repeatable),
+  `--output`, `--severity error|warning|info|all`, `--rule`
+  (repeatable, validated), `--ci` (forces JSON), `--fix-hints`,
+  `--capabilities-db`, `--services-profile minimal|standard|full`.
+  Routing: terminal→stdout (or `--output` when sole); file
+  formats→`--output` / stdout-when-sole /
+  `buildfile-report.{json,md,html}`. Exit: interactive 0 on
+  render, 2 on unreadable/bad-args/invalid-TOML; `--ci`:
+  0 no ERROR, 1 ERROR present, 2 parser failure. `CI` env ⇒
+  `::error`/`::warning` per finding (INFO excluded).
+- `foundry analyze logs <path>`: `--format`, `--output`,
+  `--window <seconds>` (60), `--burst-threshold` (10),
+  `--critical-threshold` (1), `--component` (repeatable),
+  `--since <ISO8601>`, `--boot-epoch <ISO8601|unix-ms>`, `--ci`
+  (forces JSON). Routing identical, defaults
+  `log-report.{json,md,html}`. Exit: interactive 0 on render;
+  **3 on parse failure** (unreadable input, `.kev` without
+  traceprinter, zero entries — also after filters) in both
+  modes; **2** on bad numeric/time flags or `--output`
+  conflict or `--since` without a known boot epoch; `--ci`:
+  **0 HEALTHY / 1 DEGRADED / 2 CRITICAL / 3 parse failure**.
+  `CI` env ⇒ `::error` verdict+burst lines (CRITICAL),
+  `::warning` (DEGRADED), nothing for HEALTHY.
 
 ## 3. What the tests do and do not prove
 
-Workspace totals after this pass: **489 passed, 1 ignored**
-(Phase 6 ended at 451+1; +38 net new, all in
-foundry-analyze/foundry-cli). Clippy is clean on
-`foundry-analyze`, `foundry-cli`, `foundry-core` (one
-justified `#[allow(clippy::too_many_arguments)]` on the
-finding constructor).
+Workspace: **518 passed + 1 ignored** (was 489+1 after §7.1;
++29 net new). Clippy clean on foundry-analyze/-cli/-core
+(two justified `too_many_arguments` allows). Known flake,
+unchanged from §7.1 audit: migrate's threaded watch test
+fails intermittently under full parallel load, passes
+isolated (2.5 s, verified again this pass).
 
-- foundry-analyze unit tests (27): parser grammar/recovery/
-  includes/conditionals (7), ABT basics (2), capabilities DB +
-  TOML merge + Levenshtein (5), verdict precedence + capability
-  rows + ordering flags (3), every-rule-fires table (35 rules,
-  incl. STR-003/004/005 environment-driven samples) + benign
-  corpus + profile gating + SEC-001 fix snippet (5), renderer
-  shapes for all four formats incl. ANSI gating and HTML
-  self-containment (4).
-- foundry-analyze integration tests (10, `tests/buildfile_lint.rs`):
-  the four fixture families end-to-end — bad (UNSAFE + 12 named
-  rules), good (CLEAN, zero findings, capability rows OK/⚪ as
-  designed), broken (INVALID, ≥2 parse errors, still lints
-  recovered content), includes (3-file chain with true source
-  files; cyclic pair is a parse error, not a hang; 7-deep chain
-  trips BF-STR-005), conditional (non-taken branch stamped and
-  rendered with the qualifier), startup-order highlighting,
-  `--rule` filtering semantics, minimal-profile downgrade.
-- foundry-cli tests (7): analyze exposes buildfile+logs with
-  all §7.0 flag ids; no-subcommand parses to the parent-help
-  path; the Phase 7 stub test retargeted to `analyze logs` /
-  Phase 7.2.
-- Manual CLI checks (16 Dec 2026, via `cargo run`): parent
-  help (exit 0); bad fixture terminal report (all five
-  sections eyeballed); good fixture CLEAN; includes fixture
-  chain line; `--ci` exit matrix 0/1/2/2 including
-  `--format terminal` being overridden to JSON;
-  `--format json --output` file contents; markdown+html
-  multi-format default filenames; `--rule BF-SEC-001`;
-  `--severity error`; `--services-profile minimal` (SVC-001
-  WARNING 🟡); `--capabilities-db` sample TOML removing
-  SEC-001 (io-sock override) and invalid TOML → exit 2;
-  unknown `--rule`/`--format`/`--services-profile` → exit 2;
-  `CI=true` annotations; `analyze logs` → §7.2 message, exit 2.
-- **Known flake:** `foundry-migrate`'s threaded watch test
-  (`watch_reports_resolved_finding_after_edit`) failed once
-  under full-workspace parallel load and passes reliably in
-  isolation (2.5 s). Unrelated to this pass (foundry-migrate
-  untouched); recorded here so the next full-suite run isn't
-  misread as a regression.
-- What tests do **not** prove: that any rule fires (or stays
-  silent) correctly on a real SDP 8.0 buildfile; DB contents
-  against a real install; `mkifs` accepting our fix snippets;
-  HTML rendering in a real browser/GHA runner; parser behavior
-  on grammar corners SDP buildfiles actually use (§4).
+- foundry-analyze unit (52): parser incl. both DoD tests (7+
+  2 new), capabilities incl. nine-entries + DoD did-you-mean,
+  rules/engine incl. every-rule table, benign corpus, profile
+  gating, SEC-001-per-service; slog2 parser (8, incl.
+  header/entry precedence regression); loganalysis (10, all
+  DoD branches); log_output (3: six sections, details/JSON,
+  wrap helper); report/engine leftovers from §7.1.
+- Integration (10 buildfile fixtures) + perf smokes (2):
+  buildfile 103 ms / 441 entries asserted; logs 200k entries.
+- foundry-cli (10): analyze wiring (both sub-commands, all
+  flag ids incl. `boot_epoch`, parse shapes), migrate wiring,
+  scaffold gate (3: no-buildfile pass, ERROR fail, WARNING-only
+  pass).
+- Manual CLI matrix (16 Dec 2026): demo.buildfile → UNSAFE
+  (8E/5W/8I, ≥3 categories); demo.log → CRITICAL + 1 burst +
+  populated histogram; logs `--ci` 0 (healthy via
+  `--component random`) / 1 (degraded smoke log) / 2 (demo) /
+  3 (garbage, missing, `.kev` w/o traceprinter with clear
+  message); `--burst-threshold 30` removes the demo burst;
+  `--since` w/o epoch → 2, with `--boot-epoch` filters
+  correctly; bad `--window` → 2; `CI=true` annotation lines;
+  multi-format `log-report.{json,html}` defaults; buildfile
+  `--ci` regression after routing refactor (1/0).
+- Not proven: any behavior against real SDP buildfiles,
+  a real `slog2info` capture (header-line shapes may differ),
+  a real `.kev`/`traceprinter`, `mkifs` acceptance, release
+  timings, HTML in a real browser/GHA runner, scaffold gate
+  against a template that actually emits a buildfile
+  (none today — dormant hook, unit-tested seam).
 
 ## 4. Real-SDP runbook (NOT VERIFIED lines)
 
-Every line below is **NOT VERIFIED** until run against a host
-with QNX SDP 8.0 installed. Runbook for the verification pass:
-
-1. **Capabilities DB contents.** Compare `CapabilitiesDb::builtin()`
-   against the SDP 8.0 install: io-sock's required abilities
-   (`net_config`/`net_control`/`io_net`), slogger2's
-   `slog2_write`, io-blk's `diskaccess`, driver-pattern
-   requirements, and the ~47-name known-abilities vocabulary
-   (BF-SEC-005 false-positives hinge on this list being
-   complete). Fix via `--capabilities-db` TOML in the field;
-   fix built-ins in code once measured.
-2. **BF-STR-003 (`${QNX_TARGET}` resolution).** Confirm
-   `QNX_TARGET` points at the target sysroot the way the rule
-   assumes (prefix-strip + existence check), and that SDP 8.0
-   images actually spell host paths this way.
-3. **BF-STR-002 host paths.** Real buildfiles mix absolute SDP
-   paths, `${VAR}` expansions beyond QNX_TARGET, and relative
-   paths; confirm the skip/relative-resolution rules don't
-   false-fire on a production image buildfile.
-4. **Heuristic rules.** BF-SVC-006 (mqueue-user name patterns),
-   BF-STR-006 (dependent-service heuristic), BF-SEC-006
-   (`io_priv` legitimacy substrings), BF-BP-005 (unused `.so`)
-   are documented heuristics — measure precision on 2–3 real
-   buildfiles and tune.
-5. **Parser grammar corners.** `+module` sections, user-defined
-   sections, quoted attribute values, `$(VAR)` vs `${VAR}`
-   spellings inside entries, assignments referencing earlier
-   assignments, `[+script]` variants SDP actually emits.
-   Feed the linter real `.buildfile` files and diff parse
-   errors.
-6. **mkifs acceptance.** Apply SEC-001/SEC-002 fix snippets to
-   a real image and run `mkifs`; confirm the `[+abilities=…]`
-   blocks parse and take effect.
-7. **Profile mapping.** The minimal/standard/full gating
-   (SVC-001 severity, SVC-003/004 presence) is our mapping of
-   the spec's profile language — confirm against SDP 8.0
-   reference images (`mkifs` defaults) at each tier.
+1. **7A DB contents**: verify every built-in entry + the
+   known-abilities vocabulary against an SDP 8.0 install —
+   especially this pass's guesses `sshd=[io_net]`,
+   `pci-server=[io_priv]`. Measure BF-SEC-001/002 precision
+   on 2–3 production image buildfiles.
+2. **7A grammar corners**: `+module` variants, user sections,
+   `$(VAR)` spellings, nested quoting, assignments referencing
+   assignments — diff parse errors on real files. SAVED:
+   include-without-header now inherits section (textual
+   grafting) — confirm against `mkifs` semantics.
+3. **7B header lines**: capture real `slog2info` output (and
+   `traceprinter` output for a real `.kev`) and check our
+   header matcher set (banner/`slog2 buffer`/wraparound/`***`/
+   boot-epoch) against lines actually emitted; adjust
+   matchers before trusting `session_warning` rates.
+4. **7B `.kev`**: run `traceprinter` on a real capture; verify
+   subprocess invocation/flags keep stdout parseable as
+   slog2info text (its output dialect may prepend its own
+   header lines — see item 3).
+5. **Verdict calibration**: trigger thresholds (3× escalation,
+   >50% dominant component, ≥5 erroring components) against
+   field logs with known-good/known-bad outcomes.
+6. **`mkifs` acceptance** of SEC fix snippets; profile-tier
+   mapping (minimal/standard/full) against SDP reference
+   images; scaffold gate end-to-end once a template emits a
+   buildfile.
 
 ## 5. Deviations and decisions
 
-- **`logs` stub exits 2, not via `bail!`.** The plan asked for
-  "exit 2 via the existing `stub()` wording pattern". `stub()`
-  bails (anyhow error → process exit 1), so the logs dispatch
-  prints the same wording to stderr and returns `Ok(2)`
-  instead. The shared `stub()` helper remains for
-  qemu/trace/dashboard; its test now covers `analyze logs` /
-  Phase 7.2.
-- **`--ci` forces JSON even when `--format` is given.**
-  Formats are still validated first (unknown `--format` is
-  exit 2 even under `--ci`), then replaced by `[Json]`.
-- **INFO-only reports verdict CLEAN.** §7.1.5's ladder
-  (INVALID > UNSAFE > WARNINGS > CLEAN) has no INFO tier;
-  advisories are listed but don't taint the verdict.
-- **Capability table covers started executables only**
-  (§7.1.5 §4: "every +script executable"). Image entries that
-  are never started are still SEC-checked but get no row;
-  `ksh` correctly shows ⚪ (not in the DB) on the good fixture.
-- **Hand-written parser, p
-...[truncated 1107 chars]
+- **Burst extension** (§7.2.3 steps 3–5 vs DoD): literal
+  step-3 detection + step-5 "advance past burst_end+1" would
+  report a 20-error/30 s cluster as **2** bursts, contradicting
+  the DoD's "exactly 1". On detection we extend to the maximal
+  run within the window of the burst start, then resume after
+  it — matching step 5's stated intent ("past the entire
+  detected burst window") and the DoD. Peak rate is over the
+  burst's own span (1 s floor for instant bursts).
+- **Dominant pattern length**: implemented per §7.2.3 (first
+  40 chars → normalize). The DoD example string
+  (`"connection refused: failed to connect to <N>:<N>"`) is
+  longer than 40 chars, so it cannot be the literal output on
+  its own example messages; our DoD-shaped test uses messages
+  whose pattern fits the prefix and asserts exact output.
+- **Confidence precedence**: the spec's tier predicates
+  overlap (e.g. 30 entries/3 s matches both MEDIUM and LOW).
+  Implemented HIGH → MEDIUM → LOW cascade (MEDIUM requires
+  warnings <5%; ≥10% warnings always LOW unless HIGH's
+  zero-warning condition holds — it can't, by construction).
+- **Escalation zero-guard**: the last-10% vs first-10% >3×
+  trigger requires a non-empty first window (a single stray
+  late ERROR must stay DEGRADED per DoD, not divide-by-zero
+  into CRITICAL). "ERROR" in triggers counts ERROR+CRITICAL
+  unless a bullet is CRITICAL-specific.
+- **Trend ∉ verdict**: §7.2.6 says INCREASING trend
+  "contributes to the DEGRADED→CRITICAL escalation check";
+  §7.2.4's 3×/first-3-buckets triggers already operationalize
+  escalation, so the verdict implements §7.2.4 literally and
+  the regression is reported (§7.2.7 §6) only.
+- **Header vs entry precedence** (bug found via demo.log):
+  entry-shape parsing runs before header matching, so entries
+  mentioning "slog2 buffer"/"boot" in their message survive.
+- **Include grafting inherits context** (fixed this pass):
+  included files now start in the includer's section with its
+  conditional stamp; headers inside switch context textually.
+- **BF-SVC-002 `myapp` DoD case**: our rule triggers on DB
+  `logs_at_startup` services preceding slogger2; a generic
+  `myapp` won't fire it. Kept the precise trigger (test uses
+  `io-sock`); broadening to "anything before slogger2" would
+  false-fire on legitimate early services.
+- **BF-SEC-001 nine-services DoD**: pipe/random/mqueue/
+  devc-pty correctly declare **zero** required abilities, so
+  SEC-001 cannot fire for them; inventing requirements would
+  break the benign corpus and real images. Verified instead:
+  entries exist (capabilities test) and SEC-001 fires for the
+  five services with requirements (engine test).
+- **sshd/pci-server requirements are guesses** (`io_net` /
+  `io_priv`), flagged NOT VERIFIED; correct via
+  `--capabilities-db` in the field, fix built-ins once measured.
+- **§7.3 bounded unification**: shared envelope + verdict
+  styling + CLI helpers; per-tool section renderers remain
+  (one mega-renderer would rewrite tested 7A output for no
+  behavioral gain). §7.3's "same renderer without
+  modification" is thus realized at the envelope/helper level.
+- **Logs parse failure = exit 3 in both modes** (interactive
+  included); `--since` without boot epoch = exit 2 (bad
+  argument, not parse failure). Scaffold gate failure = exit 2
+  with files left in place (scaffold's other errors bail→1;
+  the gate follows analyze's code conventions deliberately).
+- Carried from §7.1 audit: logs-stub exit-2-via-print (now
+  moot), `--ci` forces JSON, INFO-only = CLEAN (7A),
+  capability table = started executables, hand-written
+  parsers (no tree-sitter — no C compiler on host).
+
+## 6. Definition of Done — item-by-item mapping
+
+| DoD item | Status | Evidence |
+|---|---|---|
+| Buildfile parser synthetic (5 sections, 3 includes, ifdef, 3 continuations, node counts, grafted lines) | DONE (host) | `dod_synthetic_full_structure` test |
+| Parser recovery (3 malformed → 3 errors, continues) | DONE (host) | `dod_three_malformed_lines_recover` test |
+| All rule categories ≥ minima (DEP≥7 SEC≥5 SVC≥6 STR≥5 BP≥4) | DONE | 10/6/8/6/5 = 35 rules, every-rule-fires test |
+| Capabilities DB nine services + SEC-001 detection | DONE w/ deviation (§5) | `dod_nine_service_entries_present`; `sec001_detects_missing_ability_for_dod_services` |
+| Did-you-mean (`net_cofig`, distant→none) | DONE (host) | capabilities tests |
+| Service ordering (SVC-002/SVC-005) | DONE w/ deviation (§5) | SVC-005 exact; SVC-002 via io-sock (myapp case deviated) |
+| Buildfile report 4 formats + terminal cap-table/startup + HTML details | DONE (host) | output tests incl. `<details open>`; manual runs |
+| Buildfile CI 0/1/2 | DONE (host) | manual matrix (good/bad/broken/missing) |
+| slog2 parser (8 severities, continuations, headers, 2 malformed) | DONE (host) | slog2 tests (ours: 2-malformed continues; header matcher set documented) |
+| Histogram exact incl. zero rows | DONE (host) | `histogram_exact_including_zero_rows` |
+| Timeline 100 entries/100 s → 20×5 | DONE (host) | `timeline_100_entries_over_100s` |
+| Burst: 20-in-30 s cluster → exactly 1, first/dominant correct | DONE (host, §5 extension) | `burst_detection_exactly_one_for_cluster` |
+| Dominant pattern extraction | DONE (host, §5 note) | `dominant_pattern_dod_shape` |
+| Verdict all branches | DONE (host) | `verdict_all_dod_branches` (6 cases) + threshold test |
+| Rate trend slope≈1/R²≈1; constant STABLE | DONE (host) | `rate_trend_perfect_linear_and_constant` |
+| Per-component (INFO-only HEALTHY, others DEGRADED, top patterns) | DONE (host) | `per_component_dod_case` |
+| Log report 4 formats, ASCII histogram/timeline/bursts, HTML collapsible | DONE (host) | log_output tests + manual demo.log run |
+| Log CI 0/1/2/3 | DONE (host) | manual matrix (healthy/degraded/demo/garbage/missing/.kev) |
+| Trace integration calls analyze logs | CONTRACT ONLY (Phase 9 stub) | `foundry_analyze::analyze_logs` library API; §1 contract |
+| Performance (<100 ms buildfile; <5 s/10 MB log) | DONE (host smokes) / release NOT VERIFIED | 103 ms + 698 ms **debug** measured (§3) |
+| Demo-ready artifacts | DONE (host) | demo.buildfile UNSAFE 8E/5W; demo.log CRITICAL+burst; both <1 s manual timing |
+
+**Logs JSON schema** (for downstream consumers): top-level
+`tool_id`, `schema_version`, `verdict{level,confidence,triggers}`,
+`summary{source,entries,components,time_span_ms,parse_warnings,
+session_warning,single_timestamp}`, `session{source_path,
+entry_count,parse_warnings,time_span_ms,components_seen,
+boot_epoch}`, `histogram[8]{severity,count,pct}`,
+`per_component_histogram{name:{SEVERITY:count}}`,
+`timeline{single_timestamp,bucket_width_ms,buckets[{start_ms,
+total,errors}]}`, `bursts[{start_ms,end_ms,count,
+peak_rate_per_sec,components,first_message,dominant_pattern,
+dominant_count}]`, `components[{name,entries,distribution,
+error_rate_per_minute,first_seen_ms,last_seen_ms,verdict,
+top_patterns[{pattern,count}]}]`, `trend{slope,intercept,
+r_squared,direction}`.

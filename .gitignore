@@ -36,3 +36,5 @@ Desktop.ini
 *.lic
 qnx-license/
 brag-output/
+
+*.log
