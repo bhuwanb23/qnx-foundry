@@ -55,6 +55,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "internal/fd_io.h"
 #include "internal/fd_table.h"
 #include "qnxcompat/eventfd.h"
 
@@ -101,20 +102,6 @@ static int ensure_real_rw(void)
 		return -1;
 	}
 	return 0;
-}
-
-/* ---------- state lookup ---------- */
-
-static struct eventfd_state *eventfd_state_of(int fd)
-{
-	enum qnxcompat_fd_kind kind;
-	void *state;
-
-	if (qnxcompat_fd_table_get(fd, &kind, &state, NULL) != 0)
-		return NULL;
-	if (kind != QNXCOMPAT_FD_EVENTFD)
-		return NULL;
-	return (struct eventfd_state *)state;
 }
 
 /* ---------- pipe token helpers ---------- */
@@ -288,19 +275,13 @@ fail:
 	return -1;
 }
 
-/* ---------- read() interposer ---------- */
+/* ---------- eventfd read handler (called by read interposer) ---------- */
 
-__attribute__((weak)) ssize_t read(int fd, void *buf, size_t count)
+ssize_t qnxcompat_eventfd_read(void *state, int fd, void *buf, size_t count)
 {
-	struct eventfd_state *st;
+	struct eventfd_state *st = (struct eventfd_state *)state;
 	uint64_t result;
 
-	st = eventfd_state_of(fd);
-	if (!st) {
-		if (ensure_real_rw() < 0)
-			return -1;
-		return real_read_fn(fd, buf, count);
-	}
 	if (count < sizeof(uint64_t)) {
 		errno = EINVAL;
 		return -1;
@@ -367,20 +348,16 @@ __attribute__((weak)) ssize_t read(int fd, void *buf, size_t count)
 	return (ssize_t)sizeof(result);
 }
 
-/* ---------- write() interposer ---------- */
+/* ---------- eventfd write handler (called by write interposer) ---------- */
 
-__attribute__((weak)) ssize_t write(int fd, const void *buf, size_t count)
+ssize_t qnxcompat_eventfd_write(void *state, int fd, const void *buf,
+				size_t count)
 {
-	struct eventfd_state *st;
+	struct eventfd_state *st = (struct eventfd_state *)state;
 	uint64_t v;
 	int was_zero;
 
-	st = eventfd_state_of(fd);
-	if (!st) {
-		if (ensure_real_rw() < 0)
-			return -1;
-		return real_write_fn(fd, buf, count);
-	}
+	(void)fd;
 	if (count != sizeof(uint64_t)) {
 		errno = EINVAL;
 		return -1;
@@ -439,4 +416,43 @@ __attribute__((weak)) ssize_t write(int fd, const void *buf, size_t count)
 	}
 	pthread_mutex_unlock(&st->mutex);
 	return (ssize_t)sizeof(v);
+}
+
+/* ---------- weak read()/write() interposers ----------
+ * Dispatch on the FD-table kind: eventfd and timerfd handlers for
+ * their registered descriptors, real libc calls for all others. */
+
+__attribute__((weak)) ssize_t read(int fd, void *buf, size_t count)
+{
+	enum qnxcompat_fd_kind kind;
+	void *state;
+
+	if (qnxcompat_fd_table_get(fd, &kind, &state, NULL) == 0) {
+		if (kind == QNXCOMPAT_FD_EVENTFD)
+			return qnxcompat_eventfd_read(state, fd, buf, count);
+		if (kind == QNXCOMPAT_FD_TIMERFD)
+			return qnxcompat_timerfd_read(state, fd, buf, count);
+	}
+	if (ensure_real_rw() < 0)
+		return -1;
+	return real_read_fn(fd, buf, count);
+}
+
+__attribute__((weak)) ssize_t write(int fd, const void *buf, size_t count)
+{
+	enum qnxcompat_fd_kind kind;
+	void *state;
+
+	if (qnxcompat_fd_table_get(fd, &kind, &state, NULL) == 0) {
+		if (kind == QNXCOMPAT_FD_EVENTFD)
+			return qnxcompat_eventfd_write(state, fd, buf, count);
+		if (kind == QNXCOMPAT_FD_TIMERFD) {
+			/* Linux: write() on a timerfd fails with EINVAL. */
+			errno = EINVAL;
+			return -1;
+		}
+	}
+	if (ensure_real_rw() < 0)
+		return -1;
+	return real_write_fn(fd, buf, count);
 }

@@ -3,9 +3,11 @@
  *
  * On non-QNX hosts: transparent passthrough to native
  * <sys/timerfd.h>. On QNX: Linux-identical constants/declarations.
- * STATUS: declarations only in this step. The pulse-thread design
- * (timer_create + ChannelCreate + pipe read end as the user fd)
- * lands in the timerfd sub-phase. Link fails until then.
+ * STATUS: implemented in src/timerfd.c (section 4.6). QNX pulses
+ * from timer_create() on a private channel wake a dedicated thread,
+ * which queues readiness in a pipe; the user fd is the pipe read
+ * end. read() returns the expiration count as 8 bytes. close()
+ * frees the timer, channel, thread and pipe via the FD table.
  *
  * Fidelity (section 4.2.2): CLOCK_REALTIME and CLOCK_MONOTONIC
  * must work; relative and absolute time (TFD_TIMER_ABSTIME) must

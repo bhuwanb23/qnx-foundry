@@ -4,8 +4,8 @@
  * libqnxcompat is a source-level compatibility library (Phase 4,
  * section 4.1). A Linux project is recompiled with qcc for QNX and
  * links this library, so calls like getrandom(), accept4(),
- * memfd_create(), epoll, eventfd and - in a later sub-phase -
- * timerfd resolve without rewriting every call site. It is NOT a Linux
+ * memfd_create(), epoll, eventfd and timerfd resolve without
+ * rewriting every call site. It is NOT a Linux
  * binary compatibility layer: Linux binaries do not run on QNX.
  *
  * Design principles (section 4.1.4): behavioural fidelity first,

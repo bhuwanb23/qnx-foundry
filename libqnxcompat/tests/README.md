@@ -18,6 +18,9 @@ Phase 4 base tests present:
 - `test_eventfd.c` — eventfd counter/semaphore modes, EFD_NONBLOCK,
   overflow EAGAIN, poll, epoll readability, blocking read
   (section 4.5)
+- `test_timerfd.c` — timerfd clocks/flags, one-shot, repeating
+  count, disarm reset, ABSTIME past, gettime, EINVAL/EBADF/EFAULT,
+  poll, epoll readability, two independent fds (section 4.6)
 
 `make test` in the library Makefile builds these for x86_64;
 run the binaries on a QNX 8.0 target (QEMU or hardware).
