@@ -4,9 +4,9 @@
  * libqnxcompat is a source-level compatibility library (Phase 4,
  * section 4.1). A Linux project is recompiled with qcc for QNX and
  * links this library, so calls like getrandom(), accept4(),
- * memfd_create(), epoll, eventfd and timerfd resolve without
- * rewriting every call site. It is NOT a Linux
- * binary compatibility layer: Linux binaries do not run on QNX.
+ * memfd_create(), epoll, eventfd, timerfd and sched affinity resolve
+ * without rewriting every call site. It is NOT a Linux binary
+ * compatibility layer: Linux binaries do not run on QNX.
  *
  * Design principles (section 4.1.4): behavioural fidelity first,
  * no silent failures (errno + error return), thread-safe APIs,
@@ -24,9 +24,13 @@
  * libraries (-lepoll, -leventfd), not in libc; sched affinity uses
  * the 64-bit ThreadCtl runmask, not the plan's 32-bit form.
  *
- * Include this header alone, or include <qnxcompat/misc.h> /
- * <qnxcompat/memfd.h> etc. directly. On non-QNX hosts each module
- * header is a transparent passthrough to the native Linux header.
+ * Include this header alone for every emulated API, or include one
+ * module header (<qnxcompat/epoll.h>, <qnxcompat/eventfd.h>,
+ * <qnxcompat/timerfd.h>, <qnxcompat/memfd.h>, <qnxcompat/misc.h>,
+ * <qnxcompat/sched.h>) for fine-grained control. On non-QNX hosts
+ * each module header is a transparent passthrough to the native
+ * Linux header. Every header defines only the emulated APIs and
+ * uses include guards; all declarations have inline documentation.
  */
 #ifndef QNXCOMPAT_H
 #define QNXCOMPAT_H
@@ -42,7 +46,12 @@
 extern "C" {
 #endif
 
-/* Library version string, defined in src/qnxcompat.c. */
+/*
+ * qnxcompat_version - return the library version string.
+ * Returns a static, read-only string such as "0.2.0-phase4-headers";
+ * never returns NULL and sets no errno.
+ * Example: printf("libqnxcompat %s\n", qnxcompat_version());
+ */
 const char *qnxcompat_version(void);
 
 #ifdef __cplusplus

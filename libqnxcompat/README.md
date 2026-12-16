@@ -22,7 +22,15 @@ Headers live in `include/qnxcompat/`: one master header plus one
 per module (`epoll.h`, `eventfd.h`, `timerfd.h`, `memfd.h`,
 `misc.h`, `sched.h`). On non-QNX hosts each module header passes
 through to the native Linux header, so the same source builds on
-both platforms (section 4.10).
+both platforms (section 4.10). Header contract (section 4.10):
+include guards on every header; each header is self-contained;
+identifiers load only the emulated APIs; Linux numeric constants
+and types match (`eventfd_t` is `uint64_t`, `cpu_set_t` is 128
+bytes / 1024 bits, `struct epoll_event` is packed on x86_64 and
+naturally aligned on aarch64le like Linux); every declared function
+has an inline comment with parameters, return/errno, differences and
+an example. `memfd.h` keeps its own Linux-compatible constants
+instead of including `<sys/mman.h>`, to avoid unrelated declarations.
 
 Design principles (section 4.1.4): behavioural fidelity first, no
 silent failures (bad input returns an error with `errno` set),
@@ -46,7 +54,7 @@ facts below (64-bit runmask, native `pipe2`).
 | `memfd_create` | implemented | `MFD_ALLOW_SEALING` accepted, not enforced (section 4.7.6); `MFD_HUGETLB` rejected `EINVAL` |
 | FD table + `close()` | implemented (weak interposer) | app with its own `close()` must call `libqnxcompat_close_internal()` |
 | `epoll` | implemented (snapshot + `poll()` base) | level, `EPOLLET` (best effort) and `EPOLLONESHOT` must work (section 4.2.2); `EPOLLEXCLUSIVE` and epoll-fd nesting return `EINVAL`; ET mode can lose one edge (section 4.4.5) |
-| `eventfd` | implemented (pipe-backed counter, read/write interposers) | counter and semaphore modes; overflow blocks or returns `EAGAIN`, it does not wrap (max `UINT64_MAX - 1`); empty buffer under 8 bytes gives `EINVAL` |
+| `eventfd` | implemented (pipe-backed counter, read/write interposers, `eventfd_read`/`eventfd_write` helpers) | counter and semaphore modes; write of 0 or `UINT64_MAX` gives `EINVAL`; overflow blocks or returns `EAGAIN`, it does not wrap (max `UINT64_MAX - 1`); empty buffer under 8 bytes gives `EINVAL` |
 | `timerfd` | implemented (QNX pulse thread + pipe readiness token) | `CLOCK_REALTIME` + `CLOCK_MONOTONIC`, relative + `TFD_TIMER_ABSTIME`, expiration count, readable in `select`/`poll`/`epoll`; `TFD_TIMER_CANCEL_ON_SET` returns `EINVAL`; `write()` returns `EINVAL` |
 | `sched_setaffinity` / `sched_getaffinity` | implemented (`ThreadCtl` 64-bit runmask) | `pid==0`/`getpid()` only (other pids return `EPERM`); `pid==getpid()` changes the calling thread; a bit above 63, a bit above the CPU count or an empty mask returns `EINVAL`; the mask must match a QNX cluster (all CPUs or one CPU by default) |
 

@@ -57,6 +57,10 @@ int main(void)
 
 	printf("TAP version 13\n");
 
+	check(sizeof(eventfd_t) == 8 && EFD_NONBLOCK == 0004000 &&
+	      EFD_CLOEXEC == 02000000 && EFD_SEMAPHORE == 1,
+	      "eventfd_t and flags match Linux values");
+
 	/* --- validation at creation --- */
 	errno = 0;
 	check(eventfd(0, 0x40000) == -1 && errno == EINVAL,
@@ -184,6 +188,33 @@ int main(void)
 		check(poll(&pfd, 1, 0) == 0,
 		      "semaphore not readable at zero");
 		close(fd);
+	}
+
+	/* --- eventfd_read / eventfd_write helpers and UINT64_MAX --- */
+	{
+		int fd = eventfd(0, EFD_NONBLOCK);
+		eventfd_t v = 0;
+
+		check(fd >= 0, "eventfd for helper test succeeds");
+		if (fd >= 0) {
+			check(eventfd_write(fd, 42) == 0,
+			      "eventfd_write succeeds");
+			check(eventfd_read(fd, &v) == 0 && v == 42,
+			      "eventfd_read returns the written value");
+			{
+				uint64_t mx = UINT64_MAX;
+
+				errno = 0;
+				check(write(fd, &mx, sizeof(mx)) == -1 &&
+				      errno == EINVAL,
+				      "raw write UINT64_MAX gives EINVAL");
+			}
+			errno = 0;
+			check(eventfd_write(fd, UINT64_MAX) == -1 &&
+			      errno == EINVAL,
+			      "eventfd_write UINT64_MAX gives EINVAL");
+			close(fd);
+		}
 	}
 
 	/* --- overflow: never wraps --- */

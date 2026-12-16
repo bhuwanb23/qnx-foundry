@@ -48,6 +48,10 @@ int main(void)
 
 	printf("TAP version 13\n");
 
+	check(TFD_NONBLOCK == 0004000 && TFD_CLOEXEC == 02000000 &&
+	      TFD_TIMER_ABSTIME == 1 && TFD_TIMER_CANCEL_ON_SET == 2,
+	      "timerfd constants match Linux values");
+
 	/* --- creation validation --- */
 	errno = 0;
 	check(timerfd_create(12345, 0) == -1 && errno == EINVAL,

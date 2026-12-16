@@ -38,10 +38,18 @@ extern "C" {
 #endif
 
 /*
- * Create an anonymous RAM file. Returns fd on success, -1 on error
- * (errno set: EINVAL for MFD_HUGETLB/unknown flags, ENOMEM/EMFILE
- * from the OS). Size starts at 0; caller uses ftruncate().
+ * memfd_create - create an anonymous RAM file.
+ * Parameters:
+ *   name  - ignored (Linux uses it only for /proc display).
+ *   flags - 0 or MFD_CLOEXEC, MFD_ALLOW_SEALING (accepted, not
+ *           enforced); MFD_HUGETLB and unknown flags are rejected.
+ * Returns a new fd on success, or -1 on error (errno set: EINVAL
+ * for MFD_HUGETLB/unknown flags, EMFILE/ENFILE/ENOMEM from the OS).
+ * Known differences: MFD_ALLOW_SEALING accepted but sealing is not
+ * enforced; the shm name is unlinked at once so the fd is anonymous.
+ * Size starts at 0; caller uses ftruncate().
  * Example: int fd = memfd_create("demo", MFD_CLOEXEC);
+ *          ftruncate(fd, 4096);
  */
 int memfd_create(const char *name, unsigned int flags);
 

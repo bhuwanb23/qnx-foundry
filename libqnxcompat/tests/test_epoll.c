@@ -21,6 +21,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -75,6 +76,24 @@ int main(void)
 	int n, idx;
 
 	printf("TAP version 13\n");
+
+	check(EPOLLIN == 0x001 && EPOLLOUT == 0x004 &&
+	      EPOLLET == 0x80000000u && EPOLLONESHOT == 0x40000000u,
+	      "epoll constants match Linux values");
+	check(offsetof(struct epoll_event, events) == 0 &&
+	      offsetof(struct epoll_event, data) ==
+#ifdef __x86_64__
+	      4
+#else
+	      8
+#endif
+	      && sizeof(struct epoll_event) ==
+#ifdef __x86_64__
+	      12
+#else
+	      16
+#endif
+	      , "epoll_event layout matches Linux ABI");
 
 	/* --- create, bad flags, close --- */
 	errno = 0;

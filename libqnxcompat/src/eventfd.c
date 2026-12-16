@@ -275,6 +275,39 @@ fail:
 	return -1;
 }
 
+/* ---------- eventfd_read / eventfd_write (glibc helpers) ---------- */
+
+int eventfd_read(int fd, eventfd_t *value)
+{
+	ssize_t n;
+
+	if (!value) {
+		errno = EFAULT;
+		return -1;
+	}
+	n = read(fd, value, sizeof(*value));
+	if (n < 0)
+		return -1;
+	if (n != (ssize_t)sizeof(*value)) {
+		errno = EINVAL;
+		return -1;
+	}
+	return 0;
+}
+
+int eventfd_write(int fd, eventfd_t value)
+{
+	ssize_t n = write(fd, &value, sizeof(value));
+
+	if (n < 0)
+		return -1;
+	if (n != (ssize_t)sizeof(value)) {
+		errno = EINVAL;
+		return -1;
+	}
+	return 0;
+}
+
 /* ---------- eventfd read handler (called by read interposer) ---------- */
 
 ssize_t qnxcompat_eventfd_read(void *state, int fd, void *buf, size_t count)
@@ -367,7 +400,7 @@ ssize_t qnxcompat_eventfd_write(void *state, int fd, const void *buf,
 		return -1;
 	}
 	memcpy(&v, buf, sizeof(v));
-	if (v == 0) {
+	if (v == 0 || v == UINT64_MAX) {
 		errno = EINVAL;
 		return -1;
 	}

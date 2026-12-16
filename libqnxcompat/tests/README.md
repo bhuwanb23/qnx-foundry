@@ -17,6 +17,7 @@ Phase 4 base tests present:
 - `test_epoll.c` — epoll create/ctl/wait, level/edge/one-shot,
   EPOLLEXCLUSIVE and nesting EINVAL, two-thread waits (section 4.4)
 - `test_eventfd.c` — eventfd counter/semaphore modes, EFD_NONBLOCK,
+  `eventfd_read`/`eventfd_write` helpers, `UINT64_MAX` EINVAL,
   overflow EAGAIN, poll, epoll readability, blocking read
   (section 4.5)
 - `test_timerfd.c` — timerfd clocks/flags, one-shot, repeating

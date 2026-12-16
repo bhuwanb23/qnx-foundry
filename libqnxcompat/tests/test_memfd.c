@@ -41,6 +41,10 @@ int main(void)
 
 	printf("TAP version 13\n");
 
+	check(MFD_CLOEXEC == 0x0001u && MFD_ALLOW_SEALING == 0x0002u &&
+	      MFD_HUGETLB == 0x0004u,
+	      "memfd constants match Linux values");
+
 	fd = memfd_create("test-memfd", 0);
 	check(fd >= 0, "memfd_create succeeds");
 

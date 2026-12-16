@@ -61,6 +61,11 @@ int main(void)
 
 	printf("TAP version 13\n");
 
+	check(GRND_NONBLOCK == 0x0001u && GRND_RANDOM == 0x0002u &&
+	      MSG_NOSIGNAL == 0x4000 && SOCK_NONBLOCK == 0004000 &&
+	      SOCK_CLOEXEC == 02000000,
+	      "misc flags match Linux values");
+
 	/* --- getrandom --- */
 	memset(buf, 0, sizeof(buf));
 	n = getrandom(buf, sizeof(buf), 0);

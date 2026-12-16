@@ -101,6 +101,17 @@ int main(void)
 
 	printf("TAP version 13\n");
 
+	check(sizeof(cpu_set_t) == 128 && CPU_SETSIZE == 1024,
+	      "cpu_set_t matches Linux size and bit count");
+	{
+		cpu_set_t tmp;
+
+		CPU_ZERO(&tmp);
+		CPU_SET(3, &tmp);
+		CPU_CLR(3, &tmp);
+		check(!CPU_ISSET(3, &tmp), "CPU_CLR clears a bit");
+	}
+
 	ncpu = ncpu_conf();
 	fill_all(&all);
 	check(ncpu >= 1 && mask_count(&all) == ncpu,

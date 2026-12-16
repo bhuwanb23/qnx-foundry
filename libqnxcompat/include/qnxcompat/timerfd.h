@@ -35,12 +35,52 @@ extern "C" {
 #define TFD_NONBLOCK 0004000
 #define TFD_CLOEXEC 02000000
 #define TFD_TIMER_ABSTIME 1
-#define TFD_TIMER_CANCEL_ON_SET 8 /* defined, but emulation rejects it */
+#define TFD_TIMER_CANCEL_ON_SET 2 /* defined, but emulation rejects it */
 #endif
 
+/*
+ * timerfd_create - create a timer that becomes readable on expiration.
+ * Parameters:
+ *   clockid - CLOCK_REALTIME or CLOCK_MONOTONIC.
+ *   flags   - 0 or TFD_NONBLOCK, TFD_CLOEXEC.
+ * Returns a new fd on success, or -1 on error (errno set: EINVAL
+ * for a bad clockid or unknown flags, EMFILE/ENFILE/ENOMEM/EPERM
+ * from the OS).
+ * Known differences: backed by a QNX pulse thread and pipe;
+ * TFD_CLOEXEC sets FD_CLOEXEC; read() returns the 8-byte count.
+ * Example: int tfd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK);
+ */
 int timerfd_create(int clockid, int flags);
+
+/*
+ * timerfd_settime - arm, disarm or change a timerfd timer.
+ * Parameters:
+ *   fd        - timerfd file descriptor.
+ *   flags     - 0 (relative) or TFD_TIMER_ABSTIME (absolute).
+ *               TFD_TIMER_CANCEL_ON_SET is rejected with EINVAL.
+ *   new_value - new it_value (0 disarms and resets the count) and
+ *               it_interval (0 for one-shot).
+ *   old_value - optional output of the previous setting; may be NULL.
+ * Returns 0 on success, or -1 on error (errno set: EBADF, EINVAL for
+ * bad flags or times, EFAULT for a NULL new_value).
+ * Known difference: TFD_TIMER_CANCEL_ON_SET is not supported.
+ * Example: struct itimerspec its = { .it_value = { 1, 0 } };
+ *          timerfd_settime(tfd, 0, &its, NULL);
+ */
 int timerfd_settime(int fd, int flags, const struct itimerspec *new_value,
 		    struct itimerspec *old_value);
+
+/*
+ * timerfd_gettime - read the current timer setting and time left.
+ * Parameters:
+ *   fd         - timerfd file descriptor.
+ *   curr_value - output: it_value is the time remaining (0 if
+ *                disarmed) and it_interval the reload interval.
+ * Returns 0 on success, or -1 on error (errno set: EBADF for a bad
+ * fd, EINVAL for a wrong-kind fd, EFAULT for a NULL curr_value).
+ * Known difference: computed from the QNX timer; same fields.
+ * Example: struct itimerspec cur; timerfd_gettime(tfd, &cur);
+ */
 int timerfd_gettime(int fd, struct itimerspec *curr_value);
 
 #ifdef __cplusplus
