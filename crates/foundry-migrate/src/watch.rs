@@ -18,7 +18,7 @@ use std::time::{Duration, Instant, SystemTime};
 use crate::dedup::dedupe;
 use crate::discovery::{discover, ScannedFile};
 use crate::engine_a::EngineA;
-use crate::engine_b::{AstEngine, PureRustAstEngine};
+use crate::engine_b::PureRustAstEngine;
 use crate::modifiers;
 use crate::patterns::all_patterns;
 use crate::scan::{scan_one_file, ScanOptions, ScanReport};

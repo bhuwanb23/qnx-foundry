@@ -31,11 +31,11 @@ pub struct RenderOptions {
     pub include_comments: bool,
 }
 
-fn visible<'a>(
-    report: &'a ScanReport,
+fn visible(
+    report: &ScanReport,
     min_severity: Severity,
     include_comments: bool,
-) -> Vec<&'a Finding> {
+) -> Vec<&Finding> {
     report
         .findings
         .iter()
