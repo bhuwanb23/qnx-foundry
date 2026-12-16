@@ -9,4 +9,12 @@ description = "QNX Foundry static analysis: buildfile linter and slog2 log analy
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# §7.1.2 --capabilities-db TOML override and §7.1.5 HTML rendering.
+# Both are existing workspace deps (foundry-core), so these
+# resolve from Cargo.lock without new downloads.
+pulldown-cmark.workspace = true
+toml.workspace = true
 foundry-core = { path = "../foundry-core" }
+
+[dev-dependencies]
+tempfile.workspace = true

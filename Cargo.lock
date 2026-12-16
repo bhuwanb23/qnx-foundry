@@ -336,8 +336,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "foundry-core",
+ "pulldown-cmark",
  "serde",
  "serde_json",
+ "tempfile",
+ "toml",
 ]
 
 [[package]]

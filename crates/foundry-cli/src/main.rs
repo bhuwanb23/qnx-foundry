@@ -60,7 +60,10 @@ enum Commands {
     /// Scan a QNX 7.x codebase for 8.0 migration issues (§6.1–§6.5).
     Migrate(Box<commands::migrate::MigrateArgs>),
     /// Lint QNX buildfiles and analyze slog2 logs (Phase 7).
-    Analyze,
+    Analyze {
+        #[command(subcommand)]
+        action: Option<commands::analyze::AnalyzeAction>,
+    },
     /// Boot, deploy to, and stop QNX QEMU instances (Phase 8).
     Qemu,
     /// Capture and summarize a QNX tracelogger trace (Phase 9).

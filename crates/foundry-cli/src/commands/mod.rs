@@ -1,5 +1,6 @@
 //! Subcommand dispatch.
 
+pub mod analyze;
 pub mod config;
 pub mod doctor;
 pub mod migrate;
@@ -33,7 +34,7 @@ pub async fn run(command: &Commands, ctx: &Context) -> Result<i32> {
         Commands::Scaffold(args) => scaffold::run(args, ctx),
         Commands::Port(args) => port::run(args, ctx).await,
         Commands::Migrate(args) => migrate::run(args, ctx),
-        Commands::Analyze => stub("analyze", "Phase 7"),
+        Commands::Analyze { action } => analyze::run(action.as_ref(), ctx),
         Commands::Qemu => stub("qemu", "Phase 8"),
         Commands::Trace => stub("trace", "Phase 9"),
         Commands::Dashboard => stub("dashboard", "Phase 10"),
@@ -50,9 +51,11 @@ mod tests {
 
     #[test]
     fn stubs_report_not_implemented() {
-        let err = stub("analyze", "Phase 7").unwrap_err();
+        // `analyze buildfile` is built (Phase 7.1); the remaining
+        // stub under analyze is `logs` (Phase 7.2).
+        let err = stub("analyze logs", "Phase 7.2").unwrap_err();
         assert!(err.to_string().contains("not implemented yet"));
-        assert!(err.to_string().contains("Phase 7"));
+        assert!(err.to_string().contains("Phase 7.2"));
     }
 
     #[test]
