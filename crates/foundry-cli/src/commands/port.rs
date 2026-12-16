@@ -1,0 +1,196 @@
+//! `foundry port` — port a Linux C/C++ project to QNX 8.0 (Phase 5).
+//!
+//! This pass implements Stage 1 (§5.3) end to end: URL and flag
+//! validation, environment pre-flight, workspace preparation, and
+//! the progress display. Stages 2–12 are typed stubs in
+//! `foundry-port`; a run that passes Stage 1 stops there with exit
+//! code 3, so the stub can never look like a finished port.
+//!
+//! Exit codes: 0 = port complete (later phases), 1 = pre-flight or
+//! workspace failure, 2 = validation failure, 3 = Stage 1 complete,
+//! pipeline incomplete (later stages not yet built).
+
+use std::io::{BufRead, IsTerminal, Write};
+
+use anyhow::Result;
+use clap::{Args, ValueEnum};
+use foundry_core::config::Strategy;
+use foundry_core::paths::Paths;
+use foundry_core::proc::SystemRunner;
+use foundry_port::pipeline::{self, FailureKind, PipelineServices};
+use foundry_port::progress::{IndicatifProgress, PlainProgress, ProgressReporter};
+use foundry_port::state::PortOptions;
+use foundry_port::workspace::WorkspaceChoice;
+use foundry_port::PortState;
+
+use super::Context;
+
+/// Fix strategy flag (§5.3.1): `patch` rewrites sources, `shim`
+/// links libqnxcompat instead. Mirrors the shared config enum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum FixStrategyArg {
+    /// Rewrite source files (the default).
+    Patch,
+    /// Keep sources untouched; satisfy missing APIs via libqnxcompat.
+    Shim,
+}
+
+impl From<FixStrategyArg> for Strategy {
+    fn from(arg: FixStrategyArg) -> Self {
+        match arg {
+            FixStrategyArg::Patch => Strategy::Patch,
+            FixStrategyArg::Shim => Strategy::Shim,
+        }
+    }
+}
+
+#[derive(Args, Debug)]
+pub struct PortArgs {
+    /// Repository clone URL (https://… or git@…:…).
+    pub url: String,
+
+    /// How fixes are applied: patch the sources, or shim them with
+    /// libqnxcompat. Default: the [port] config strategy.
+    #[arg(long, value_enum)]
+    pub fix_strategy: Option<FixStrategyArg>,
+
+    /// Maximum auto-fix iterations (1–50). Default: the [port] config
+    /// value (spec default 10).
+    #[arg(long)]
+    pub max_iterations: Option<u32>,
+
+    /// Skip QEMU deployment and smoke-test stages.
+    #[arg(long)]
+    pub no_qemu: bool,
+
+    /// Run the smoke test after deployment (conflicts with --no-qemu).
+    #[arg(long)]
+    pub smoke_test: bool,
+
+    /// Start from a fresh workspace without asking (§5.3.2).
+    #[arg(long)]
+    pub yes: bool,
+}
+
+pub async fn run(args: &PortArgs, ctx: &Context) -> Result<i32> {
+    // CLI wins over [port] config; config wins over spec defaults.
+    // An explicit --no-qemu suppresses the config's smoke tests,
+    // while an explicit --smoke-test is passed through so the
+    // validation conflict can fire.
+    let smoke_test = args.smoke_test || (ctx.config.port.run_smoke_tests && !args.no_qemu);
+    let options = PortOptions {
+        url: args.url.clone(),
+        strategy: args
+            .fix_strategy
+            .map(Strategy::from)
+            .unwrap_or(ctx.config.port.strategy),
+        max_iterations: args.max_iterations.unwrap_or(ctx.config.port.max_iterations),
+        arch: ctx.config.qnx.arch,
+        no_qemu: args.no_qemu,
+        smoke_test,
+        report: true,
+        yes: args.yes,
+    };
+
+    let paths = Paths::platform();
+    let runner = SystemRunner;
+
+    let progress: Box<dyn ProgressReporter> = if ctx.json || ctx.quiet {
+        Box::new(PlainProgress::new(false))
+    } else if std::io::stdout().is_terminal() {
+        Box::new(IndicatifProgress::new())
+    } else {
+        Box::new(PlainProgress::new(true))
+    };
+
+    // Existing-workspace decision (§5.3.2): --yes means fresh; a
+    // terminal gets the reuse/fresh/abort prompt; anything else
+    // decides nothing and the pipeline errors rather than deleting.
+    let fresh = |_: &std::path::Path| WorkspaceChoice::Fresh;
+    let prompter: Option<&dyn Fn(&std::path::Path) -> WorkspaceChoice> = if args.yes {
+        Some(&fresh)
+    } else if std::io::stdin().is_terminal() {
+        Some(&prompt_workspace_choice)
+    } else {
+        None
+    };
+
+    let services = PipelineServices {
+        config: &ctx.config,
+        paths: &paths,
+        runner: &runner,
+        progress: progress.as_ref(),
+        prompter,
+        preflight_override: None,
+    };
+    let mut state = PortState::new(options);
+    let outcome = pipeline::run_pipeline(&mut state, &services).await;
+
+    Ok(match outcome {
+        pipeline::PipelineOutcome::IncompleteAfterStage1 { workspace } => {
+            if ctx.json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "status": "incomplete_after_stage1",
+                        "stages_completed": 1,
+                        "repo": state.repo_name,
+                        "strategy": state.options.strategy.to_string(),
+                        "workspace": workspace.display().to_string(),
+                        "next_stage": "Repository Clone (§5.4) is not implemented yet",
+                    })
+                );
+            } else if !ctx.quiet {
+                eprintln!(
+                    "Stage 1 complete. Workspace {} is ready; Stage 2 (Repository Clone, \
+                     §5.4) is not implemented yet, so the port stops here.",
+                    workspace.display()
+                );
+            }
+            3
+        }
+        pipeline::PipelineOutcome::Failed { stage, kind, message } => {
+            if ctx.json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "status": "failed",
+                        "stage": stage.label(),
+                        "spec_section": stage.spec_section(),
+                        "error": message,
+                    })
+                );
+            } else {
+                eprintln!("foundry port failed at stage {stage}: {message}");
+            }
+            match kind {
+                FailureKind::Validation => 2,
+                FailureKind::Preflight | FailureKind::Workspace => 1,
+            }
+        }
+    })
+}
+
+/// Interactive reuse/fresh/abort prompt (§5.3.2). EOF counts as
+/// abort: an unattended stdin must never become a deletion.
+fn prompt_workspace_choice(dir: &std::path::Path) -> WorkspaceChoice {
+    let stdin = std::io::stdin();
+    let mut lines = stdin.lock().lines();
+    loop {
+        eprint!(
+            "Workspace {} already exists.\n  [r]euse it, [f]resh (delete and start over), [a]bort: ",
+            dir.display()
+        );
+        let _ = std::io::stderr().flush();
+        match lines.next() {
+            None => return WorkspaceChoice::Abort,
+            Some(Err(_)) => return WorkspaceChoice::Abort,
+            Some(Ok(line)) => match line.trim().to_ascii_lowercase().as_str() {
+                "r" | "reuse" => return WorkspaceChoice::Reuse,
+                "f" | "fresh" => return WorkspaceChoice::Fresh,
+                "a" | "abort" => return WorkspaceChoice::Abort,
+                _ => eprintln!("Please answer r, f, or a."),
+            },
+        }
+    }
+}

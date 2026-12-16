@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod doctor;
+pub mod port;
 pub mod scaffold;
 
 use anyhow::{bail, Result};
@@ -29,7 +30,7 @@ pub async fn run(command: &Commands, ctx: &Context) -> Result<i32> {
         Commands::Config { action } => config::run(action, ctx).map(|()| 0),
         Commands::Doctor(args) => doctor::run(args, ctx).await,
         Commands::Scaffold(args) => scaffold::run(args, ctx),
-        Commands::Port => stub("port", "Phase 5"),
+        Commands::Port(args) => port::run(args, ctx).await,
         Commands::Migrate => stub("migrate", "Phase 6"),
         Commands::Analyze => stub("analyze", "Phase 7"),
         Commands::Qemu => stub("qemu", "Phase 8"),
@@ -48,8 +49,23 @@ mod tests {
 
     #[test]
     fn stubs_report_not_implemented() {
-        let err = stub("port", "Phase 5").unwrap_err();
+        let err = stub("migrate", "Phase 6").unwrap_err();
         assert!(err.to_string().contains("not implemented yet"));
-        assert!(err.to_string().contains("Phase 5"));
+        assert!(err.to_string().contains("Phase 6"));
+    }
+
+    #[test]
+    fn port_command_is_wired_not_stubbed() {
+        // `port` has real args now (Phase 5 Stage 1); guard against
+        // it silently falling back to the stub dispatch.
+        use clap::CommandFactory;
+        let cmd = crate::Cli::command();
+        let port = cmd
+            .find_subcommand("port")
+            .expect("port subcommand exists");
+        let names: Vec<&str> = port.get_arguments().map(|a| a.get_id().as_str()).collect();
+        for expected in ["url", "fix_strategy", "max_iterations", "no_qemu", "smoke_test", "yes"] {
+            assert!(names.contains(&expected), "port is missing --{expected}: {names:?}");
+        }
     }
 }

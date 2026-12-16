@@ -9,4 +9,10 @@ description = "QNX Foundry porting engine: build-system detection, qcc builds, f
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+indicatif.workspace = true
 foundry-core = { path = "../foundry-core" }
+
+[dev-dependencies]
+async-trait.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
