@@ -7,6 +7,7 @@ pub mod migrate;
 pub mod port;
 pub mod qemu;
 pub mod scaffold;
+pub mod trace;
 
 use anyhow::{bail, Result};
 use foundry_core::config::Config;
@@ -37,7 +38,7 @@ pub async fn run(command: &Commands, ctx: &Context) -> Result<i32> {
         Commands::Migrate(args) => migrate::run(args, ctx),
         Commands::Analyze { action } => analyze::run(action.as_ref(), ctx),
         Commands::Qemu { action } => qemu::run(action.as_deref(), ctx).await,
-        Commands::Trace => stub("trace", "Phase 9"),
+        Commands::Trace { action } => trace::run(action.as_deref(), ctx).await,
         Commands::Dashboard => stub("dashboard", "Phase 10"),
     }
 }

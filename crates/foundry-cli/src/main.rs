@@ -70,7 +70,10 @@ enum Commands {
         action: Option<Box<commands::qemu::QemuAction>>,
     },
     /// Capture and summarize a QNX tracelogger trace (Phase 9).
-    Trace,
+    Trace {
+        #[command(subcommand)]
+        action: Option<Box<commands::trace::TraceAction>>,
+    },
     /// Live terminal dashboard (Phase 10).
     Dashboard,
 }

@@ -27,6 +27,7 @@ pub mod report;
 pub mod scaffold;
 pub mod sdp;
 pub mod ssh;
+pub mod trace;
 
 #[doc(hidden)]
 pub mod testing;

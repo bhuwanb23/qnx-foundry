@@ -312,23 +312,40 @@ where
 
     let deadline = Instant::now() + Duration::from_secs(spec.timeout_secs);
     let mut lines_open = true;
-    let (exit_code, timed_out) = loop {
+    let mut exited: Option<(Option<i32>, bool)> = None;
+    loop {
         tokio::select! {
             line = rx.recv(), if lines_open => match line {
                 Some((is_stderr, line)) => sink(is_stderr, &line),
-                None => lines_open = false,
+                None => {
+                    lines_open = false;
+                    if exited.is_some() {
+                        break;
+                    }
+                }
             },
-            status = child.wait() => {
+            // Guarded so wait() is only polled until the exit is recorded.
+            // After exit we keep draining `rx` until the reader tasks close
+            // it: breaking on wait() alone would drop lines still queued in
+            // the channel (the readers finish, but the sink never sees them).
+            status = child.wait(), if exited.is_none() => {
                 let code = status.ok().and_then(|s| s.code());
-                break (code, false);
+                exited = Some((code, false));
+                if !lines_open {
+                    break;
+                }
             }
-            _ = tokio::time::sleep_until(deadline.into()) => {
+            _ = tokio::time::sleep_until(deadline.into()), if exited.is_none() => {
                 let _ = child.kill().await;
                 let _ = child.wait().await;
-                break (None, true);
+                exited = Some((None, true));
+                if !lines_open {
+                    break;
+                }
             }
         }
-    };
+    }
+    let (exit_code, timed_out) = exited.unwrap_or((None, false));
 
     // The line readers return the full text as String.
     let stdout = stdout_task.await.unwrap_or_default();
@@ -377,6 +394,27 @@ mod tests {
         assert!(trimmed.contains(&"two"), "lines: {seen:?}");
         assert!(out.stdout.contains("one"));
         assert!(out.stderr.contains("two"));
+    }
+
+    #[tokio::test]
+    async fn streaming_delivers_all_lines_past_child_exit() {
+        // Regression: the stream loop used to break on child.wait() without
+        // draining the channel, dropping lines queued at exit. Emit far more
+        // than a pipe buffer holds so lines are still in flight at exit.
+        const N: u32 = 15_000;
+        let script = if cfg!(windows) {
+            format!("for /L %i in (1,1,{N}) do @echo line%i")
+        } else {
+            format!("seq 1 {N}")
+        };
+        let mut count = 0usize;
+        let mut sink = |_is_stderr: bool, _line: &str| count += 1;
+        let out = SystemRunner::new()
+            .run_streaming_tagged(&shell(&script).timeout_secs(120), &mut sink)
+            .await
+            .unwrap();
+        assert!(out.success(), "stderr: {}", out.stderr);
+        assert_eq!(count, N as usize, "sink must see every streamed line");
     }
 
     #[tokio::test]
