@@ -1,11 +1,14 @@
 # Docs Index — QNX Foundry (Read This First)
 
-Date: 12 December 2026 (index); last updated with the Phase 13 docs pass.
+Date: 12 December 2026 (index); last updated with the Phase 13 professional-docs pass.
 Project: **QNX Foundry** — one Rust CLI for QNX 8.0 work. Category 4. Licence Apache 2.0.
-State: Phases 0–12 built and audited; Phase 13 documentation complete.
+State: Phases 0–12 built and audited; Phase 13 documentation complete
+(`ARCHITECTURE.md`, `RULES.md`, `CODELAB.md` at this folder's root, plus
+the generated living-docs tables guarded by drift tests).
 SDP-gated verification (qcc compile, QEMU boot, traceprinter) is one
 runbook pass away on a licensed host — see
-`architecture/completion-audit.md` for the phase-by-phase status.
+`testing/sdp-verification-runbook.md`; phase-by-phase status in
+`architecture/completion-audit.md`.
 
 ## Folder map
 
@@ -22,7 +25,10 @@ docs/
   submission/            <- final checklist, Devpost draft, video script
 ```
 
-New work goes in the matching sub-folder. Do not dump files in `docs/` root.
+New *planning* work goes in the matching sub-folder. Product
+documentation lives at the `docs/` root by design (spec §13.0.1):
+`ARCHITECTURE.md`, `RULES.md`, `CODELAB.md` — start from the
+[README](../README.md) and follow its Documentation links.
 
 ## Reading order (30 minutes)
 
@@ -52,7 +58,7 @@ New work goes in the matching sub-folder. Do not dump files in `docs/` root.
 
 - **Idea:** QNX Foundry. One CLI: `doctor`, `scaffold`, `port`, `migrate`, `analyze`, `qemu`, `trace`, `dashboard` + `libqnxcompat` (missing pieces only).
 - **Submission core (must work on video):** `doctor` + `port` + `qemu` + one verified proof port. Rest = roadmap.
-- **Stack:** Rust host (clap, tokio, tree-sitter + regex, serde) + C target (qcc). Ratatui dashboard last.
+- **Stack:** Rust host (clap, tokio, serde, token-aware patcher + regex, git CLI) + C target (qcc, `libqnxcompat`). Ratatui dashboard. See `ARCHITECTURE.md` §5 for the decided rationale (incl. why not tree-sitter/libgit2).
 - **Bonus target:** Best Codelab (one bonus max per project).
 - **Name:** `qnx-foundry` proposed. Verify free before repo creation.
 
@@ -67,4 +73,9 @@ New work goes in the matching sub-folder. Do not dump files in `docs/` root.
 
 ## Next step
 
-Answer gates Q1–Q3 in `decisions/14-OPEN-QUESTIONS.md`. Then code architecture in `idea/`. No code before gates pass.
+Run the SDP-host verification pass
+(`testing/sdp-verification-runbook.md`) on a licensed QNX 8.0 host and
+record outcomes in the phase audits. Phase 16 hardening (real-library
+porter trials, macOS host, performance) follows. Historical gate
+questions remain in `decisions/14-OPEN-QUESTIONS.md` as the record of
+how the scope was locked.

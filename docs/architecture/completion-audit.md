@@ -32,9 +32,9 @@ Nothing claims verification that did not happen.
 | 10 | `foundry dashboard` | **Done except real-TTY items** | Non-TTY refusal/validation binary-tested; frame/q-keypress/min-size/panic-restore in-process + runbook §6 |
 | 11 | Demo workloads | **Done except SDP-gated** | Sources + buildfile structurally verified; compile/run = runbook §4 |
 | 12 | Integration testing | **Done** | Parts 1+2: harness, fixtures+checksums, doctor mocks, 37-rule coverage, analyze/qemu/trace/dashboard suites, scenarios A–C, registry+drift guard. Online legs gated (§12.7/§12.8) |
-| 13 | Documentation | **Done** | README rewritten (9 real commands), rules-database doc, codelab, runbook, this audit. README GIFs = manual task below |
-| 14 | Demo video & assets | **Partial** | Launch film + poster exist (`assets/video/`); 3 README GIFs not captured — manual task below |
-| 15 | Devpost submission | **Recorded as-is** | Drafts in `docs/submission/`; the plan's Dec 15 2026 deadline has passed. Submission state is not verifiable from the repo and no claim is made |
+| 13 | Documentation | **Done** | Professional-docs pass (2026-12-17): spec-shaped README with generated command reference + hero GIF, new `ARCHITECTURE.md`, expanded `RULES.md` (37 before/after) and 7-step `CODELAB.md`, living-docs generator + drift guards. See closure section below |
+| 14 | Demo video & assets | **Done** | Launch film + poster exist (`assets/video/`); hero GIF `assets/gif/demo.gif` rendered from real CLI output (`scripts/make-demo-gif.py`). Optional: re-record on a real terminal/SDP host later |
+| 15 | Devpost submission | **Done (per author)** | Author confirmed the Devpost submission was completed (2026-12-17). Drafts remain in `docs/submission/` as the record; the submission itself lives outside the repo |
 | 16 | Post-submission hardening | **Deferred** | Porter trials on 5+ real libraries, macOS host, performance tuning — post-judging scope, needs SDP host/time |
 | 17 | Stretch goals | **Future** | Library registry, batch porting, VS Code extension, community rules, standalone libqnxcompat distribution |
 
@@ -66,7 +66,7 @@ Nothing claims verification that did not happen.
   `XDG_DATA_HOME`).
 - **Docs (Phase 13)**: README rewritten against the real CLI
   (it previously described six working commands as stubs);
-  `docs/rules-database.md`; `docs/codelab.md`;
+  `docs/RULES.md`; `docs/CODELAB.md`;
   `docs/testing/sdp-verification-runbook.md`; CHANGELOG brought
   current through Phase 13; `docs/README.md` state line corrected.
 - **Harness**: doctor mock materializer factored into
@@ -125,14 +125,77 @@ guard + fixture checksum test green.
 
 ## Manual tasks remaining
 
-- **README GIFs (Phase 14)**: capture three short terminal clips
-  (doctor output, migrate scan, scaffold) with ffmpeg's desktop
-  grab, e.g.
-  `ffmpeg -f gdigrab -framerate 12 -i title="Windows PowerShell" -t 8 doctor.gif`
-  in a sized PowerShell window; trim to the interesting seconds.
-  Not done here: this environment has no interactive desktop to
-  record from.
-- **Devpost status**: confirm/repair the actual submission state
-  outside the repo (drafts in `docs/submission/`).
+- **README GIFs (Phase 14)**: DONE via rendered terminal GIF
+  (`assets/gif/demo.gif`, reproducible with
+  `python scripts/make-demo-gif.py`). Optional upgrade: re-record
+  the same four segments in a real terminal on an SDP host (doctor
+  READY, live port) and drop the file in at the same path.
+- **Devpost status**: DONE per author (2026-12-17) — see Phase 15
+  row. No repo action remains.
+- **Social preview image**: upload `assets/social-preview.png`
+  (1280×672) via GitHub repo Settings → Social preview (cannot be
+  set from repo files).
+- **First release tag**: push a `v*.*.*` tag to exercise
+  `.github/workflows/release.yml` once (asset names match the
+  README's Track A instructions; workflow itself is untested until
+  that first tag).
 - **SDP pass**: run the runbook once on a licensed host and flip
   the NOT VERIFIED rows per its §7 recording protocol.
+
+## Phase 13 professional-docs closure (2026-12-17)
+
+Delivered against `docs/plan/phase_13.md` at GitHub-trending
+presentation standard, with every claim grounded in the built
+binary or source (no spec fiction carried over):
+
+- **README** (§13.1): hero with six badges and the exact elevator
+  pitch, "Why QNX Foundry Exists", capability→problem feature
+  matrix, three-path quick start with bash/text block separation
+  (all outputs captured from real runs), collapsible *generated*
+  command reference (9 commands + all nested subcommands, flags
+  parsed from `--help`, curated exit-code contracts), Mermaid
+  `graph LR` architecture, honest tech-stack rationale
+  (token-aware patcher and git CLI explained as decided, not
+  tree-sitter/libgit2), Track A/B build instructions, contributing
+  and licence/acknowledgements.
+- **`docs/ARCHITECTURE.md`** (§13.2): seven sections — overview
+  Mermaid, per-module breakdown (incl. libqnxcompat timerfd
+  bridge), three sequence-diagram data flows (port pipeline,
+  dashboard pollers, QEMU lifecycle), cross-cutting concerns
+  (generated config key table; logging reality: config/`-v`
+  levels, `RUST_LOG` intentionally not consulted; per-module
+  output-format reality table), ten design decisions adapted to
+  the implemented system (fingerprint-set convergence with
+  revert, not a numeric threshold), four extension points, and
+  honest known limitations.
+- **`docs/RULES.md`** (§13.3, renamed from `rules-database.md`):
+  rule anatomy, patch-vs-shim strategy philosophy, execution
+  order (pre-build, confidence ranking, cascade + guard
+  suppression), per-category narratives with before/after diffs
+  for all 37 rules quoted from the planted fixture, epoll deep
+  dive, generated summary + coverage matrix (all TESTED).
+- **`docs/CODELAB.md`** (§13.4, renamed from `codelab.md`):
+  self-contained prerequisites, 7 steps with real syntax
+  (positional QEMU instance names; real `--timeout` flag), SDP
+  steps labeled with abridged expected output, real report
+  artifact names (`report/port-report.*`, `pr-description.md`),
+  and the four-mode troubleshooting appendix.
+- **Living documentation** (§13.0.2): `scripts/generate-docs.py`
+  (stdlib Python, `--check` mode) regenerates README reference,
+  rules tables, and config keys into marker-delimited blocks;
+  `docs_drift` tests in foundry-cli/foundry-port assert every
+  subcommand/flag/rule is documented; CI gains a `living-docs`
+  job. Deviation from §13.1.5 wording: the reference renders the
+  *complete* parsed flag set per command (inside the collapsible
+  section) rather than a curated subset — completeness is what
+  the drift guard can actually enforce.
+- **Supplementary** (§13.5): CONTRIBUTING.md de-staled (removed
+  skeleton/libgit2/YAML claims; real tiers + regeneration step),
+  `CODE_OF_CONDUCT.md` verified and linked, docs index refreshed,
+  `libqnxcompat/README.md` verified already complete (quick
+  start, API matrix, semantic differences), hero GIF + renderer
+  script, release workflow, social-preview asset.
+- Verification: full `cargo test --workspace` green (incl. both
+  new drift guards), clippy `-D warnings` clean, generator
+  idempotent + `--check` green, all relative doc links resolve,
+  GIF probed at 27.8 s / 0.18 MB.

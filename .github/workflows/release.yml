@@ -1,0 +1,51 @@
+name: Release
+
+# Tag-triggered release builds. Push a tag like v0.1.0 and this workflow
+# builds the Linux x86_64 binary, packs it with its SHA-256 checksums,
+# and attaches both to a GitHub Release. The README's Track A build
+# instructions consume exactly these asset names:
+#   foundry-x86_64-unknown-linux-gnu.tar.gz
+#   SHA256SUMS
+# First run is intentionally simple and standard; if a future target
+# (aarch64, macOS) is added, extend the matrix below and the README.
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release-linux-x86_64:
+    name: Build and publish (Linux x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.94.0"
+          targets: x86_64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+      - name: Build release binary
+        run: cargo build --release --locked -p foundry-cli --target x86_64-unknown-linux-gnu
+      - name: Strip and pack
+        run: |
+          strip target/x86_64-unknown-linux-gnu/release/foundry
+          tar -czf foundry-x86_64-unknown-linux-gnu.tar.gz \
+            -C target/x86_64-unknown-linux-gnu/release foundry
+          sha256sum foundry-x86_64-unknown-linux-gnu.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            foundry-x86_64-unknown-linux-gnu.tar.gz
+            SHA256SUMS
+          generate_release_notes: true

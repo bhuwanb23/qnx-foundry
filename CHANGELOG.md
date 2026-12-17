@@ -68,10 +68,23 @@ and this project uses [Semantic Versioning](https://semver.org/).
 #### Phase 13 documentation
 
 - README rewritten for the nine real commands (verified quick
-  start); `docs/rules-database.md` (all 37 rules + how to add
-  one); `docs/codelab.md` (port spdlog to QNX 8.0, SDP steps
+  start); `docs/RULES.md` (all 37 rules + how to add
+  one); `docs/CODELAB.md` (port spdlog to QNX 8.0, SDP steps
   marked); `docs/testing/sdp-verification-runbook.md`;
   `docs/architecture/completion-audit.md` (phase-by-phase status).
+- Professional-docs pass: spec-shaped README (hero, problem
+  statement, feature matrix, generated command reference, Mermaid
+  architecture, honest tech-stack rationale), new
+  `docs/ARCHITECTURE.md`, expanded `docs/RULES.md` (37 before/after
+  fixes) and full 7-step `docs/CODELAB.md`.
+- Living documentation: `scripts/generate-docs.py` generates the
+  README command reference, rules summary + coverage matrix, and
+  config key table from `--help`/`rules.rs`/registry; `docs_drift`
+  tests and a CI `living-docs` job fail on staleness.
+- Hero demo GIF `assets/gif/demo.gif` rendered from real CLI output
+  (`scripts/make-demo-gif.py`); tag-triggered release workflow
+  (`.github/workflows/release.yml`) publishing checksummed Linux
+  binaries; CONTRIBUTING rewritten (Code of Conduct linked).
 
 #### Phase 1 core services
 

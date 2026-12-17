@@ -135,6 +135,20 @@ jobs:
           key: docs
       - run: cargo doc --workspace --no-deps --locked
 
+  living-docs:
+    name: Living docs check (generated tables must be current)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.94.0"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: living-docs
+      - run: cargo build -p foundry-cli --locked
+      - run: python3 scripts/generate-docs.py --check
+
   audit:
     name: Dependency audit
     runs-on: ubuntu-latest
