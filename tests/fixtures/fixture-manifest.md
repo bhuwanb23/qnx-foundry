@@ -71,3 +71,13 @@ patching must leave that line untouched (IT-PORT-010).
   (59 patterns; NET-006 lands in `co_located_patterns` after
   §6.5 dedup against NET-001). `band-{clean,minor,moderate,major}/`
   calibrate effort bands CLEAN/MINOR/MODERATE/MAJOR.
+
+## Integrity (§12.11)
+
+`checksums.json` (this directory) pins a SHA-256 per fixture file,
+computed over LF-normalized bytes (CRLF-insensitive across
+checkouts). `IT-FIXTURE-001` in `crates/foundry-cli/tests/registry.rs`
+verifies the tree against it. Any fixture edit must regenerate
+`checksums.json` and add an entry to `CHANGELOG.md` in the same
+change. `checksums.json` itself is the only file not hashed (a
+manifest cannot contain its own hash).

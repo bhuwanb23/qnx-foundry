@@ -59,6 +59,8 @@ tempfile = "3"
 # Phase 12 integration-test harness (§12.0.1), as anticipated above.
 assert_cmd = "2"
 predicates = "3"
+serial_test = "3"
+sha2 = "0.10"
 tera = "1"
 indicatif = "0.17"
 ratatui = "0.29"

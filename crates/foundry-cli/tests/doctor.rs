@@ -12,132 +12,14 @@
 
 mod common;
 
-use std::path::PathBuf;
 use std::time::Instant;
 
-use common::{fixture_path, FoundryEnv};
+use common::{materialize_mock_env, materialize_mock_not_ready, FoundryEnv, MockTreeOpts};
 use predicates::prelude::*;
 
-const HEADERS: [&str; 4] = ["sys/neutrino.h", "sys/slog2.h", "hw/inout.h", "sys/iomsg.h"];
-const LIBS: [&str; 3] = ["libc.so", "libsocket.so", "libm.so"];
+// The fake-SDP materializer lives in `common` (shared with the
+// §12.10 scenario tests): materialize_mock_env / MockTreeOpts.
 
-fn exe(tool: &str) -> String {
-    if cfg!(windows) {
-        format!("{tool}.exe")
-    } else {
-        tool.to_string()
-    }
-}
-
-struct TreeOpts {
-    binutils_objdump: bool,
-    usemsg: bool,
-    aarch64_target: bool,
-    make: bool,
-    qemu_aarch64: bool,
-}
-
-impl TreeOpts {
-    fn full() -> Self {
-        Self {
-            binutils_objdump: true,
-            usemsg: true,
-            aarch64_target: true,
-            make: true,
-            qemu_aarch64: true,
-        }
-    }
-    fn partial() -> Self {
-        Self {
-            binutils_objdump: false,
-            usemsg: false,
-            aarch64_target: false,
-            make: false,
-            qemu_aarch64: false,
-        }
-    }
-}
-
-/// Build mock/<descriptor>.json + fake-sdp/ + fake-tools/ + home/
-/// inside the env; returns the descriptor path to hand the binary.
-fn materialize(env: &FoundryEnv, descriptor: &str, opts: &TreeOpts) -> PathBuf {
-    let base = "mock";
-    env.subdir(base);
-    // Descriptor copy: {DESCRIPTOR_DIR} == mock/ from here on.
-    let src = fixture_path(&format!("mock-env/{descriptor}"));
-    let json = std::fs::read_to_string(&src).expect("read descriptor fixture");
-    env.write(&format!("{base}/mock.json"), &json);
-
-    let bin = |tool: &str| format!("{base}/fake-sdp/host/usr/bin/{}", exe(tool));
-    for tool in ["qcc", "q++", "mkifs"] {
-        env.touch(&bin(tool));
-    }
-    env.touch(&bin("ntox86_64-ar"));
-    if opts.binutils_objdump {
-        env.touch(&bin("ntox86_64-objdump"));
-    }
-    env.touch(&bin("ntoaarch64le-ar"));
-    env.touch(&bin("ntoaarch64le-objdump"));
-    if opts.usemsg {
-        env.touch(&bin("usemsg"));
-    }
-    env.write(&format!("{base}/fake-sdp/version.info"), "8.0.1\n");
-
-    for header in HEADERS {
-        env.touch(&format!("{base}/fake-sdp/target/usr/include/{header}"));
-    }
-    let archs: &[&str] = if opts.aarch64_target {
-        &["x86_64", "aarch64le"]
-    } else {
-        &["x86_64"]
-    };
-    for arch in archs {
-        for lib in LIBS {
-            env.touch(&format!("{base}/fake-sdp/target/{arch}/lib/{lib}"));
-        }
-    }
-
-    let tool = |name: &str| format!("{base}/fake-tools/{}", exe(name));
-    for name in [
-        "rustc",
-        "cargo",
-        "rustup",
-        "ssh",
-        "scp",
-        "git",
-        "cmake",
-        "python3",
-        "qemu-system-x86_64",
-    ] {
-        env.touch(&tool(name));
-    }
-    if opts.make {
-        env.touch(&tool("make"));
-    }
-    if opts.qemu_aarch64 {
-        env.touch(&tool("qemu-system-aarch64"));
-    }
-    env.touch(&format!("{base}/fake-tools/kvm-dev"));
-
-    env.touch(&format!("{base}/home/.qnx/license/licenses/foundry.lic"));
-    let img = env.write(&format!("{base}/home/qnx.img"), "");
-    std::fs::File::create(&img)
-        .unwrap()
-        .set_len(11 * 1024 * 1024)
-        .unwrap();
-
-    env.path(&format!("{base}/mock.json"))
-}
-
-/// Minimal tree for Mock C: descriptor + empty home/tools only.
-fn materialize_not_ready(env: &FoundryEnv) -> PathBuf {
-    let src = fixture_path("mock-env/mock-c-not-ready.json");
-    let json = std::fs::read_to_string(&src).expect("read descriptor fixture");
-    env.write("mock/mock.json", &json);
-    env.subdir("mock/fake-tools");
-    env.subdir("mock/home");
-    env.path("mock/mock.json")
-}
 
 fn doctor(env: &FoundryEnv, descriptor: &std::path::Path) -> assert_cmd::Command {
     let mut cmd = env.command();
@@ -182,7 +64,7 @@ fn bad_ids(report: &serde_json::Value) -> Vec<u64> {
 #[test]
 fn doctor_mock_a_ready() {
     let env = FoundryEnv::new();
-    let descriptor = materialize(&env, "mock-a-all-pass.json", &TreeOpts::full());
+    let descriptor = materialize_mock_env(&env, "mock-a-all-pass.json", &MockTreeOpts::full());
     let (code, report) = run_json(&env, &descriptor);
     assert_eq!(code, 0);
     assert_eq!(report["verdict"], "READY");
@@ -211,7 +93,7 @@ fn doctor_mock_a_ready() {
 #[test]
 fn doctor_mock_b_partial() {
     let env = FoundryEnv::new();
-    let descriptor = materialize(&env, "mock-b-partial.json", &TreeOpts::partial());
+    let descriptor = materialize_mock_env(&env, "mock-b-partial.json", &MockTreeOpts::partial());
     let (code, report) = run_json(&env, &descriptor);
     assert_eq!(code, 1);
     assert_eq!(report["verdict"], "PARTIAL");
@@ -222,7 +104,7 @@ fn doctor_mock_b_partial() {
 #[test]
 fn doctor_mock_c_not_ready_cascade() {
     let env = FoundryEnv::new();
-    let descriptor = materialize_not_ready(&env);
+    let descriptor = materialize_mock_not_ready(&env);
     let (code, report) = run_json(&env, &descriptor);
     assert_eq!(code, 2);
     assert_eq!(report["verdict"], "NOT_READY");
@@ -243,7 +125,7 @@ fn doctor_mock_c_not_ready_cascade() {
 #[test]
 fn doctor_json_schema() {
     let env = FoundryEnv::new();
-    let descriptor = materialize(&env, "mock-a-all-pass.json", &TreeOpts::full());
+    let descriptor = materialize_mock_env(&env, "mock-a-all-pass.json", &MockTreeOpts::full());
     let (_code, report) = run_json(&env, &descriptor);
     for key in ["verdict", "checks", "timestamp", "summary"] {
         assert!(report.get(key).is_some(), "top-level key {key}");
@@ -260,7 +142,7 @@ fn doctor_json_schema() {
 #[test]
 fn doctor_terminal_icons() {
     let env = FoundryEnv::new();
-    let descriptor = materialize(&env, "mock-b-partial.json", &TreeOpts::partial());
+    let descriptor = materialize_mock_env(&env, "mock-b-partial.json", &MockTreeOpts::partial());
     let output = doctor(&env, &descriptor).arg("doctor").output().expect("run");
     assert_eq!(output.status.code(), Some(1));
     let text = String::from_utf8_lossy(&output.stdout);
@@ -274,7 +156,7 @@ fn doctor_terminal_icons() {
 #[test]
 fn doctor_fix_applies_rustup_targets() {
     let env = FoundryEnv::new();
-    let descriptor = materialize(&env, "mock-b-partial.json", &TreeOpts::partial());
+    let descriptor = materialize_mock_env(&env, "mock-b-partial.json", &MockTreeOpts::partial());
     let output = doctor(&env, &descriptor)
         .args(["doctor", "--fix", "--yes"])
         .output()
@@ -293,7 +175,7 @@ fn doctor_fix_applies_rustup_targets() {
 #[test]
 fn doctor_mock_a_timing() {
     let env = FoundryEnv::new();
-    let descriptor = materialize(&env, "mock-a-all-pass.json", &TreeOpts::full());
+    let descriptor = materialize_mock_env(&env, "mock-a-all-pass.json", &MockTreeOpts::full());
     let started = Instant::now();
     let output = doctor(&env, &descriptor)
         .args(["--json", "doctor"])

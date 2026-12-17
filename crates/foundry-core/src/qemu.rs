@@ -123,6 +123,14 @@ impl InstanceState {
 /// live in `instances/` beneath it; other per-user foundry state
 /// (e.g. the trace verdict cache, spec 9.8) lives directly here.
 pub fn foundry_state_dir() -> PathBuf {
+    // Hermetic override for tests/CI (same precedent as
+    // FOUNDRY_MOCK_ENV): when set, all state (instances, verdict
+    // caches) lives under this directory instead of the OS data dir.
+    if let Ok(dir) = std::env::var("FOUNDRY_STATE_DIR") {
+        if !dir.trim().is_empty() {
+            return PathBuf::from(dir);
+        }
+    }
     match dirs::data_dir() {
         Some(base) => base.join("qnx-foundry"),
         None => PathBuf::from(".local/share/qnx-foundry"),

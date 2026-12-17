@@ -1,7 +1,7 @@
 //! §12.0.4 drift guard: every `IT-…` ID cited in test sources must
-//! appear in the registry, and every registry row marked
-//! "implemented" must be cited by a test. Part 2 rows are marked
-//! `planned` and are exempt from the second direction until landed.
+//! appear in the registry, and every ID in the registry's
+//! implemented sections (Part 1 + Part 2, down to the Future
+//! section) must be cited by a test.
 
 mod common;
 
@@ -49,12 +49,13 @@ fn registry_matches_test_sources() {
     let mut registry_ids = BTreeSet::new();
     scan_ids(&registry_text, &mut registry_ids);
 
-    // Rows in the "implemented" table section must be cited.
+    // Rows in the implemented sections (Part 1 + Part 2, bounded
+    // by the Future heading) must be cited.
     let implemented_section = registry_text
         .split("## Part 1")
         .nth(1)
-        .and_then(|s| s.split("## Part 2").next())
-        .expect("registry Part 1 section");
+        .and_then(|s| s.split("## Future").next())
+        .expect("registry implemented sections");
     let mut implemented_ids = BTreeSet::new();
     scan_ids(implemented_section, &mut implemented_ids);
 
@@ -79,4 +80,60 @@ fn registry_matches_test_sources() {
 
 fn fixtures_marker() -> PathBuf {
     common::fixtures_dir()
+}
+
+/// Collect fixture files under `root` as `/`-joined relative paths.
+fn collect_fixture_files(dir: &Path, root: &Path, out: &mut BTreeSet<String>) {
+    for entry in std::fs::read_dir(dir).expect("read fixture dir") {
+        let path = entry.expect("fixture entry").path();
+        if path.is_dir() {
+            collect_fixture_files(&path, root, out);
+        } else {
+            let rel = path
+                .strip_prefix(root)
+                .expect("fixture path under root")
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            out.insert(rel);
+        }
+    }
+}
+
+/// IT-FIXTURE-001 (§12.11): every file under `tests/fixtures/`
+/// matches its SHA-256 in `checksums.json` (computed over
+/// LF-normalized bytes, so CRLF/LF checkouts hash identically),
+/// and the manifest carries no stale entries. `checksums.json`
+/// itself is the only unhashed file.
+#[test]
+fn fixture_checksums_match_manifest() {
+    use sha2::Digest;
+
+    let root = common::fixtures_dir();
+    let manifest_text =
+        std::fs::read_to_string(root.join("checksums.json")).expect("read checksums.json");
+    let manifest: std::collections::BTreeMap<String, String> =
+        serde_json::from_str(&manifest_text).expect("checksums.json parses");
+
+    let mut files = BTreeSet::new();
+    collect_fixture_files(&root, &root, &mut files);
+    files.remove("checksums.json");
+
+    for rel in &files {
+        let expected = manifest
+            .get(rel)
+            .unwrap_or_else(|| panic!("{rel} missing from checksums.json"));
+        let bytes = std::fs::read(root.join(rel)).expect("read fixture");
+        let normalized = String::from_utf8_lossy(&bytes).replace("\r\n", "\n");
+        let actual = hex(&sha2::Sha256::digest(normalized.as_bytes()));
+        assert_eq!(&actual, expected, "checksum drift for {rel}");
+    }
+    for key in manifest.keys() {
+        assert!(files.contains(key), "stale checksums.json entry: {key}");
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }

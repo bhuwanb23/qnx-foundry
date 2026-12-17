@@ -4,9 +4,9 @@ Every integration test carries an `IT-<MODULE>-<NNN>` ID in a
 doc-comment at its definition site. This registry is the
 human-readable index. A drift-guard test
 (`crates/foundry-cli/tests/registry.rs`) asserts that every ID
-cited in test sources appears here, and every row marked
-`implemented` below is cited by at least one test. Part 2 rows
-are listed as `planned` and are not yet enforced.
+cited in test sources appears here, and every row in the
+implemented sections (Part 1 + Part 2 below, down to the Future
+section) is cited by at least one test.
 
 Classification: `offline` = no QEMU/SDP/network needed (§12.0);
 `toolchain` = needs gcc+cmake on PATH (online-by-host, skipped
@@ -46,15 +46,32 @@ plus SDP + QEMU (§12.7/§12.8).
 | IT-MIGRATE-004 | migrate | Watch: baseline → file edit → delta reported → clean kill | offline | seconds | delta > 0 |
 | IT-MIGRATE-005 | migrate | `--checklist` dedup: 10× io-pkt → exactly 1 entry | offline | <1 s | 1 entry |
 
-## Part 2 (§12.6–§12.11) — planned
+## Part 2 (§12.6–§12.11) — implemented
 
 | ID | Module | Description | Class | Status |
 |---|---|---|---|---|
-| IT-ANALYZE-BF-001..003 | analyze | Buildfile fixtures A(CLEAN)/B(WARNINGS, 4 planted)/C(UNSAFE) verdicts + finding IDs | offline | planned |
-| IT-ANALYZE-LOG-001..003 | analyze | Log fixtures A(HEALTHY)/B(DEGRADED+burst)/C(CRITICAL) verdicts, sparkline, dominant component | offline | planned |
-| IT-QEMU-001..004 | qemu | Boot/status/stop lifecycle, deploy+test, port conflicts, stale-state recovery | online | planned |
-| IT-TRACE-001 | trace | Capture→summary→check on tracelogger workload, TC-004 WARNING only | online | planned |
-| IT-DASHBOARD-001..003 | dashboard | Smoke start/stop, minimum-size guard, panic recovery | offline | planned |
-| Scenario A | e2e | New-project workflow (doctor→scaffold→migrate CLEAN) | offline | planned |
-| Scenario B | e2e | Port-and-verify workflow across three JSON reports | toolchain | planned |
-| Scenario C | e2e | Doctor-gated CI workflow from `--json` output | offline | planned |
+| IT-ANALYZE-BF-001 | analyze | Buildfile A (demo) verdict CLEAN, exit 0, zero findings | offline | implemented (SDP-less; BF-STR-003 path unit-covered) |
+| IT-ANALYZE-BF-002 | analyze | Buildfile B verdict WARNINGS, exactly 4 planted findings, SEC-005 did-you-mean `slog2_write` | offline | implemented |
+| IT-ANALYZE-BF-003 | analyze | Buildfile C verdict UNSAFE, `--ci` exit 1 (actual semantics; spec said 2), SEC-002 on `capabilities=ALL`, capability summary lists sshd | offline | implemented |
+| IT-ANALYZE-LOG-001 | analyze | Log A verdict HEALTHY/HIGH CONFIDENCE, `--ci` exit 0, 500 entries, 0 parse warnings | offline | implemented |
+| IT-ANALYZE-LOG-002 | analyze | Log B verdict DEGRADED, burst dominant pattern ×400, `app` dominant (410 ERROR), 20-bucket timeline, trend INCREASING | offline | implemented |
+| IT-ANALYZE-LOG-003 | analyze | Log C verdict CRITICAL/HIGH, `--ci` exit 2, `procnto` dominant critical source (50) | offline | implemented |
+| IT-QEMU-001 | qemu | Boot→status→stop: dry-run cmdline/ports + empty-state offline; READY poll + port ranges + stop online | offline + online legs | implemented (online legs gated FOUNDRY_QEMU_TEST=1, NOT VERIFIED here) |
+| IT-QEMU-002 | qemu | Deploy→test: usage/not-running errors offline; deploy + PASS verdict online | offline + online legs | implemented (online legs gated) |
+| IT-QEMU-003 | qemu | Port conflicts: named dry-run + flag validation offline; twin-boot distinct ports online | offline + online legs | implemented (online legs gated) |
+| IT-QEMU-004 | qemu | Stale-state recovery: fabricated dead-PID READY file → status STOPPED, file rewritten `pid: null` | offline | implemented (fully offline; spec said DEAD, actual STOPPED) |
+| IT-TRACE-001 | trace | Capture→summary→check: missing/absent-traceprinter exit codes offline; stub-traceprinter summary+check (Unix); live capture online with TC-004 WARNING expected | offline + online leg | implemented (online leg gated, NOT VERIFIED here) |
+| IT-DASHBOARD-001 | dashboard | Smoke start/stop adapted: non-TTY refusal exit 1 + actionable message (TTY frame/q-keypress covered in-process, Phase 10) | offline | implemented (adapted) |
+| IT-DASHBOARD-002 | dashboard | Flag validation before TTY check (`--refresh-ms` range, `--theme` names) exit 2 | offline | implemented (min-size guard is TTY-only, deviation) |
+| IT-DASHBOARD-003 | dashboard | `--test-panic` non-TTY graceful exit 1 (panic-hook restore covered in-process) | offline | implemented (adapted) |
+| IT-SCENARIO-001 | e2e | Scenario A new-project workflow: doctor Mock A READY → scaffold app → build-test attempted → migrate scan CLEAN | offline | implemented |
+| IT-SCENARIO-002 | e2e | Scenario B port-and-verify: in-process 37-rule port → migrate patched tree CLEAN → analyze demo buildfile CLEAN → JSON/timestamp checks | offline (port leg in-process; binary leg toolchain-gated elsewhere) | implemented |
+| IT-SCENARIO-003 | e2e | Scenario C doctor-gated CI: Mock B PARTIAL exit 1, downstream JSON consumer extracts the 8 failing IDs with remediation text | offline | implemented |
+| IT-FIXTURE-001 | fixtures | Fixture integrity: every file under `tests/fixtures/` matches its SHA-256 in `checksums.json` (LF-normalized) | offline | implemented (§12.11) |
+
+## Future
+
+Phase 16 hardening items (real-library porter trials, macOS host,
+performance) and Phase 17 stretch goals have no integration-test
+rows yet; when implemented they land above with IDs and this
+section shrinks accordingly.
