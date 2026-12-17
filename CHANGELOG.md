@@ -86,6 +86,50 @@ and this project uses [Semantic Versioning](https://semver.org/).
   (`.github/workflows/release.yml`) publishing checksummed Linux
   binaries; CONTRIBUTING rewritten (Code of Conduct linked).
 
+#### Phase 16 post-submission hardening
+
+- Triage + regression contract (`docs/validation/triage.md`):
+  visibility×severity ordering of known gaps; every misfire fix
+  ships with a Tier 0 test; suite grew 739 → 779 tests.
+- Porter trials (§16.1): offline in-process harness
+  (`crates/foundry-port/examples/validate_library.rs`) run over
+  spdlog, libuv, nlohmann/json, Abseil, Mosquitto with committed
+  reports + patch inspection (`docs/validation/`). Eight misfire
+  repairs (header-only detection in subdir CMake trees, rule 14
+  mask argument, link-flag dedup, Unicode-quote diagnostics,
+  declaration-site guard, `#elif` insertion point, guarded-include
+  probe, symbol-on-directive suppression). Rule DB stays at 37;
+  qcc/QEMU stages are runbook §8 (SKIP-labeled, never faked).
+- libqnxcompat runtime suite (§16.2): `libqnxcompat/tests-runtime/`
+  — 6 programs, 78 assertion sites, PASS/FAIL/SKIP protocol;
+  authored + inspection-checked, execution SDP-gated (runbook §9).
+- Dashboard (§16.3): poller-lifecycle freshness (no false STALE),
+  interval/4 start staggering, same-tick resize + minimum-size
+  message, modal Tab-to-buttons with inline per-keystroke
+  validation and Enter-on-Cancel dismiss, resize-preserved modal
+  state, poller-precomputed render strings, `--perf` frame stats.
+- Edge hardening (§16.4): `port --build-system` + `--local`,
+  `#ifndef __QNX__` exemption, clean-verdict messaging, clone
+  2s/4s/8s backoff with transient/permanent split, corrupt state
+  files read as DEAD (QEMU store + dashboard job panel), SCP
+  post-transfer size verification with bounded retries (auth
+  failures never retried), migrate binary heuristic +
+  `follow_links(false)` default with `--follow-links`, macOS
+  doctor HVF probe (`kern.hv_support`), macOS CI job and
+  ad-hoc-codesigned release builds.
+- Performance (§16.5): baselines in `docs/PERFORMANCE.md` (doctor
+  0.48 s, migrate 50k lines 0.22 s, logs 50k 0.11 s — debug
+  profile, targets met 10–45×); streaming slog2 parser,
+  10,000-event burst dominant-pattern cap, Engine B pattern
+  pre-filter. Rayon assessed and not adopted (already parallel;
+  no measured need).
+- Docs (§16.6): README PARTIAL-doctor expected-output block
+  (captured from the Mock B harness), known-limitations
+  collapsible, libuv trial callout, copy-safety sweep; live
+  migration-watch GIF (`assets/gif/watch.gif`,
+  `scripts/make-watch-gif.py`); libuv/dashboard GIF shot-lists
+  gated to SDP/TTY hosts (`docs/validation/gif-shotlists.md`).
+
 #### Phase 1 core services
 
 - Phase 1 core services in `foundry-core`:

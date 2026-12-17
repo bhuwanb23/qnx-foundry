@@ -282,6 +282,10 @@ fn build_timeline(entries: &[LogEntry]) -> Timeline {
     }
 }
 
+/// Cap on events considered for a burst's dominant-pattern
+/// computation (spec 16.4.4).
+const MAX_DOMINANT_EVENTS: usize = 10_000;
+
 /// Sliding-window burst detection (§7.2.3). On detection the
 /// burst is extended to the maximal run still within the window
 /// of its start, then scanning resumes after it — this matches
@@ -316,7 +320,11 @@ fn detect_bursts(entries: &[LogEntry], opts: &AnalysisOptions) -> Vec<BurstEvent
             let mut comps: Vec<String> = window.iter().map(|x| x.component.clone()).collect();
             comps.sort();
             comps.dedup();
-            let grouped = dominant_patterns(window.iter().map(|x| x.message.as_str()));
+            // Spec 16.4.4/16.5.4: cap dominant-pattern work at
+            // 10,000 events per burst so a pathological mega-burst
+            // cannot blow up cost; burst count/span stay exact.
+            let dominant_slice = &window[..window.len().min(MAX_DOMINANT_EVENTS)];
+            let grouped = dominant_patterns(dominant_slice.iter().map(|x| x.message.as_str()));
             let (dominant_pattern, dominant_count) = grouped
                 .first()
                 .cloned()
@@ -740,6 +748,28 @@ mod tests {
         assert!(b.dominant_pattern.contains("<N>"), "{}", b.dominant_pattern);
         assert_eq!(b.dominant_count, 20);
         assert_eq!(b.components, vec!["myapp"]);
+    }
+
+    #[test]
+    fn mega_burst_dominant_capped_but_count_exact() {
+        // Spec 16.4.4: a >10,000-event burst keeps an exact count
+        // while dominant-pattern work is capped at the first
+        // 10,000 events (all pattern "alpha" here).
+        let mut text = String::new();
+        for i in 0..12_000u64 {
+            let msg = if i < 10_000 {
+                format!("alpha failure {}", i)
+            } else {
+                format!("beta failure {}", i)
+            };
+            text.push_str(&entry_line(100_000 + i, "myapp", "E", &msg));
+        }
+        let (_s, a) = analyze_text(&text);
+        assert_eq!(a.bursts.len(), 1, "{:?}", a.bursts);
+        let b = &a.bursts[0];
+        assert_eq!(b.count, 12_000);
+        assert_eq!(b.dominant_count, 10_000);
+        assert!(b.dominant_pattern.contains("alpha"), "{}", b.dominant_pattern);
     }
 
     #[test]

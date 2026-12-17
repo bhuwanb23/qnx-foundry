@@ -165,10 +165,108 @@ For each item, append evidence — do not edit history:
    require `checksums.json` regeneration + a
    `tests/fixtures/CHANGELOG.md` entry (IT-FIXTURE-001 enforces).
 
+## 8. Phase 16 §16.1 — porter trials, stages 3–4 (per library)
+
+The offline trials (`docs/validation/<library>.md`) cover stages
+1–2 only (detection + matcher/patcher on harvested diagnostics).
+Stages 3–4 below close them on an SDP host. Pinned refs are
+recorded in each validation report; re-pin to those exact refs
+(depth-1 clones used for the trials).
+
+For **each** of spdlog, libuv, nlohmann/json, abseil-cpp,
+mosquitto:
+
+```sh
+# Stage 3 — qcc convergence loop (the full pipeline minus QEMU).
+# Time it: the §16.5.1 targets are spdlog < 3 min, libuv < 8 min
+# (excluding QEMU boot).
+time foundry port <url>@<pinned-ref> --no-qemu
+# expect: verdict recorded; compare rules fired / iterations /
+# unresolved against the offline report's JSON. Divergence is a
+# finding, not a failure of the runbook — append it to the
+# validation report (stage-3 addendum) verbatim.
+
+# Stage 4 — deploy + smoke test on the guest.
+foundry qemu boot demo            # once, stays running
+time foundry port <url>@<pinned-ref> --qemu-instance demo --smoke-test
+# expect: deployment record + smoke verdict in the report;
+# note the dev-mode (SSH-user) smoke caveat from §12.7 if used.
+```
+
+Recording format (append one row per library to the Phase 16
+closure in `docs/architecture/completion-audit.md`):
+
+| Library | Pinned ref | Stage 3 verdict + wall time (date/host) | Stage 4 smoke verdict | vs offline trial |
+|---|---|---|---|---|
+| spdlog | | | | |
+| libuv | | | | |
+| nlohmann/json | | | | |
+| abseil-cpp | | | | |
+| mosquitto | | | | |
+
+Header-only note (nlohmann/json): expect the CLEAN assessment
+("No violations found…", §16.4.2) — a header compile-check
+instead of a binary smoke test is the correct stage-4 outcome.
+
+## 9. Phase 16 §16.2 — libqnxcompat runtime suite execution
+
+The suite is authored at `libqnxcompat/tests-runtime/` (78
+assertion sites, 20 scenarios, PASS/FAIL/SKIP protocol) and was
+**not executed** during Phase 16 (no C compiler on the dev host;
+all outcomes SKIP). On the SDP host:
+
+```sh
+make -C libqnxcompat test-runtime        # builds build/test_runtime_*.c
+for t in libqnxcompat/build/test_runtime_*.c; do :; done  # (list built exes)
+for exe in libqnxcompat/build/test_runtime_*; do
+  foundry qemu deploy demo "$exe" --dest "/tmp/$(basename $exe)" --chmod +x
+  foundry qemu test demo "/tmp/$(basename $exe)"
+  # record the RESULT line + any FAIL lines verbatim
+done
+```
+
+Expected: `RESULT <prog> pass=N fail=0 skip=K` per program
+(skip only where the harness documents a conditional: sched
+readback without `_NTO_TCTL_RUNMASK_GET_AND_SET_64`, and the
+epoll close-without-DEL safety property which asserts
+no-EBADF rather than the spec-sketch event — see
+`docs/validation/libqnxcompat-runtime.md` for the three encoded
+divergences). Categorise every FAIL per §16.2.3 (Tier A semantic
+/ timing jitter / environment) in the addendum; a Tier A FAIL
+blocks flipping §16.2 to verified. Repeat for aarch64le when a
+guest image is available.
+
+## 10. Phase 16 §16.3/§16.5.5 — dashboard TTY checklist (extends §6)
+
+On a real TTY ≥ 120×40 (plus one resize step), in addition to §6:
+
+1. **Freshness honesty:** boot a QEMU instance while the
+   dashboard runs — the QEMU panel must not flash STALE during a
+   slow poll; poller dots show POLLING→FRESH, and STALE appears
+   only after a completed poll returns old data.
+2. **Staggering:** with `--perf`, watch frame times during a
+   port job — no periodic 4-panel refresh burst spikes.
+3. **Resize:** drag the terminal smaller/larger mid-run — no
+   blank frame; below minimum size shows the inline message;
+   with a modal open, field values survive the resize.
+4. **Modals:** open each form (boot/port/scaffold) — Tab cycles
+   fields then Confirm/Cancel stops; ←/→ cycles dropdowns;
+   typing shows inline validation immediately; Enter on Cancel
+   dismisses; Esc dismisses.
+5. **Perf recording:** launch `foundry dashboard --perf`, record
+   (a) time-to-first-frame from process start (target < 500 ms),
+   (b) action-bar frame stats after 60 s idle and 60 s under a
+   running port job (target p99 < 10 ms; the overlay shows
+   avg + last — note the rolling-window caveat when reporting).
+
+Record: host, terminal size, TTF ms, idle/under-load frame
+stats, pass/fail per numbered item.
+
 ## What this runbook does not cover
 
-- Phase 16 hardening (porter trials on 5+ real libraries, macOS
-  host matrix, performance tuning) — post-judging scope, tracked
-  in the completion audit.
+- Phase 16 hardening *execution* is covered by §§8–10 above
+  (offline halves are done and committed under
+  `docs/validation/`); the SDP/TTY executions themselves remain
+  gated on a licensed host.
 - Phase 17 stretch goals (library registry, batch porting, VS Code
   extension) — future directions, not verification debt.

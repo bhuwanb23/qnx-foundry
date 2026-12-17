@@ -8,6 +8,15 @@
 //! §6.6 confidence modifiers applied to the deduplicated set.
 //! Full report renderers (§6.7/§6.10), CI mode (§6.8) and watch
 //! mode (§6.9) build on this core.
+//!
+//! Line endings (spec 16.4.5): both engines scan text as read.
+//! Rust's regex engine matches `$` at `\n` and `\r\n` alike, so
+//! CRLF trees (common in Windows-developed QNX projects) scan
+//! correctly with no normalisation. This crate has no tree-sitter
+//! engine — the AST-lite engine is line-oriented — so the
+//! spec's CRLF→LF normalise-and-remap requirement does not arise;
+//! if a tree-sitter engine is ever added it must implement that
+//! remapping before its results are trusted for locations.
 
 pub mod dedup;
 pub mod discovery;

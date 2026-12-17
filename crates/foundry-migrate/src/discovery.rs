@@ -460,7 +460,7 @@ mod tests {
         assert!(!is_binary(b""));
         // Small amount of invalid UTF-8 (<=10%) stays text.
         let mut latin1_comment = b"// caf\xe9\nint x;\n".to_vec();
-        latin1_comment.extend(std::iter::repeat(b'a').take(200));
+        latin1_comment.extend_from_slice(&[b'a'; 200]);
         assert!(!is_binary(&latin1_comment));
     }
 

@@ -35,7 +35,7 @@ Nothing claims verification that did not happen.
 | 13 | Documentation | **Done** | Professional-docs pass (2026-12-17): spec-shaped README with generated command reference + hero GIF, new `ARCHITECTURE.md`, expanded `RULES.md` (37 before/after) and 7-step `CODELAB.md`, living-docs generator + drift guards. See closure section below |
 | 14 | Demo video & assets | **Done** | Launch film + poster exist (`assets/video/`); hero GIF `assets/gif/demo.gif` rendered from real CLI output (`scripts/make-demo-gif.py`). Optional: re-record on a real terminal/SDP host later |
 | 15 | Devpost submission | **Done (per author)** | Author confirmed the Devpost submission was completed (2026-12-17). Drafts remain in `docs/submission/` as the record; the submission itself lives outside the repo |
-| 16 | Post-submission hardening | **Deferred** | Porter trials on 5+ real libraries, macOS host, performance tuning — post-judging scope, needs SDP host/time |
+| 16 | Post-submission hardening | **Done except SDP/TTY-gated** | Offline halves complete (2026-12-17): 5-library porter trials + 8 misfire repairs, libqnxcompat runtime suite authored, dashboard lifecycle polish, §16.4 edge hardening, §16.5 baselines (`docs/PERFORMANCE.md`), §16.6 README/GIF pass. qcc/QEMU stages, runtime execution, TTY/perf measurements, real-macOS behaviour = runbook §§8–10. See closure section below |
 | 17 | Stretch goals | **Future** | Library registry, batch porting, VS Code extension, community rules, standalone libqnxcompat distribution |
 
 ## What the completion pass changed
@@ -122,6 +122,10 @@ guard + fixture checksum test green.
 | Scaffold `qcc` compile gate; interactive wizard on a TTY | — | §5 |
 | Dashboard TTY items (120×40 frame, `q` exit, min-size, panic restore) | in-process Phase 10 tests cover logic | §6 |
 | `foundry doctor` against a real SDP install | mock seam covers logic offline | §0 |
+| §16.1 porter trials stages 3–4 (qcc compile + QEMU smoke, 5 libraries) | offline stages 1–2 committed in `docs/validation/` | §8 |
+| §16.2 libqnxcompat runtime suite execution on QNX 8.0 | authored + inspection-checked; all outcomes SKIP-not-run | §9 |
+| §16.3 dashboard TTY behaviours + §16.5.5 TTF/p99 frame targets | in-process tests cover logic; `--perf` instrumentation in place | §10 |
+| macOS real-hardware behaviour (HVF probe, qemu, port env) | HVF probe logic unit-tested via mock seam; CI macos job + codesigned release are YAML-only until first run/tag | §10 + workflows |
 
 ## Manual tasks remaining
 
@@ -199,3 +203,66 @@ binary or source (no spec fiction carried over):
   new drift guards), clippy `-D warnings` clean, generator
   idempotent + `--check` green, all relative doc links resolve,
   GIF probed at 27.8 s / 0.18 MB.
+
+## Phase 16 hardening closure (2026-12-17)
+
+Delivered against `docs/plan/phase_16.md` on a Windows host with
+no SDP/`qcc`/QEMU/TTY, under the honesty rule that anything
+needing those is authored precisely, gated loudly, and never
+faked. Evidence index: `docs/validation/README.md`.
+
+- **§16.0 triage**: `docs/validation/triage.md` — Tier A/B/C
+  ordering + regression contract (every misfire fix with a Tier 0
+  test; suite 739 → **779 passed**, 0 failed, 1 ignored).
+- **§16.1 porter trials**: all 5 libraries through the offline
+  harness (detection + matcher/patcher on harvested diagnostics,
+  patch inspection per file, false-negative greps). Eight
+  misfire repairs, each test-pinned; rule DB stable at 37 (no new
+  rules — syslog/linux-errqueue candidates documented as needing
+  SDP failure samples). Committed: `docs/validation/<lib>.md/.json`
+  ×5. One documented deferred finding (F-A: rule 1 appends
+  `-lsocket` inside platform-guarded CMake blocks — inert on QNX).
+  Stages 3–4 → runbook §8.
+- **§16.2 runtime suite**: `libqnxcompat/tests-runtime/` (6
+  programs, 78 assertion sites, PASS/FAIL/SKIP protocol, Makefile
+  `test-runtime` target). Inspection found no shim defects; three
+  spec divergences encoded + documented. Execution → runbook §9.
+- **§16.3 dashboard**: lifecycle freshness (Idle/Polling/Fresh/
+  Stale/Dead — no false STALE), poller staggering, same-tick
+  resize, modal hardening (inline validation, Esc/Enter-on-Cancel,
+  Tab-to-buttons, resize-preserved values), precomputed render
+  strings, `--perf` frame stats. TTY visuals → runbook §10.
+- **§16.4 edge hardening**: `--build-system` override + `--local`,
+  multi-system JSON reporting, Meson cross-file (pre-existing,
+  verified), pregenerated-`configure` handling (test-pinned),
+  `#ifndef __QNX__` exemption, clean-verdict messaging,
+  libqnxcompat injection skip, clone backoff with
+  transient/permanent split, corrupt-state → DEAD (QEMU store +
+  dashboard jobs), SCP size verification + bounded retry (auth
+  never retried), migrate binary heuristic + `--follow-links`
+  (default off), macOS HVF doctor probe + CI macos job +
+  ad-hoc-codesigned release matrix (YAML-only). Deviations: the
+  header-only compile-check path (pre-existing) satisfies the
+  spec's minimal-CMake intent; Meson *wrap* handling and
+  multi-system *injection-to-all* remain limitations; macOS
+  port env re-sourcing is covered by explicit `BuildEnvironment`
+  application per spawn (verified in `build.rs`).
+- **§16.5 performance**: `docs/PERFORMANCE.md` baselines via
+  `scripts/bench_perf.py` — doctor 0.48 s (<5 s), migrate 50k
+  0.22 s (<10 s), logs 50k 0.11 s (<2 s), all debug-profile with
+  10–45× margins. Fixes shipped for scaling bounds (streaming
+  slog2 parse, 10k burst cap, Engine B pre-filter); rayon
+  assessed and **not** adopted — patching/scanning were already
+  thread-parallel and no baseline showed need (the plan's
+  measured-fix rule). Dashboard TTF/p99 → runbook §10.
+- **§16.6 README/GIFs**: PARTIAL-doctor expected-output block
+  (captured from the Mock B harness), known-limitations
+  collapsible, libuv trial callout, copy-safety sweep clean,
+  rule count verified at 37. Watch GIF captured live
+  (`assets/gif/watch.gif`, 12.8 s, 0.04 MB,
+  `scripts/make-watch-gif.py`); libuv/dashboard GIFs are
+  shot-lists (`docs/validation/gif-shotlists.md`).
+- Verification: `cargo test --workspace` **779 passed / 0 failed /
+  1 ignored** (29 suites), clippy `--workspace --all-targets
+  -D warnings` clean, generator `--check` green. Gated remainders
+  are itemised in the NOT VERIFIED list above (runbook §§8–10).

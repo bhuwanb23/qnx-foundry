@@ -16,6 +16,7 @@
 //! (NOT VERIFIED against a real traceprinter/.kev on this host).
 
 use std::collections::BTreeSet;
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -278,14 +279,43 @@ pub fn parse_slog2_text(
     source_path: &str,
     boot_epoch_override: Option<i64>,
 ) -> LogSession {
+    ingest_lines(
+        text.lines()
+            .map(|l| Ok::<String, std::io::Error>(l.to_string())),
+        source_path,
+        boot_epoch_override,
+    )
+}
+
+/// Line-streaming core of the parser (spec 16.5.4): consumes one
+/// line at a time so arbitrarily large logs never sit whole in
+/// memory as raw text — peak extra memory is the parsed entries
+/// (which the session analyses require) plus one line buffer. A
+/// mid-stream IO error becomes a parse warning; parsing continues.
+fn ingest_lines(
+    lines: impl Iterator<Item = Result<String, std::io::Error>>,
+    source_path: &str,
+    boot_epoch_override: Option<i64>,
+) -> LogSession {
     let mut entries: Vec<LogEntry> = Vec::new();
     let mut warnings: Vec<ParseWarning> = Vec::new();
     let mut header_epoch: Option<i64> = None;
     let mut line_count = 0usize;
 
-    for (idx, raw) in text.lines().enumerate() {
+    for (idx, raw_result) in lines.enumerate() {
         line_count += 1;
         let line_no = (idx + 1) as u32;
+        let raw_owned = match raw_result {
+            Ok(line) => line,
+            Err(_) => {
+                warnings.push(ParseWarning {
+                    line_no,
+                    content: "<unreadable line>".to_string(),
+                });
+                continue;
+            }
+        };
+        let raw = raw_owned.as_str();
         if raw.trim().is_empty() {
             continue; // blank lines carry no information
         }
@@ -369,6 +399,8 @@ fn load_one_text(path: &Path, boot_epoch: Option<i64>) -> Result<LogSession, Str
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("kev"))
     {
+        // traceprinter's stdout is materialised by Command::output
+        // inherently; the text-file path below streams instead.
         let text = traceprinter_text(path)?;
         Ok(parse_slog2_text(
             &text,
@@ -376,10 +408,13 @@ fn load_one_text(path: &Path, boot_epoch: Option<i64>) -> Result<LogSession, Str
             boot_epoch,
         ))
     } else {
-        let text = std::fs::read_to_string(path)
+        // Streaming parse (spec 16.5.4): line-by-line through a
+        // buffered reader, never the whole file as one String.
+        let file = std::fs::File::open(path)
             .map_err(|e| format!("cannot read log file '{}': {e}", path.display()))?;
-        Ok(parse_slog2_text(
-            &text,
+        let reader = std::io::BufReader::new(file);
+        Ok(ingest_lines(
+            reader.lines(),
             &path.display().to_string(),
             boot_epoch,
         ))

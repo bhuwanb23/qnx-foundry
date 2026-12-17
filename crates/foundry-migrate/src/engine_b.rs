@@ -20,6 +20,8 @@
 //! `initializer_pair` label is assigned by co-location rather
 //! than true initializer parsing.
 
+use std::collections::HashSet;
+
 use crate::discovery::ScannedFile;
 use crate::engine_a::line_col;
 use crate::regions::RegionMap;
@@ -83,6 +85,17 @@ impl AstEngine for PureRustAstEngine {
         let toks = tokenize(file, regions);
         let includes = include_directives(file);
         let text = &file.text;
+        // Pattern pre-filter (spec 16.5.3): the set of identifier
+        // spellings present in this file. A pattern whose required
+        // literal cannot occur is skipped without its token scan —
+        // clean files cost O(tokens) once, not O(patterns x tokens).
+        // The filter is an exact superset of each arm's match
+        // condition, so it can never skip a true positive.
+        let idents: HashSet<&str> = toks
+            .iter()
+            .filter(|t| t.kind == TokKind::Ident)
+            .map(|t| tok_text(file, t))
+            .collect();
 
         // File-level facts for co-location/absence-gated patterns.
         let has_interrupt_attach = toks
@@ -96,6 +109,9 @@ impl AstEngine for PureRustAstEngine {
         let mut out = Vec::new();
         for pat in &self.patterns {
             let query = pat.ast_query.expect("filtered in new()");
+            if !query_plausible(&query, &idents, &includes, text) {
+                continue;
+            }
             let emit = |byte_off: usize,
                             matched_text: String,
                             node_kind: &str,
@@ -299,6 +315,45 @@ impl AstEngine for PureRustAstEngine {
             }
         }
         out
+    }
+}
+
+/// Whether `query` could possibly match this file, given the
+/// identifier spellings present (`idents`), the include targets,
+/// and the raw text — the §16.5.3 pattern pre-filter. Every arm
+/// mirrors the necessary condition of its scan loop below, so a
+/// `false` here guarantees the loop would emit nothing.
+fn query_plausible(
+    query: &AstQuery,
+    idents: &HashSet<&str>,
+    includes: &[IncludeHit],
+    text: &str,
+) -> bool {
+    match *query {
+        AstQuery::CallExact(name) | AstQuery::Identifier(name) | AstQuery::Macro(name) => {
+            idents.contains(name)
+        }
+        AstQuery::CallArgToken(call, _) => idents.contains(call),
+        AstQuery::CallAnyOf(names) | AstQuery::IdentifierAnyOf(names) => {
+            names.iter().any(|n| idents.contains(*n))
+        }
+        AstQuery::CallPrefix(prefix) | AstQuery::IdentifierPrefix(prefix) => {
+            idents.iter().any(|i| i.starts_with(prefix))
+        }
+        AstQuery::CallPrefixAnyOf(prefixes) => prefixes
+            .iter()
+            .any(|p| idents.iter().any(|i| i.starts_with(*p))),
+        AstQuery::MmapLegacyFlags => idents.contains("mmap"),
+        AstQuery::DlopenVersionedLibc => idents.contains("dlopen"),
+        AstQuery::ThreadCtlRunmaskLiteral => idents.contains("ThreadCtl"),
+        AstQuery::SysconfOnlnEqualsOne => idents.contains("sysconf"),
+        AstQuery::LibcMinorCompare => text.contains("__LIBC_MINOR__"),
+        AstQuery::IncludeContains(marker) => {
+            includes.iter().any(|i| i.path.contains(marker))
+        }
+        AstQuery::IncludeAnyOf(markers) => markers
+            .iter()
+            .any(|m| includes.iter().any(|i| i.path.contains(*m))),
     }
 }
 
@@ -950,5 +1005,57 @@ int after;\n";
     fn ast_engine_skips_non_code_classes() {
         let findings = scan_as("InterruptAttach(1);\n", FileClass::QnxBuildfile);
         assert!(findings.is_empty());
+    }
+
+    #[test]
+    fn pattern_prefilter_matches_scan_conditions() {
+        // Spec 16.5.3: the pre-filter must be an exact superset of
+        // each scan arm — absent literals skip, present ones run.
+        let none: HashSet<&str> = HashSet::new();
+        let some: HashSet<&str> = ["ThreadCtl", "epoll_create1", "sysconf"]
+            .into_iter()
+            .collect();
+        assert!(!query_plausible(&AstQuery::CallExact("mmap"), &some, &[], ""));
+        assert!(query_plausible(
+            &AstQuery::ThreadCtlRunmaskLiteral,
+            &some,
+            &[],
+            ""
+        ));
+        assert!(!query_plausible(&AstQuery::DlopenVersionedLibc, &some, &[], ""));
+        assert!(query_plausible(
+            &AstQuery::SysconfOnlnEqualsOne,
+            &some,
+            &[],
+            ""
+        ));
+        assert!(query_plausible(&AstQuery::CallPrefix("epoll_"), &some, &[], ""));
+        assert!(!query_plausible(&AstQuery::CallPrefix("kqueue"), &some, &[], ""));
+        assert!(!query_plausible(&AstQuery::LibcMinorCompare, &none, &[], "int x;\n"));
+        assert!(query_plausible(
+            &AstQuery::LibcMinorCompare,
+            &none,
+            &[],
+            "#if __LIBC_MINOR__ <= 3\n"
+        ));
+        let inc = [IncludeHit {
+            path: "sys/epoll.h".to_string(),
+            angled: true,
+            byte_off: 0,
+        }];
+        assert!(query_plausible(
+            &AstQuery::IncludeContains("epoll.h"),
+            &none,
+            &inc,
+            ""
+        ));
+        assert!(!query_plausible(
+            &AstQuery::IncludeContains("kqueue.h"),
+            &none,
+            &inc,
+            ""
+        ));
+        // End-to-end: a clean file yields no Engine B findings.
+        assert!(scan_src("int main(void){ return 0; }\n").is_empty());
     }
 }

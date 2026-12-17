@@ -19,6 +19,9 @@
 
 <sub>Rendered from real runs on a host without a QNX SDP (see the doctor segment's caption) — reproduce with <code>python scripts/make-demo-gif.py</code>. Prefer narrated footage? <a href="assets/video/launch-film.mp4">Watch the 60-second launch film</a> (1080p, poster: <a href="assets/video/launch-poster.jpg">launch-poster.jpg</a>).</sub>
 
+<img src="assets/gif/watch.gif" width="880" alt="foundry migrate --watch: initial scan finds 2 breaking and 1 warning issues; after one edit removing them, the watch loop reports all resolved and only the changed file re-scanned">
+<sub>Migration watch mode, captured live from the binary (one real edit mid-run, incremental re-scan) — reproduce with <code>python scripts/make-watch-gif.py</code>.</sub>
+
 </div>
 
 ## Why QNX Foundry Exists
@@ -115,6 +118,45 @@ QNX SDP 8.0 Installation
 Exit code `2` here is correct behaviour, not a crash: without an SDP the
 environment genuinely is not ready. `--offline` skips the two network checks.
 
+<details>
+<summary>Expected output on a PARTIAL machine (SDP present, gaps remaining)</summary>
+
+Captured against a simulated SDP host (the doctor test harness's Mock B
+fixture); paths shortened and passing groups elided. `PARTIAL` (exit `1`)
+means core features work and each ⚠️/❌ below carries its exact fix under
+"What to fix" — most PARTIAL machines are unblocked by one of: installing
+the missing QEMU architecture (`qemu-system-arm` / `brew install qemu`),
+adding the QNX Rust targets (`rustup target add x86_64-pc-nto-qnx800`),
+or freeing disk space.
+
+```text
+foundry doctor — 39 checks
+
+Environment Variables
+  ✅ QNX_HOST is set  QNX_HOST=…/fake-sdp/host
+  ✅ QNX_TARGET is set  QNX_TARGET=…/fake-sdp/target
+  …
+QNX SDP 8.0 Installation
+  ✅ QNX SDP version is 8.0  SDP 8.0.1 at …/fake-sdp
+  ⚠️ Both SDP targets are installed  Only the x86_64 target is installed
+  …
+QNX Build Utilities
+  ❌ QNX binutils are available  QNX binutils not found: ntox86_64-objdump
+  …
+QEMU Installation
+  ❌ QEMU aarch64 is installed  QEMU aarch64 not installed. Install it: …
+  …
+╔══════════════════════════════════════════════════╗
+║ ⚠️  QNX FOUNDRY — ENVIRONMENT PARTIAL            ║
+║ Core features work. Some features are limited.   ║
+║ See above for what to fix.                       ║
+╚══════════════════════════════════════════════════╝
+
+28 passed · 2 failed · 6 warned · 0 skipped
+```
+
+</details>
+
 ```bash
 foundry doctor --json     # machine-readable verdict for scripts/CI
 foundry doctor --fix      # offer to repair what is automatable (paths, rustup targets)
@@ -193,9 +235,41 @@ Exit code `0` means ported, `1` failure, `2` invalid input, `3` stopped
 [codelab](docs/CODELAB.md).
 
 > [!NOTE]
+> **Want a harder case?** libuv — a platform-abstraction layer full of
+> epoll, eventfd, and timerfd usage — is the portfolio's stress test:
+> the porter trial (detection, rule matching, and patching against its
+> real sources, run offline in-process) is documented end-to-end in
+> [docs/validation/libuv.md](docs/validation/libuv.md), alongside the
+> other four validation libraries. On an SDP host the same run drives
+> the full `qcc` convergence loop.
+
+> [!NOTE]
 > **Next steps:** the [full command reference](#command-reference) below,
 > the [architecture document](docs/ARCHITECTURE.md), and the
 > [codelab](docs/CODELAB.md).
+
+<details>
+<summary>Known limitations (the honest list)</summary>
+
+Full treatment in the [architecture document §7](docs/ARCHITECTURE.md#7-known-limitations):
+
+- **Driver development is out of scope** — the porter flags missing Linux
+  driver headers but never invents a QNX driver skeleton.
+- **No transitive porting** — dependencies must be ported first; the porter
+  reports unresolved symbols from unported dependencies rather than
+  recursing into the graph.
+- **libqnxcompat approximations** — edge-triggered epoll is best-effort,
+  timerfd carries pulse latency, `MFD_ALLOW_SEALING` is accepted but not
+  enforced (see the per-API table in `libqnxcompat/README.md`).
+- **Dashboard terminal requirements** — needs an interactive TTY (non-TTY
+  exits `1`); very small terminals degrade layout, and the global `--json`
+  flag has no dashboard effect.
+- **SDP-gated verification** — qcc compilation, QEMU execution, the
+  libqnxcompat runtime suite, and the live-port GIFs are runbook
+  procedures (`docs/testing/sdp-verification-runbook.md`), not claimed
+  results.
+
+</details>
 
 ## Command reference
 
@@ -391,13 +465,14 @@ Port a Linux C/C++ project to QNX 8.0: clone, detect the build system, build wit
 **Syntax**
 
 ```bash
-foundry port [OPTIONS] <URL>
+foundry port [OPTIONS] [URL]
 ```
 
 **Flags**
 
 | Flag | Description |
 |---|---|
+| `--local` | Port an existing local repository directory instead of cloning (spec 16.4.4): skips the network clone; the local tree is copied into the workspace like any clone source |
 | `--fix-strategy` | How fixes are applied: patch the sources, or shim them with libqnxcompat. Default: the [port] config strategy Possible values: - patch: Rewrite source files (the default) - shim: Keep sources untouched; satisfy missing APIs via libqnxcompat |
 | `--max-iterations` | Maximum auto-fix iterations (1–50). Default: the [port] config value (spec default 10) |
 | `--no-qemu` | Skip QEMU deployment and smoke-test stages |
@@ -448,6 +523,7 @@ foundry migrate [OPTIONS] <PATH>
 | `--include-comments` |  |
 | `--checklist` |  |
 | `--watch` |  |
+| `--follow-links` |  |
 
 **Exit codes**
 
@@ -608,11 +684,11 @@ foundry qemu boot [OPTIONS] [NAME]
 | `--image` | Path to the QNX disk or IFS image (default: `qemu.image` in config) |
 | `--memory` | RAM in MiB (default: 512, minimum: 256) |
 | `--bios` | aarch64 UEFI firmware (EDK2) for `-bios` |
-| `--detach` |  |
-| `--dry-run` |  |
+| `--detach` | Run detached in the background (serial log file, own process group) |
+| `--dry-run` | Print the QEMU command line that would be launched, without booting |
 | `--timeout` | Seconds to wait for SSH readiness (default: qemu.default_timeout_s, else 60) |
 | `--qemu-flag` | Extra QEMU flag, appended verbatim (repeatable) |
-| `--no-kvm` |  |
+| `--no-kvm` | Disable hardware acceleration (force TCG) |
 
 **Exit codes**
 
