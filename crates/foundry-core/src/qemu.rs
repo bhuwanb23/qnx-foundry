@@ -95,6 +95,29 @@ fn iso_now() -> String {
 }
 
 impl InstanceState {
+    /// Synthetic DEAD stand-in for a state file that fails schema
+    /// validation (spec 16.4.4): readers treat corrupt files as dead
+    /// instances instead of erroring or panicking. Status is ERROR
+    /// with no pid, so every caller renders it as not-running.
+    pub fn dead_placeholder(name: &str) -> Self {
+        let now = iso_now();
+        Self {
+            name: name.to_string(),
+            status: InstanceStatus::Error,
+            pid: None,
+            ssh_port: 0,
+            qmp_port: None,
+            arch: Arch::X86_64,
+            image_path: PathBuf::new(),
+            boot_time_utc: now.clone(),
+            last_active_utc: now,
+            kvm_enabled: false,
+            memory_mb: 0,
+            extra_flags: Vec::new(),
+            foundry_version: env!("CARGO_PKG_VERSION").to_string(),
+        }
+    }
+
     /// SSH command a user can paste into a terminal.
     pub fn ssh_hint(&self, user: &str) -> String {
         format!("ssh -p {} {}@127.0.0.1", self.ssh_port, user)
@@ -220,6 +243,13 @@ impl InstanceStore {
     }
 
     /// Reads the state file, or `None` when it does not exist.
+    ///
+    /// Schema validation (spec 16.4.4): a file that is not valid
+    /// [`InstanceState`] JSON, or whose embedded name disagrees with
+    /// the requested instance, is treated as DEAD — a synthetic
+    /// ERROR placeholder is returned (with a warning logged) rather
+    /// than an error, so status/stop paths degrade gracefully under
+    /// torn writes instead of failing every command.
     pub fn load(&self, name: &str) -> Result<Option<InstanceState>> {
         let path = self.path_for(name)?;
         if !path.is_file() {
@@ -227,13 +257,26 @@ impl InstanceStore {
         }
         let text = std::fs::read_to_string(&path)
             .with_context(|| format!("could not read {}", path.display()))?;
-        let state = serde_json::from_str(&text).with_context(|| {
-            format!(
-                "State file for instance '{name}' is corrupt. Remove it and retry: rm {}",
-                path.display()
-            )
-        })?;
-        Ok(Some(state))
+        match serde_json::from_str::<InstanceState>(&text) {
+            Ok(state) if state.name == name => Ok(Some(state)),
+            Ok(state) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    embedded = %state.name,
+                    requested = %name,
+                    "state file name mismatch; treating instance as dead (remove the file to clear)"
+                );
+                Ok(Some(InstanceState::dead_placeholder(name)))
+            }
+            Err(err) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "corrupt state file; treating instance as dead (remove the file to clear)"
+                );
+                Ok(Some(InstanceState::dead_placeholder(name)))
+            }
+        }
     }
 
     /// Deletes the state file if present.
@@ -2190,6 +2233,35 @@ mod tests {
         assert!(store.path_for("default").unwrap().is_file());
         store.delete("default").unwrap();
         assert!(store.load("default").unwrap().is_none());
+    }
+
+    #[test]
+    fn corrupt_state_file_loads_as_dead_placeholder() {
+        // Spec 16.4.4: schema-invalid state reads as DEAD, not an error.
+        let dir = tempfile::tempdir().unwrap();
+        let store = InstanceStore::new(dir.path());
+        std::fs::write(store.path_for("default").unwrap(), "{not json").unwrap();
+        let loaded = store
+            .load("default")
+            .unwrap()
+            .expect("corrupt file yields a placeholder, not None/error");
+        assert_eq!(loaded.name, "default");
+        assert_eq!(loaded.status, InstanceStatus::Error);
+        assert_eq!(loaded.pid, None);
+    }
+
+    #[test]
+    fn mismatched_name_state_file_loads_as_dead_placeholder() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = InstanceStore::new(dir.path());
+        let other = test_state("someone-else", InstanceStatus::Ready);
+        let path = store.path_for("default").unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, serde_json::to_string(&other).unwrap()).unwrap();
+        let loaded = store.load("default").unwrap().expect("placeholder");
+        assert_eq!(loaded.name, "default");
+        assert_eq!(loaded.status, InstanceStatus::Error);
+        assert_eq!(loaded.pid, None);
     }
 
     #[test]

@@ -1859,6 +1859,7 @@ mod tests {
         arm_exit: i32,
         x86_stdout: String,
         arm_stdout: String,
+        sysctl_stdout: String,
     }
 
     #[async_trait::async_trait]
@@ -1869,6 +1870,8 @@ mod tests {
                 (self.arm_exit, self.arm_stdout.clone())
             } else if program.contains("x86_64") {
                 (self.x86_exit, self.x86_stdout.clone())
+            } else if program.contains("sysctl") {
+                (0, self.sysctl_stdout.clone())
             } else {
                 (0, String::new())
             };
@@ -1918,6 +1921,7 @@ mod tests {
             arm_exit: 0,
             x86_stdout: "QEMU emulator version 8.2.0".into(),
             arm_stdout: "QEMU emulator version 8.2.0".into(),
+            sysctl_stdout: "kern.hv_support: 1\n".into(),
         }
     }
 
@@ -2076,6 +2080,42 @@ mod tests {
         );
         let checks3 = super::checks::qemu(&host3, None).await;
         assert_eq!(by_id(&checks3, 28).status, Status::Info);
+
+        // macOS with sysctl present (spec 16.4.3 HVF probe):
+        // kern.hv_support = 1 → PASS; = 0 → WARN.
+        assert_eq!(
+            super::checks::qemu::parse_hv_support("kern.hv_support: 1\n"),
+            Some(true)
+        );
+        assert_eq!(super::checks::qemu::parse_hv_support("kern.hv_support = 0"), Some(false));
+        assert_eq!(super::checks::qemu::parse_hv_support("garbage"), None);
+        let mut mac_tools: Vec<&str> = ALL_QEMU_TOOLS.to_vec();
+        mac_tools.push("sysctl");
+        let dir3b = tempfile::tempdir().unwrap();
+        let host3b = qemu_host(
+            dir3b.path(),
+            &mac_tools,
+            good_qemu_runner(),
+            Os::MacOs,
+            dir3b.path().join("no-kvm-here"),
+        );
+        let checks3b = super::checks::qemu(&host3b, None).await;
+        assert_eq!(by_id(&checks3b, 28).status, Status::Pass);
+        assert!(by_id(&checks3b, 28).message.contains("HVF"));
+
+        let mut no_hvf = good_qemu_runner();
+        no_hvf.sysctl_stdout = "kern.hv_support: 0\n".into();
+        let dir3c = tempfile::tempdir().unwrap();
+        let host3c = qemu_host(
+            dir3c.path(),
+            &mac_tools,
+            no_hvf,
+            Os::MacOs,
+            dir3c.path().join("no-kvm-here"),
+        );
+        let checks3c = super::checks::qemu(&host3c, None).await;
+        assert_eq!(by_id(&checks3c, 28).status, Status::Warn);
+        assert!(by_id(&checks3c, 28).message.contains("kern.hv_support = 0"));
 
         // Windows (Other branch here): INFO too.
         let dir4 = tempfile::tempdir().unwrap();

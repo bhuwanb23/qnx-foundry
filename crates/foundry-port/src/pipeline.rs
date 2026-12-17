@@ -170,6 +170,10 @@ pub struct PipelineServices<'a> {
     /// to the shared `foundry_state_dir()`; tests point it at a
     /// temp dir. The CLI always passes `None`.
     pub dashboard_state_dir: Option<PathBuf>,
+    /// User `--build-system` override (spec 16.4.1): forces the
+    /// primary build system instead of the detected one. The CLI
+    /// sets it from the flag; tests usually pass `None`.
+    pub build_system_override: Option<foundry_core::buildsys::BuildSystem>,
 }
 
 /// Why a stage failed, for exit-code mapping in the CLI.
@@ -243,6 +247,7 @@ pub async fn run_pipeline(state: &mut PortState, svc: &PipelineServices<'_>) -> 
     let progress = svc.progress;
     let base = dashboard_state_dir(svc);
     let repo_name = validate::parse_repo_url(&state.options.url)
+        .or_else(|_| validate::repo_ref_for_local_path(&state.options.url))
         .map(|repo| repo.name)
         .unwrap_or_else(|_| "unknown".to_string());
     let mut job = crate::jobstate::JobStateWriter::new(
@@ -299,12 +304,20 @@ async fn run_pipeline_inner(
     let repo = match validate::parse_repo_url(&state.options.url) {
         Ok(repo) => repo,
         Err(err) => {
-            progress.stage_finished(Stage::InputValidation, false);
-            return PipelineOutcome::Failed {
-                stage: Stage::InputValidation,
-                kind: FailureKind::Validation,
-                message: err.to_string(),
-            };
+            // Spec 16.4.4 `--local`: an existing directory path is
+            // accepted as the source (clone is then a local copy);
+            // identity derives from the directory name.
+            match validate::repo_ref_for_local_path(&state.options.url) {
+                Ok(repo) => repo,
+                Err(_) => {
+                    progress.stage_finished(Stage::InputValidation, false);
+                    return PipelineOutcome::Failed {
+                        stage: Stage::InputValidation,
+                        kind: FailureKind::Validation,
+                        message: err.to_string(),
+                    };
+                }
+            }
         }
     };
     if let Err(err) = validate::validate_options(&state.options) {
@@ -411,7 +424,15 @@ async fn run_pipeline_inner(
     progress.stage_started(Stage::BuildSystemDetection);
     job.set_stage(Stage::BuildSystemDetection);
     job_emit(job, progress);
-    let detection = detect::detect_build_systems(&repo_path);
+    let mut detection = detect::detect_build_systems(&repo_path);
+    if let Some(forced) = svc.build_system_override {
+        progress.note(&format!(
+            "Build system overridden to {} via --build-system (detected: {})",
+            forced.as_str(),
+            detection.system().as_str()
+        ));
+        detection = detection.with_system_override(&repo_path, forced);
+    }
     progress.note(&detection.render());
     // §5.17.3: existing QNX support is good news, not a problem —
     // record it so the report can say so and the matcher avoids
@@ -1560,6 +1581,7 @@ mod tests {
             deployer: None,
             smoke_runner: None,
             dashboard_state_dir: None,
+            build_system_override: None,
         }
     }
 
@@ -1587,6 +1609,7 @@ mod tests {
             // Job/build producer files land under the temp Paths
             // root, never the developer's real state dir.
             dashboard_state_dir: Some(paths.data_dir.clone()),
+            build_system_override: None,
         }
     }
 

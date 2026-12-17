@@ -24,6 +24,9 @@ pub enum HostKind {
     Bitbucket,
     /// Any other host; accepted with generic shape rules.
     Generic,
+    /// A local filesystem path (`--local`, spec 16.4.4); there is
+    /// no host — identity derives from the directory name.
+    Local,
 }
 
 impl HostKind {
@@ -44,6 +47,7 @@ impl HostKind {
             HostKind::GitLab => "GitLab",
             HostKind::Bitbucket => "Bitbucket",
             HostKind::Generic => "generic host",
+            HostKind::Local => "local path",
         }
     }
 }
@@ -217,6 +221,38 @@ pub fn parse_repo_url(url: &str) -> Result<RepoRef, ValidationError> {
     })
 }
 
+/// Builds a [`RepoRef`] for a local filesystem source (spec
+/// 16.4.4 `--local`): the path must be an existing directory; the
+/// repository name (workspace prefix) is the directory's final
+/// component, and the canonical identity is the path itself.
+pub fn repo_ref_for_local_path(path: &str) -> Result<RepoRef, ValidationError> {
+    let path = path.trim();
+    let dir = std::path::Path::new(path);
+    if !dir.is_dir() {
+        return Err(ValidationError::Malformed(format!(
+            "local path '{path}' is not an existing directory"
+        )));
+    }
+    let name = dir
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let name = name.strip_suffix(".git").unwrap_or(&name).to_string();
+    if !valid_repo_name(&name) {
+        return Err(ValidationError::Malformed(format!(
+            "directory name '{name}' cannot be used as a workspace name; \
+             rename the directory to letters, digits, '-', '_' or '.'"
+        )));
+    }
+    Ok(RepoRef {
+        host: String::new(),
+        host_kind: HostKind::Local,
+        owner: String::new(),
+        name,
+        canonical_url: path.to_string(),
+    })
+}
+
 fn valid_repo_name(name: &str) -> bool {
     !name.is_empty()
         && name != "."
@@ -348,5 +384,30 @@ mod tests {
     fn fix_strategy_round_trips() {
         assert_eq!(FixStrategy::Patch.to_string(), "patch");
         assert_eq!(FixStrategy::Shim.to_string(), "shim");
+    }
+
+    #[test]
+    fn local_path_repo_ref_derives_from_directory() {
+        // Spec 16.4.4 --local.
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_dir = tmp.path().join("my-lib");
+        std::fs::create_dir(&repo_dir).unwrap();
+        let repo = repo_ref_for_local_path(repo_dir.to_str().unwrap()).unwrap();
+        assert_eq!(repo.name, "my-lib");
+        assert_eq!(repo.host_kind, HostKind::Local);
+        assert_eq!(repo.host_kind.as_str(), "local path");
+        assert_eq!(repo.canonical_url, repo_dir.to_str().unwrap());
+        // Missing path and file-as-path are rejected.
+        assert!(repo_ref_for_local_path(tmp.path().join("nope").to_str().unwrap()).is_err());
+        let file = tmp.path().join("afile");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(repo_ref_for_local_path(file.to_str().unwrap()).is_err());
+        // A `.git`-suffixed directory name strips like a URL name.
+        let git_dir = tmp.path().join("other.git");
+        std::fs::create_dir(&git_dir).unwrap();
+        assert_eq!(
+            repo_ref_for_local_path(git_dir.to_str().unwrap()).unwrap().name,
+            "other"
+        );
     }
 }

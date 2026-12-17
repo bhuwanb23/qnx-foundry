@@ -17,6 +17,9 @@ regex.workspace = true
 # §6.10 HTML renderer (Markdown → HTML). Already a workspace dep
 # (foundry-core uses it), so this resolves from Cargo.lock offline.
 pulldown-cmark.workspace = true
+# Debug-level skip logging (§16.4.5). Already a workspace dep
+# (foundry-core uses it), so this resolves from Cargo.lock offline.
+tracing.workspace = true
 foundry-core = { path = "../foundry-core" }
 
 [dev-dependencies]

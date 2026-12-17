@@ -29,6 +29,10 @@ pub struct ScanOptions {
     /// Include comment-region matches (shown at VERY_LOW
     /// confidence, §6.6).
     pub include_comments: bool,
+    /// Follow symbolic links while walking (spec 16.4.5).
+    /// Default `false`: circular link structures are skipped
+    /// rather than looping; opt in with CLI `--follow-links`.
+    pub follow_links: bool,
     /// Optional progress callback invoked as each file completes:
     /// `(files_completed, files_total)`. Used by the CLI to drive
     /// the §6.10 `indicatif` progress bar; `None` in tests/CI.
@@ -40,6 +44,7 @@ impl fmt::Debug for ScanOptions {
         f.debug_struct("ScanOptions")
             .field("categories", &self.categories)
             .field("include_comments", &self.include_comments)
+            .field("follow_links", &self.follow_links)
             .field(
                 "on_file_scanned",
                 &self.on_file_scanned.as_ref().map(|_| "<callback>"),
@@ -95,7 +100,7 @@ pub(crate) fn scan_one_file(
 /// Runs the full §6.1–§6.6 pipeline over `root`.
 pub fn scan(root: &Path, options: &ScanOptions) -> Result<ScanReport, String> {
     let started = Instant::now();
-    let discovery = discover(root)?;
+    let discovery = discover(root, options.follow_links)?;
 
     let patterns: Vec<Pattern> = all_patterns()
         .into_iter()

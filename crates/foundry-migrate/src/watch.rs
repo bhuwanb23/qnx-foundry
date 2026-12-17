@@ -275,12 +275,13 @@ pub fn format_event(event: &WatchEvent, first: bool, in_place: bool) -> String {
 
 /// Names-only recursive walk producing the stamp snapshot used
 /// for poll diffs. Mirrors discovery's traversal options
-/// (ignore files honored, `.git` skipped, symlinks followed)
+/// (ignore files honored, `.git` skipped, symlink following per
+/// `ScanOptions::follow_links`, default false per spec 16.4.5)
 /// without reading file contents.
-fn walk_stamps(root: &Path) -> HashMap<String, FileStamp> {
+fn walk_stamps(root: &Path, follow_links: bool) -> HashMap<String, FileStamp> {
     let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let mut walk = ignore::WalkBuilder::new(&canonical);
-    walk.follow_links(true)
+    walk.follow_links(follow_links)
         .hidden(false)
         .require_git(false)
         .add_custom_ignore_filename(".foundryignore")
@@ -363,7 +364,7 @@ pub fn run_watch(
     let engine_b = PureRustAstEngine::new(&patterns);
 
     // --- cycle 0: full discovery + scan -------------------------------------
-    let disc = discover(root)?;
+    let disc = discover(root, options.follow_links)?;
     let mut cache: HashMap<String, Vec<Finding>> = HashMap::new();
     for file in &disc.files {
         let found = scan_one_file(file, &engine_a, &engine_b, options.include_comments);
@@ -383,7 +384,7 @@ pub fn run_watch(
         started.elapsed().as_millis() as u64,
     );
     let mut progress = SessionProgress::new(&report.findings, min_severity);
-    let mut snapshot = walk_stamps(root);
+    let mut snapshot = walk_stamps(root, options.follow_links);
     on_event(&WatchEvent {
         cycle: 0,
         report: report.clone(),
@@ -401,13 +402,13 @@ pub fn run_watch(
         }
         std::thread::sleep(poll_interval);
         ticks += 1;
-        let walked = walk_stamps(root);
+        let walked = walk_stamps(root, options.follow_links);
         if diff_snapshots(&snapshot, &walked).is_empty() {
             continue;
         }
         // Debounce: let bursts of saves settle, then re-walk once.
         std::thread::sleep(poll_interval);
-        let settled = walk_stamps(root);
+        let settled = walk_stamps(root, options.follow_links);
         let diff = diff_snapshots(&snapshot, &settled);
         snapshot = settled.clone();
         if diff.is_empty() {
@@ -415,7 +416,7 @@ pub fn run_watch(
         }
 
         let cycle_start = Instant::now();
-        let disc = discover(root)?;
+        let disc = discover(root, options.follow_links)?;
         let changed: HashSet<&str> = diff
             .changed
             .iter()

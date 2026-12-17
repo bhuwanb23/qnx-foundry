@@ -405,6 +405,7 @@ foundry port [OPTIONS] <URL>
 | `--yes` | Start from a fresh workspace without asking (§5.3.2) |
 | `--full-clone` | Clone with full history instead of the default shallow clone |
 | `--no-submodules` | Skip initializing git submodules after cloning (§5.17.2) |
+| `--build-system` | Force a build system instead of detecting one (spec 16.4.1): cmake, meson, autotools, make, or direct |
 
 **Exit codes**
 

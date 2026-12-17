@@ -406,9 +406,24 @@ pub fn plan_prebuild_fixes(
     }
 
     if strategy == FixStrategy::Shim {
-        pending(&mut fixes,
-            "Link libqnxcompat (shim mode) instead of patching call sites".into(),
-        );
+        // Spec 16.4.2: never inject libqnxcompat into a project that
+        // already ships its own QNX compatibility equivalents
+        // (existing qnxcompat/qnx_compat files) - duplicate shim
+        // symbols would break the link.
+        let already_has_compat = detection.existing_qnx_files.iter().any(|p| {
+            let l = p.to_lowercase();
+            l.contains("qnxcompat") || l.contains("qnx_compat")
+        });
+        if already_has_compat {
+            applied(&mut fixes,
+                "libqnxcompat link skipped: project already provides QNX compatibility equivalents"
+                    .into(),
+            );
+        } else {
+            pending(&mut fixes,
+                "Link libqnxcompat (shim mode) instead of patching call sites".into(),
+            );
+        }
     }
     fixes
 }

@@ -137,9 +137,13 @@ pub struct Discovery {
 
 /// Discovers and classifies everything under `root`.
 ///
+/// `follow_links` (spec 16.4.5) defaults to `false` at call sites:
+/// not following symlinks avoids circular-structure confusion;
+/// callers opt in via the CLI `--follow-links` flag.
+///
 /// Errors only when the root itself is unusable (missing / not a
 /// directory); per-file read errors skip that file.
-pub fn discover(root: &Path) -> Result<Discovery, String> {
+pub fn discover(root: &Path, follow_links: bool) -> Result<Discovery, String> {
     if !root.is_dir() {
         return Err(format!(
             "scan root '{}' does not exist or is not a directory",
@@ -151,7 +155,7 @@ pub fn discover(root: &Path) -> Result<Discovery, String> {
         .map_err(|e| format!("cannot resolve scan root {}: {e}", root.display()))?;
 
     let walker = ignore::WalkBuilder::new(&root_canon)
-        .follow_links(true)
+        .follow_links(follow_links)
         .hidden(false)
         .require_git(false)
         .add_custom_ignore_filename(".foundryignore")
@@ -182,6 +186,10 @@ pub fn discover(root: &Path) -> Result<Discovery, String> {
             continue;
         };
         if is_binary(&bytes) {
+            tracing::debug!(
+                path = %abs_path.display(),
+                "skipping binary file (heuristic, spec 16.4.5)"
+            );
             continue;
         }
         let Some(class) = classify(&rel_path, &bytes) else {
@@ -209,8 +217,33 @@ pub fn discover(root: &Path) -> Result<Discovery, String> {
 }
 
 fn is_binary(bytes: &[u8]) -> bool {
-    // §6.1: NUL byte in the first 512 bytes marks a binary file.
-    bytes.iter().take(512).any(|b| *b == 0)
+    // §6.1 + spec 16.4.5 hardening: a NUL byte in the first 512
+    // bytes, or more than 10% of those bytes not valid UTF-8,
+    // marks the file binary (extension checks alone miss renamed
+    // objects/archives in a scan tree).
+    let sample = &bytes[..bytes.len().min(512)];
+    if sample.is_empty() || sample.contains(&0) {
+        return !sample.is_empty();
+    }
+    let mut invalid: usize = 0;
+    let mut rest = sample;
+    loop {
+        match std::str::from_utf8(rest) {
+            Ok(_) => break,
+            Err(err) => {
+                let bad = err
+                    .error_len()
+                    .unwrap_or_else(|| rest.len() - err.valid_up_to());
+                invalid += bad;
+                let next = err.valid_up_to() + bad;
+                if next >= rest.len() {
+                    break;
+                }
+                rest = &rest[next..];
+            }
+        }
+    }
+    invalid * 10 > sample.len()
 }
 
 fn compute_line_starts(text: &str) -> Vec<u32> {
@@ -415,6 +448,66 @@ mod tests {
     }
 
     #[test]
+    fn binary_heuristic_nul_and_invalid_utf8_ratio() {
+        // Spec 16.4.5: NUL in first 512 bytes → binary.
+        assert!(is_binary(b"int main() {}\x00more"));
+        // >10% non-UTF-8 in first 512 bytes → binary.
+        let mut mostly_junk = vec![0xFFu8; 100];
+        mostly_junk.extend_from_slice(b"int main(void){return 0;}\n");
+        assert!(is_binary(&mostly_junk));
+        // Valid UTF-8 (incl. multibyte) and plain ASCII → text.
+        assert!(!is_binary("int main(void){return 0;} // café\n".as_bytes()));
+        assert!(!is_binary(b""));
+        // Small amount of invalid UTF-8 (<=10%) stays text.
+        let mut latin1_comment = b"// caf\xe9\nint x;\n".to_vec();
+        latin1_comment.extend(std::iter::repeat(b'a').take(200));
+        assert!(!is_binary(&latin1_comment));
+    }
+
+    #[test]
+    fn binary_content_file_skipped_even_with_source_extension() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(tmp.path(), "src/real.c", "int main(void){return 0;}\n");
+        let fake = tmp.path().join("src/fake.c");
+        let mut junk = vec![0xFFu8; 200];
+        junk.extend_from_slice(b"int main(void){}\n");
+        fs::write(&fake, junk).unwrap();
+        let disc = discover(tmp.path(), false).unwrap();
+        assert_eq!(class_of(&disc, "src/real.c"), Some(FileClass::Source));
+        assert_eq!(class_of(&disc, "src/fake.c"), None);
+    }
+
+    #[test]
+    fn symlinked_tree_not_followed_by_default() {
+        // Spec 16.4.5: follow_links=false (default) must not descend
+        // into a symlinked directory; true must. Skipped where the
+        // host forbids symlink creation (unprivileged Windows).
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        write(outside.path(), "linked/outer.c", "int outer(void){return 1;}\n");
+        write(tmp.path(), "src/inner.c", "int inner(void){return 0;}\n");
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(outside.path(), tmp.path().join("link"));
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(outside.path(), tmp.path().join("link"));
+        if linked.is_err() {
+            return;
+        }
+        let disc = discover(tmp.path(), false).unwrap();
+        assert!(class_of(&disc, "src/inner.c").is_some());
+        assert!(
+            disc.files.iter().all(|f| !f.rel_path.contains("link")),
+            "no symlinked files by default: {:?}",
+            disc.files.iter().map(|f| &f.rel_path).collect::<Vec<_>>()
+        );
+        let disc = discover(tmp.path(), true).unwrap();
+        assert!(
+            disc.files.iter().any(|f| f.rel_path.contains("outer.c")),
+            "follow_links=true reaches the linked tree"
+        );
+    }
+
+    #[test]
     fn classifies_all_five_classes() {
         let tmp = tempfile::tempdir().unwrap();
         // git init so .gitignore semantics apply like a real repo.
@@ -445,7 +538,7 @@ mod tests {
         write(tmp.path(), "conf/plain.json", "{\"name\":\"demo\"}\n");
         write(tmp.path(), "notes.txt", "hello\n");
 
-        let disc = discover(tmp.path()).unwrap();
+        let disc = discover(tmp.path(), false).unwrap();
         assert_eq!(class_of(&disc, "src/main.c"), Some(FileClass::Source));
         assert_eq!(class_of(&disc, "src/main.cpp"), Some(FileClass::Source));
         assert_eq!(class_of(&disc, "include/lib.h"), Some(FileClass::Header));
@@ -486,7 +579,7 @@ mod tests {
         bytes.extend([0u8; 16]);
         fs::write(&bin, bytes).unwrap();
 
-        let disc = discover(tmp.path()).unwrap();
+        let disc = discover(tmp.path(), false).unwrap();
         assert_eq!(class_of(&disc, "ignored/skip.c"), None);
         assert_eq!(class_of(&disc, "vendor/skip2.c"), None);
         assert_eq!(class_of(&disc, "keep/blob.c"), None, "binary skipped");
@@ -510,7 +603,7 @@ mod tests {
         write(tmp.path(), "include/c.h", "#pragma once\nstruct t;\n");
         write(tmp.path(), "src/sys.c", "#include <sys/slog.h>\nint s;\n");
 
-        let disc = discover(tmp.path()).unwrap();
+        let disc = discover(tmp.path(), false).unwrap();
         let class_of: HashMap<String, FileClass> = disc
             .files
             .iter()

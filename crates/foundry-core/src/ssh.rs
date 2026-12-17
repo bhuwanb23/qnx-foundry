@@ -327,17 +327,33 @@ impl SshExecutor {
         Ok(result.success())
     }
 
-    /// Uploads a file and checks that it arrived.
+    /// Uploads a file and verifies it arrived intact (spec 16.4.4).
     ///
-    /// Retries the upload once when the verification step fails.
+    /// After each transfer the remote size is read back (`wc -c`)
+    /// and compared with the local file; a mismatch or a failed
+    /// transfer is retried with a fresh connection up to the retry
+    /// policy's attempt count (default: 3 attempts). Authentication
+    /// failures are never retried — they bail immediately.
     pub async fn upload(&self, local: &Path, remote: &str) -> Result<()> {
         if !local.is_file() {
             bail!("local file not found: {}", local.display());
         }
+        let expected = std::fs::metadata(local)?.len();
+        let attempts = self.retry.attempts.max(1);
         let mut last_error = None;
-        for _ in 0..2 {
+        for attempt in 0..attempts {
+            if attempt > 0 {
+                tokio::time::sleep(self.retry.delay_for((attempt - 1) as usize)).await;
+            }
             let output = self.runner.run(&self.upload_command(local, remote)).await?;
             if !output.success() {
+                if is_authentication_failure(&output) {
+                    bail!(
+                        "scp authentication failed (exit {}): {} — not retrying",
+                        output.exit_label(),
+                        output.stderr.trim()
+                    );
+                }
                 last_error = Some(format!(
                     "scp failed (exit {}): {}",
                     output.exit_label(),
@@ -345,14 +361,29 @@ impl SshExecutor {
                 ));
                 continue;
             }
-            let check = self.run(&format!("ls -l {}", shell_quote(remote))).await?;
+            // Post-transfer size verification: catches silent
+            // mid-transfer drops that still exit 0.
+            let check = self
+                .run(&format!("wc -c < {}", shell_quote(remote)))
+                .await?;
             if check.success() {
-                return Ok(());
+                match parse_remote_size(&check.stdout) {
+                    Some(size) if size == expected => return Ok(()),
+                    Some(size) => {
+                        last_error = Some(format!(
+                            "size mismatch for {remote}: local {expected} bytes, remote {size} bytes"
+                        ));
+                    }
+                    None => {
+                        last_error = Some(format!("could not read back size of {remote}"));
+                    }
+                }
+            } else {
+                last_error = Some(format!("uploaded file not found on target: {remote}"));
             }
-            last_error = Some(format!("uploaded file not found on target: {remote}"));
         }
         bail!(
-            "could not upload {}: {}",
+            "could not upload {} after {attempts} attempt(s): {}",
             local.display(),
             last_error.unwrap_or_else(|| "unknown error".into())
         )
@@ -463,6 +494,22 @@ pub fn is_connection_failure(out: &ProcessOutput) -> bool {
     }
     let err = out.stderr.to_lowercase();
     !(err.contains("permission denied") || err.contains("host key verification failed"))
+}
+
+/// True when a subprocess failure is an authentication/host-key
+/// rejection (spec 16.4.4): retrying with a fresh connection cannot
+/// help, so callers must not retry these.
+pub fn is_authentication_failure(out: &ProcessOutput) -> bool {
+    let err = out.stderr.to_lowercase();
+    err.contains("permission denied")
+        || err.contains("authentication failed")
+        || err.contains("host key verification failed")
+}
+
+/// Parses the byte count printed by a remote `wc -c` (leading
+/// whitespace and padding vary by wc implementation).
+pub fn parse_remote_size(stdout: &str) -> Option<u64> {
+    stdout.split_whitespace().next()?.parse().ok()
 }
 
 #[async_trait::async_trait]
@@ -625,7 +672,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn upload_verifies_the_file_on_the_target() {
+    async fn upload_verifies_the_size_on_the_target() {
         let dir = tempfile::tempdir().unwrap();
         let local = dir.path().join("app");
         std::fs::write(&local, b"binary").unwrap();
@@ -636,7 +683,7 @@ mod tests {
             },
             ProcessOutput {
                 exit_code: Some(0),
-                stdout: "-rwxr-xr-x 1 root root 6 app".into(),
+                stdout: "6\n".into(),
                 ..Default::default()
             },
         ]));
@@ -644,11 +691,13 @@ mod tests {
         exec.upload(&local, "/tmp/app").await.unwrap();
         let calls = runner.calls();
         assert_eq!(calls.len(), 2);
-        assert!(calls[1].display().contains("ls -l /tmp/app"));
+        assert!(calls[1].display().contains("wc -c < /tmp/app"));
     }
 
     #[tokio::test]
-    async fn upload_fails_when_verification_fails_twice() {
+    async fn upload_retries_size_mismatch_then_fails() {
+        // Spec 16.4.4: truncated transfer (5 of 6 bytes) retries with
+        // a fresh connection up to the policy's 3 attempts.
         let dir = tempfile::tempdir().unwrap();
         let local = dir.path().join("app");
         std::fs::write(&local, b"binary").unwrap();
@@ -666,13 +715,93 @@ mod tests {
                 ..Default::default()
             },
             ProcessOutput {
+                exit_code: Some(0),
+                stdout: "5\n".into(),
+                ..Default::default()
+            },
+            ProcessOutput {
+                exit_code: Some(0),
+                ..Default::default()
+            },
+            ProcessOutput {
                 exit_code: Some(1),
                 ..Default::default()
             },
         ]));
-        let exec = SshExecutor::new(&config(), 2222, runner).unwrap();
+        let exec = SshExecutor::new(&config(), 2222, runner.clone())
+            .unwrap()
+            .with_retry(RetryPolicy {
+                attempts: 3,
+                delays: vec![Duration::ZERO],
+            });
         let err = exec.upload(&local, "/tmp/app").await.unwrap_err();
         assert!(err.to_string().contains("could not upload"));
+        assert!(err.to_string().contains("3 attempt"));
+        assert_eq!(runner.call_count(), 6);
+    }
+
+    #[tokio::test]
+    async fn upload_retries_after_size_mismatch_then_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("app");
+        std::fs::write(&local, b"binary").unwrap();
+        let runner = Arc::new(ScriptedRunner::new(vec![
+            ProcessOutput {
+                exit_code: Some(0),
+                ..Default::default()
+            },
+            ProcessOutput {
+                exit_code: Some(0),
+                stdout: "3\n".into(),
+                ..Default::default()
+            },
+            ProcessOutput {
+                exit_code: Some(0),
+                ..Default::default()
+            },
+            ProcessOutput {
+                exit_code: Some(0),
+                stdout: "6\n".into(),
+                ..Default::default()
+            },
+        ]));
+        let exec = SshExecutor::new(&config(), 2222, runner.clone())
+            .unwrap()
+            .with_retry(RetryPolicy {
+                attempts: 3,
+                delays: vec![Duration::ZERO],
+            });
+        exec.upload(&local, "/tmp/app").await.unwrap();
+        assert_eq!(runner.call_count(), 4);
+    }
+
+    #[tokio::test]
+    async fn upload_does_not_retry_authentication_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("app");
+        std::fs::write(&local, b"binary").unwrap();
+        let runner = Arc::new(ScriptedRunner::new(vec![ProcessOutput {
+            exit_code: Some(255),
+            stderr: "Permission denied (publickey,password).".into(),
+            ..Default::default()
+        }]));
+        let exec = SshExecutor::new(&config(), 2222, runner.clone())
+            .unwrap()
+            .with_retry(RetryPolicy {
+                attempts: 3,
+                delays: vec![Duration::ZERO],
+            });
+        let err = exec.upload(&local, "/tmp/app").await.unwrap_err();
+        assert!(err.to_string().contains("authentication failed"), "{err}");
+        assert_eq!(runner.call_count(), 1);
+    }
+
+    #[test]
+    fn remote_size_parsing_tolerates_wc_padding() {
+        assert_eq!(parse_remote_size("6\n"), Some(6));
+        assert_eq!(parse_remote_size("   12345 \n"), Some(12345));
+        assert_eq!(parse_remote_size("garbage"), None);
+        assert_eq!(parse_remote_size(""), None);
     }
 
     #[tokio::test]

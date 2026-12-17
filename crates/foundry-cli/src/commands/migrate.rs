@@ -82,6 +82,14 @@ pub struct MigrateArgs {
     /// Ctrl-C. Ignores --format/--output/--ci.
     #[arg(long)]
     pub watch: bool,
+
+    /// Follow symbolic links while walking the scan tree
+    /// (spec 16.4.5). Off by default: circular link structures
+    /// are skipped instead of looping. With this flag, circular
+    /// structures may still confuse the walker — use it only
+    /// when targets live outside the scan root.
+    #[arg(long)]
+    pub follow_links: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -199,12 +207,18 @@ pub fn run(args: &MigrateArgs, ctx: &Context) -> Result<i32> {
     };
 
     let root = Path::new(&args.path);
+    if args.follow_links {
+        eprintln!(
+            "migrate: warning: following symlinks (--follow-links); circular link structures may confuse the walker"
+        );
+    }
 
     // --- watch mode (§6.9) ---------------------------------------------------
     if args.watch {
         let options = ScanOptions {
             categories: category_filter,
             include_comments: args.include_comments,
+            follow_links: args.follow_links,
             ..ScanOptions::default()
         };
         let in_place = ctx.color;
@@ -247,6 +261,7 @@ pub fn run(args: &MigrateArgs, ctx: &Context) -> Result<i32> {
     let mut options = ScanOptions {
         categories: category_filter,
         include_comments: args.include_comments,
+        follow_links: args.follow_links,
         ..ScanOptions::default()
     };
     if let Some(bar) = &bar {

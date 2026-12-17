@@ -19,6 +19,7 @@ use std::io::{BufRead, IsTerminal, Write};
 
 use anyhow::Result;
 use clap::{Args, ValueEnum};
+use foundry_core::buildsys::BuildSystem;
 use foundry_core::config::Strategy;
 use foundry_core::paths::Paths;
 use foundry_core::proc::SystemRunner;
@@ -52,7 +53,15 @@ impl From<FixStrategyArg> for Strategy {
 #[derive(Args, Debug)]
 pub struct PortArgs {
     /// Repository clone URL (https://… or git@…:…).
-    pub url: String,
+    /// Required unless --local is given.
+    #[arg(required_unless_present = "local", conflicts_with = "local")]
+    pub url: Option<String>,
+
+    /// Port an existing local repository directory instead of
+    /// cloning (spec 16.4.4): skips the network clone; the local
+    /// tree is copied into the workspace like any clone source.
+    #[arg(long, value_name = "PATH")]
+    pub local: Option<String>,
 
     /// How fixes are applied: patch the sources, or shim them with
     /// libqnxcompat. Default: the [port] config strategy.
@@ -83,16 +92,45 @@ pub struct PortArgs {
     /// Skip initializing git submodules after cloning (§5.17.2).
     #[arg(long)]
     pub no_submodules: bool,
+
+    /// Force a build system instead of detecting one (spec
+    /// 16.4.1): cmake, meson, autotools, make, or direct.
+    #[arg(long, value_name = "NAME")]
+    pub build_system: Option<String>,
 }
 
 pub async fn run(args: &PortArgs, ctx: &Context) -> Result<i32> {
+    let build_system_override = match &args.build_system {
+        Some(name) => match BuildSystem::from_name(name) {
+            Some(system) => Some(system),
+            None => {
+                eprintln!(
+                    "foundry: unknown --build-system '{name}' (expected one of: {})",
+                    BuildSystem::NAMES.join(", ")
+                );
+                return Ok(2);
+            }
+        },
+        None => None,
+    };
+    if let Some(local) = &args.local {
+        if !std::path::Path::new(local).is_dir() {
+            eprintln!("foundry: --local path '{local}' is not an existing directory");
+            return Ok(2);
+        }
+    }
+    let source_url = args
+        .url
+        .clone()
+        .or_else(|| args.local.clone())
+        .unwrap_or_default();
     // CLI wins over [port] config; config wins over spec defaults.
     // An explicit --no-qemu suppresses the config's smoke tests,
     // while an explicit --smoke-test is passed through so the
     // validation conflict can fire.
     let smoke_test = args.smoke_test || (ctx.config.port.run_smoke_tests && !args.no_qemu);
     let options = PortOptions {
-        url: args.url.clone(),
+        url: source_url,
         strategy: args
             .fix_strategy
             .map(Strategy::from)
@@ -140,10 +178,11 @@ pub async fn run(args: &PortArgs, ctx: &Context) -> Result<i32> {
         prompter,
         preflight_override: None,
         toolchain_override: None,
-        clone_source_override: None,
+        clone_source_override: args.local.clone(),
         deployer: None,
         smoke_runner: None,
         dashboard_state_dir: None,
+        build_system_override,
     };
     let mut state = PortState::new(options);
     let outcome = pipeline::run_pipeline(&mut state, &services).await;

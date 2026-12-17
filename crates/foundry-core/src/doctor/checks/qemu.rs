@@ -109,8 +109,35 @@ pub async fn qemu(host: &Host, configured_image: Option<&Path>) -> Vec<CheckResu
                 }
             }
         }
-        Os::MacOs => check(28, name, Category::Qemu, Severity::Optional)
-            .info("macOS uses Hypervisor.framework automatically; nothing to configure"),
+        Os::MacOs => {
+            // Spec 16.4.3: substitute an HVF availability probe for
+            // the Linux KVM check. `sysctl kern.hv_support` prints
+            // `kern.hv_support: 1` when Hypervisor.framework is
+            // usable on this Mac. Probe failure (no sysctl, odd
+            // output) degrades to the historical info note.
+            let probe = match host.find("sysctl") {
+                Some(sysctl) => host
+                    .command_output(&sysctl, &["kern.hv_support"])
+                    .await
+                    .ok(),
+                None => None,
+            };
+            let supported = match &probe {
+                Some(out) if out.success() => parse_hv_support(&out.stdout),
+                _ => None,
+            };
+            match supported {
+                Some(true) => check(28, name, Category::Qemu, Severity::Optional)
+                    .pass("Hypervisor.framework (HVF) is available (kern.hv_support = 1)"),
+                Some(false) => check(28, name, Category::Qemu, Severity::Optional).warn(
+                    "HVF is not available on this Mac (kern.hv_support = 0). QEMU will run without hardware acceleration \u{2014} QNX boot times may be very slow (5+ minutes).",
+                    "Without HVF, QEMU falls back to slow emulation.",
+                    "Use a Mac with Apple Silicon, or an Intel Mac with virtualization (VT-x) enabled.",
+                ),
+                None => check(28, name, Category::Qemu, Severity::Optional)
+                    .info("macOS uses Hypervisor.framework automatically; could not probe kern.hv_support here"),
+            }
+        }
         _ => check(28, name, Category::Qemu, Severity::Optional)
             .info("KVM is a Linux feature; this host uses software emulation"),
     });
@@ -139,6 +166,17 @@ pub async fn qemu(host: &Host, configured_image: Option<&Path>) -> Vec<CheckResu
     });
 
     out
+}
+
+/// Parses `sysctl kern.hv_support` output (`kern.hv_support: 1`).
+/// `None` when the value cannot be read.
+pub fn parse_hv_support(stdout: &str) -> Option<bool> {
+    let value = stdout.split('=').nth(1).or_else(|| stdout.split(':').nth(1))?;
+    match value.trim() {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => None,
+    }
 }
 
 fn find_image(host: &Host, configured: Option<&Path>) -> Option<PathBuf> {

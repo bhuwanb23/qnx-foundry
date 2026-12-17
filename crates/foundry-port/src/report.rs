@@ -18,6 +18,13 @@ use crate::rules::{all_rules, RuleCategory};
 use crate::smoke::{SmokeResult, SmokeVerdict};
 use crate::state::{FirstBuildOutcome, LoopExit, PortState, Verdict};
 
+/// Clean-verdict message (spec 16.4.2): shown when a run needed no
+/// fixes and left nothing unresolved — a correct outcome for an
+/// already-compatible project, communicated clearly instead of an
+/// empty-looking report.
+pub const CLEAN_MESSAGE: &str =
+    "No violations found. This project may already support QNX or requires only minor verification.";
+
 /// Computes the final verdict (§5.2.2) from loop + smoke outcomes.
 pub fn compute_verdict(state: &PortState) -> Verdict {
     if matches!(
@@ -107,6 +114,12 @@ pub struct PortReport {
     pub strategy: String,
     /// Build system label, when detected.
     pub build_system: Option<String>,
+    /// Every detected root build system, primary first (spec
+    /// 16.4.1 multi-system projects report all candidates).
+    pub detected_build_systems: Vec<String>,
+    /// True when the run needed no fixes and left nothing
+    /// unresolved (spec 16.4.2 clean verdict).
+    pub clean: bool,
     /// Final verdict label.
     pub verdict: String,
     /// Human-readable build status.
@@ -343,6 +356,14 @@ pub fn build_report(state: &PortState) -> PortReport {
             .detection
             .as_ref()
             .map(|d| d.system().as_str().to_string()),
+        detected_build_systems: state
+            .detection
+            .as_ref()
+            .map(|d| d.all_systems())
+            .unwrap_or_default(),
+        clean: total_fixes == 0
+            && state.unresolved.is_empty()
+            && verdict == Verdict::FullyPorted,
         verdict: verdict.as_str().to_string(),
         build_status,
         smoke_verdict: state
@@ -412,6 +433,15 @@ pub fn render_markdown(report: &PortReport) -> String {
         report.clone_sha.as_deref().unwrap_or("(unknown)")
     ));
     out.push_str(&format!("- **Verdict:** {}\n", report.verdict));
+    if report.clean {
+        out.push_str(&format!("- **Assessment:** {CLEAN_MESSAGE}\n"));
+    }
+    if report.detected_build_systems.len() > 1 {
+        out.push_str(&format!(
+            "- **Build systems detected:** {}\n",
+            report.detected_build_systems.join(", ")
+        ));
+    }
     out.push_str(&format!("- **Build status:** {}\n", report.build_status));
     out.push_str(&format!("- **Smoke test:** {}\n", report.smoke_verdict));
     out.push_str(&format!("- **Iterations:** {}\n", report.total_iterations));
@@ -568,6 +598,9 @@ pub fn render_html(report: &PortReport) -> String {
     out.push_str("<h2>1. Executive Summary</h2><ul>\n");
     out.push_str(&format!("<li>Project: {} ({})</li>\n", html_escape(&report.repo_name), html_escape(&report.url)));
     out.push_str(&format!("<li>Verdict: <strong>{}</strong></li>\n", html_escape(&report.verdict)));
+    if report.clean {
+        out.push_str(&format!("<li>Assessment: {}</li>\n", html_escape(CLEAN_MESSAGE)));
+    }
     out.push_str(&format!("<li>Build: {}</li>\n", html_escape(&report.build_status)));
     out.push_str(&format!("<li>Smoke test: {}</li>\n", html_escape(&report.smoke_verdict)));
     out.push_str(&format!("<li>Iterations: {} · Fixes: {} · Files modified: {} · Unresolved: {}</li>\n",

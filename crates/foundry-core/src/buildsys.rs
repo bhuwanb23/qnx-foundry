@@ -41,6 +41,23 @@ impl BuildSystem {
             BuildSystem::Direct => "direct",
         }
     }
+
+    /// Parses a CLI/report name (spec 16.4.1 `--build-system`
+    /// override). Case-insensitive; accepts `gnumake` for Make and
+    /// `autoconf` for Autotools. Returns `None` for unknown names.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "cmake" => Some(BuildSystem::Cmake),
+            "meson" => Some(BuildSystem::Meson),
+            "autotools" | "autoconf" => Some(BuildSystem::Autotools),
+            "make" | "gnumake" => Some(BuildSystem::Make),
+            "direct" => Some(BuildSystem::Direct),
+            _ => None,
+        }
+    }
+
+    /// Every accepted `--build-system` spelling, for help/errors.
+    pub const NAMES: [&str; 5] = ["cmake", "meson", "autotools", "make", "direct"];
 }
 
 /// Detects the build system at `root`.

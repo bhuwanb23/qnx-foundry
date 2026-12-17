@@ -306,7 +306,7 @@ mod tests {
         }
         std::fs::write(tmp.path().join("shared.h"), "#pragma once\nint shared;\n").unwrap();
         std::fs::write(tmp.path().join("lonely.h"), "#pragma once\nint lonely;\n").unwrap();
-        let disc = crate::discovery::discover(tmp.path()).unwrap();
+        let disc = crate::discovery::discover(tmp.path(), false).unwrap();
         let class_of: HashMap<String, FileClass> = disc
             .files
             .iter()
