@@ -202,3 +202,52 @@ unused import in mock tests, needless lifetime in doctor tests).
    `_QNX_SOURCE`, `__QNX__` or a literal `qnxcompat/…` path
    suppresses the very rule it documents. Fixture comments are
    scrubbed of trigger strings; keep them that way in Part 2.
+
+---
+
+## Part 2 closure (§12.6–§12.11) — completed in the completion pass
+
+Landed after the completion audit sweep (see
+[completion-audit.md](completion-audit.md)):
+
+- **§12.6 analyze** (`tests/analyze.rs`, 6/6): BF-001 demo CLEAN,
+  BF-002 exactly 4 planted warnings + SEC-005 did-you-mean,
+  BF-003 UNSAFE (exit 1 actual vs spec's 2; SEC-002 vs spec's
+  SEC-001 — deviations pinned), LOG-001/002/003 verdicts with
+  burst/timeline/trend/dominance assertions. Tests run SDP-less
+  (`QNX_TARGET` removed) so BF-STR-003 doesn't fire against the
+  harness's empty temp target dir.
+- **§12.7 qemu** (`tests/qemu.rs`, 4/4 offline): dry-run cmdlines,
+  validation/not-running errors (all exit 2), empty-state status,
+  and IT-QEMU-004 stale-state recovery fully offline (READY +
+  dead PID → STOPPED, file rewritten; spec's DEAD doesn't exist).
+  Online legs gated on `FOUNDRY_QEMU_TEST=1` + image + qemu
+  binary, `#[serial]`; NOT VERIFIED here.
+- **§12.8 trace** (`tests/trace.rs`): missing-file codes
+  (summary 2 / check 3), traceprinter-absent codes (1 / 3),
+  Unix stub-traceprinter summary+check aggregation, gated online
+  capture leg. NOT VERIFIED online here.
+- **§12.9 dashboard** (`tests/dashboard.rs`, 3/3): non-TTY
+  graceful refusal, flag validation exit 2, `--test-panic`
+  graceful offline. TTY-only spec items (frame render, `q`
+  keypress, cooked-mode restore, min-size) remain in-process
+  (Phase 10 tests) + runbook §6 — deviation recorded.
+- **§12.10 scenarios** (`tests/scenarios.rs`, 3/3): A doctor
+  Mock A → scaffold → build-test attempted → migrate CLEAN;
+  B in-process 37-rule port → migrate patched tree CLEAN →
+  analyze demo CLEAN (timestamp assertion adapted: only migrate
+  emits one); C Mock B PARTIAL exit 1 → downstream JSON consumer
+  extracts exactly the 8 failing IDs with remediation text.
+- **§12.11 maintenance**: `tests/fixtures/checksums.json`
+  (LF-normalized SHA-256, IT-FIXTURE-001), fixture
+  `CHANGELOG.md`, registry restructured to implemented Parts 1+2
+  with the drift guard extended to the Future heading.
+- **IT-PORT-010 fixed** (deviation #7 above retired): matcher
+  suppresses `__linux__`-branch diagnostics into
+  `suppressed_by_guard`, surfaced in port JSON + Markdown
+  reports; unit/in-process/binary/scenario tests updated.
+
+DoD mapping delta: #5 analyze ✓, #7 offline suite 51.6 s ✓,
+#8 dashboard smoke ✓ (adapted), #9 scenarios ✓, #10 fixture
+integrity ✓; #11 online docs = the SDP verification runbook.
+Full validation: workspace 737 passed / 0 failed, clippy clean.

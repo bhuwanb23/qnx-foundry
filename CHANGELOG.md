@@ -18,6 +18,61 @@ and this project uses [Semantic Versioning](https://semver.org/).
 - CI job `doctor` runs the command on Linux, asserts exit code 2, and
   validates the JSON shape.
 
+#### Phases 3–12 (feature completion + integration tests)
+
+- `foundry scaffold` (Phase 3): `app`, `resmgr`, `service`, `port`
+  templates × CMake/Make; TTY-gated wizard; `--with-signals`,
+  `--no-git`, honest `--build-test` reporting.
+- `libqnxcompat` (Phase 4): C11 headers for epoll/eventfd/timerfd/
+  memfd plus api/sched/misc shims (`libqnxcompat/include/qnxcompat/`).
+  Compilation is SDP-gated (see runbook).
+- `foundry port` (Phase 5): build-system detection, `qcc` build
+  loop, 37-rule fix database (linker/header/API/sockopt/define/
+  build-system), AST-token patcher, patch/shim strategies,
+  convergence+regression handling, markdown/html/json reports,
+  `[qnx-port]` git patch sets and PR descriptions.
+- `foundry migrate` (Phase 6): 59 QNX 7.x→8.0 patterns, effort
+  score/bands, `--ci` (0/1/2/3), `--watch` session deltas,
+  `--checklist` dedup, terminal/markdown/html/json reports.
+- `foundry analyze` (Phase 7): buildfile linter
+  (CLEAN/WARNINGS/UNSAFE; capability audit, startup order) and
+  slog2 log analyzer (HEALTHY/DEGRADED/CRITICAL; bursts, trends,
+  per-component histograms).
+- `foundry qemu` (Phase 8): boot/deploy/test/shell/status/stop
+  lifecycle, per-instance state files, port allocation, SSH/SCP
+  execution restricted to localhost guests.
+- `foundry trace` (Phase 9): capture from a guest, `traceprinter`
+  decoding, statistical summary, TC-001..006 anomaly checks.
+- `foundry dashboard` (Phase 10): ratatui TUI — doctor, QEMU,
+  port-job and build panels, themes, keyboard action bar,
+  panic-safe terminal restore.
+- Demo workloads (Phase 11): hello-qnx (slogger2), resmgr
+  server+client, tracelogger workload, and a QNX 8 buildfile that
+  lints CLEAN; the flawed QNX 7 sample stays pinned UNSAFE.
+- Integration tests (Phase 12): `assert_cmd`/`predicates` binary
+  harness (`crates/foundry-cli/tests/common`), committed fixture
+  library with SHA-256 integrity manifest
+  (`tests/fixtures/checksums.json`, IT-FIXTURE-001), production
+  `FOUNDRY_MOCK_ENV` doctor seam, and IT suites for doctor,
+  scaffold, port, migrate, analyze, qemu, trace, dashboard plus
+  end-to-end scenarios (registry:
+  `docs/testing/integration-test-registry.md`).
+- Guard-aware porting fix (IT-PORT-010): diagnostics inside
+  `__linux__`-only branches are suppressed by the matcher and
+  recorded in the report (`suppressed_by_guard`) instead of
+  being rewritten; feature guards still patch normally.
+- Hermetic state override: `FOUNDRY_STATE_DIR` keeps qemu/trace
+  state inside test temp dirs; migrate watch test synchronized
+  deterministically (retires the parallel-load flake).
+
+#### Phase 13 documentation
+
+- README rewritten for the nine real commands (verified quick
+  start); `docs/rules-database.md` (all 37 rules + how to add
+  one); `docs/codelab.md` (port spdlog to QNX 8.0, SDP steps
+  marked); `docs/testing/sdp-verification-runbook.md`;
+  `docs/architecture/completion-audit.md` (phase-by-phase status).
+
 #### Phase 1 core services
 
 - Phase 1 core services in `foundry-core`:

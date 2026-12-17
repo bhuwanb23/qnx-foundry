@@ -1,9 +1,11 @@
 # Docs Index — QNX Foundry (Read This First)
 
-Date: 12 December 2026. Deadline: 15 Dec 2026, 2:00 pm ET.
+Date: 12 December 2026 (index); last updated with the Phase 13 docs pass.
 Project: **QNX Foundry** — one Rust CLI for QNX 8.0 work. Category 4. Licence Apache 2.0.
-State: Phase 0 (skeleton) and Phase 1 (core services) are built and pushed.
-User works on cats 3/4/5 only. Submission core is still `doctor` + `port` + `qemu`.
+State: Phases 0–12 built and audited; Phase 13 documentation complete.
+SDP-gated verification (qcc compile, QEMU boot, traceprinter) is one
+runbook pass away on a licensed host — see
+`architecture/completion-audit.md` for the phase-by-phase status.
 
 ## Folder map
 
