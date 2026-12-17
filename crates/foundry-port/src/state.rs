@@ -250,6 +250,15 @@ impl FirstBuildOutcome {
     }
 }
 
+/// One diagnostic the matcher refused to fix because it sits in a
+/// `__linux__`-only preprocessor branch (§12.4 IT-PORT-010).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuardSuppression {
+    pub diagnostic_id: u64,
+    pub file: String,
+    pub line: u32,
+}
+
 /// The central pipeline state (§5.2.2), accumulated across all stages
 /// and serialized into the final report by Stage 12 (§5.14).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -289,6 +298,10 @@ pub struct PortState {
     /// Regression-handler findings (§5.11.3), human-readable.
     #[serde(default)]
     pub regressions: Vec<String>,
+    /// Diagnostics suppressed by `__linux__` guards (IT-PORT-010),
+    /// accumulated across iterations, deduped by (file, line).
+    #[serde(default)]
+    pub suppressed_by_guard: Vec<GuardSuppression>,
     /// QEMU deployment record (Stage 10, §5.12.4 step 6).
     #[serde(default)]
     pub deployment: Option<crate::deploy::DeploymentReport>,
@@ -336,6 +349,7 @@ impl PortState {
             unresolved: Vec::new(),
             loop_exit: None,
             regressions: Vec::new(),
+            suppressed_by_guard: Vec::new(),
             deployment: None,
             smoke: None,
             report_dir: None,

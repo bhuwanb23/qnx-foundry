@@ -969,6 +969,12 @@ pub struct FixPlan {
     pub unresolved: Vec<PortDiagnostic>,
     /// Diagnostic ids suppressed as cascade fallout this iteration.
     pub suppressed: Vec<u64>,
+    /// Diagnostic ids suppressed because they sit inside a
+    /// `__linux__`-only preprocessor branch (§12.4 IT-PORT-010):
+    /// that code does not compile on QNX, and rewriting the Linux
+    /// branch of a dual-platform file is unsafe. Neither fixed nor
+    /// unresolved; also present in `suppressed`.
+    pub suppressed_by_guard: Vec<u64>,
     /// Rule ids dropped by explicit-conflict resolution (§5.15.4).
     pub conflicts_dropped: Vec<u32>,
 }
@@ -1040,6 +1046,80 @@ fn text_hash(text: &str) -> u64 {
     hasher.finish()
 }
 
+/// Per-line flags: `true` when the line sits in a
+/// `__linux__`-only preprocessor branch — the first branch of
+/// `#ifdef __linux__` / `#if defined(__linux__)`, a linux `#elif`,
+/// or the `#else` of `#ifndef __linux__`. Feature guards
+/// (`#if defined(HAVE_EPOLL)` etc.) are not linux-only: fixes
+/// still apply inside them. Index 0 is a dummy (lines are 1-based).
+fn linux_guarded_lines(text: &str) -> Vec<bool> {
+    fn cond_is_linux(expr: &str) -> bool {
+        expr.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .any(|t| t == "__linux__" || t == "__linux")
+    }
+    struct Frame {
+        linux_branch: Option<usize>,
+        branch: usize,
+    }
+    let mut out: Vec<bool> = vec![false];
+    let mut stack: Vec<Frame> = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix('#') {
+            let rest = rest.trim();
+            let mut words = rest.splitn(2, char::is_whitespace);
+            let kw = words.next().unwrap_or("");
+            let arg = words.next().unwrap_or("").trim();
+            match kw {
+                "ifdef" | "if" => {
+                    stack.push(Frame {
+                        linux_branch: cond_is_linux(arg).then_some(0),
+                        branch: 0,
+                    });
+                    out.push(false);
+                    continue;
+                }
+                "ifndef" => {
+                    stack.push(Frame {
+                        linux_branch: cond_is_linux(arg).then_some(usize::MAX),
+                        branch: 0,
+                    });
+                    out.push(false);
+                    continue;
+                }
+                "elif" => {
+                    if let Some(f) = stack.last_mut() {
+                        f.branch += 1;
+                        if f.linux_branch.is_none() && cond_is_linux(arg) {
+                            f.linux_branch = Some(f.branch);
+                        }
+                    }
+                    out.push(false);
+                    continue;
+                }
+                "else" => {
+                    if let Some(f) = stack.last_mut() {
+                        f.branch = usize::MAX;
+                    }
+                    out.push(false);
+                    continue;
+                }
+                "endif" => {
+                    stack.pop();
+                    out.push(false);
+                    continue;
+                }
+                // #include / #define / #pragma etc. are content
+                // lines for guard purposes: fall through.
+                _ => {}
+            }
+        }
+        let guarded = stack.iter().any(|f| f.linux_branch == Some(f.branch));
+        out.push(guarded);
+    }
+    out
+}
+
 /// Matches with an explicit cache (the pipeline reuses one cache
 /// across loop iterations, §5.16.2).
 pub fn match_diagnostics_cached(
@@ -1058,6 +1138,33 @@ pub fn match_diagnostics_cached(
             .or_insert_with(|| read_repo_file(repo, file))
             .clone()
     };
+
+    // Guard suppression (§12.4 IT-PORT-010): diagnostics inside a
+    // `__linux__`-only branch are partitioned out before matching —
+    // neither fixed nor unresolved. Their ids are reported back in
+    // `suppressed_by_guard` (and in `suppressed`).
+    let mut suppressed_by_guard: Vec<u64> = Vec::new();
+    let effective: Vec<PortDiagnostic> = {
+        let mut guard_cache: HashMap<String, Vec<bool>> = HashMap::new();
+        let mut kept: Vec<PortDiagnostic> = Vec::new();
+        for diag in diagnostics {
+            let guarded = diag.file != "<linker>"
+                && diag.line >= 1
+                && guard_cache
+                    .entry(diag.file.clone())
+                    .or_insert_with(|| linux_guarded_lines(&read_repo_file(repo, &diag.file)))
+                    .get(diag.line as usize)
+                    .copied()
+                    .unwrap_or(false);
+            if guarded {
+                suppressed_by_guard.push(diag.id);
+            } else {
+                kept.push(diag.clone());
+            }
+        }
+        kept
+    };
+    let diagnostics: &[PortDiagnostic] = &effective;
 
     // Per-diagnostic best match: (rule, captures), memoized (§5.16.2).
     let rule_by_id: HashMap<u32, &Rule> =
@@ -1251,10 +1358,13 @@ pub fn match_diagnostics_cached(
             .then_with(|| a.rule_id.cmp(&b.rule_id))
     });
 
+    suppressed.extend(suppressed_by_guard.iter().copied());
+
     FixPlan {
         items,
         unresolved,
         suppressed,
+        suppressed_by_guard,
         conflicts_dropped,
     }
 }
@@ -1505,6 +1615,90 @@ mod tests {
         assert_eq!(plan.suppressed.len(), 2, "{:?}", plan.suppressed);
         assert_eq!(plan.unresolved.len(), 1);
         assert!(plan.unresolved[0].message.contains("something_else"));
+    }
+
+    #[test]
+    fn linux_guarded_lines_classify_branches() {
+        // Lines (1-based): 1 #ifdef __linux__ | 2 epoll | 3 #else |
+        // 4 socket | 5 #endif | 6 #ifndef __linux__ | 7 netinet |
+        // 8 #else | 9 epoll | 10 #endif | 11 #if HAVE_EPOLL |
+        // 12 epoll | 13 #endif | 14 int x;
+        let text = "\
+#ifdef __linux__
+#include <sys/epoll.h>
+#else
+#include <sys/socket.h>
+#endif
+#ifndef __linux__
+#include <netinet/in.h>
+#else
+#include <sys/epoll.h>
+#endif
+#if defined(HAVE_EPOLL)
+#include <sys/epoll.h>
+#endif
+int x;
+";
+        let g = linux_guarded_lines(text);
+        assert!(g[2], "ifdef __linux__ branch is linux-only");
+        assert!(!g[4], "#else of ifdef __linux__ is the non-Linux path");
+        assert!(!g[7], "#ifndef __linux__ first branch is non-Linux");
+        assert!(g[9], "#else of ifndef __linux__ is Linux-only");
+        assert!(!g[12], "feature guard is not linux-only");
+        assert!(!g[14], "after #endif nothing is guarded");
+    }
+
+    #[test]
+    fn guarded_diagnostic_suppressed_not_fixed() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            tmp.path(),
+            "src/platform.c",
+            "#ifdef __linux__\n#include <sys/epoll.h>\n#endif\nint p;\n",
+        );
+        write(tmp.path(), "src/main.c", "#include <sys/epoll.h>\nint m;\n");
+        let guarded = PortDiagnostic::new(
+            "src/platform.c".into(),
+            2,
+            1,
+            DiagSeverity::Error,
+            "sys/epoll.h: No such file or directory".into(),
+            None,
+            Vec::new(),
+            Vec::new(),
+            None,
+        );
+        let plain = PortDiagnostic::new(
+            "src/main.c".into(),
+            1,
+            1,
+            DiagSeverity::Error,
+            "sys/epoll.h: No such file or directory".into(),
+            None,
+            Vec::new(),
+            Vec::new(),
+            None,
+        );
+        let g_id = guarded.id;
+        let plan = match_diagnostics(&[guarded, plain], tmp.path(), FixStrategy::Patch);
+        assert_eq!(plan.suppressed_by_guard, vec![g_id]);
+        assert!(plan.suppressed.contains(&g_id));
+        assert!(
+            !plan.unresolved.iter().any(|d| d.id == g_id),
+            "guarded diagnostic is not unresolved"
+        );
+        assert!(
+            plan.items
+                .iter()
+                .any(|i| i.file == "src/main.c" && i.rule_id == 5),
+            "unguarded fix still planned: {:?}",
+            plan.items
+        );
+        assert!(
+            !plan.items.iter().any(|i| i.file == "src/platform.c"),
+            "no fix planned inside the guard: {:?}",
+            plan.items
+        );
     }
 
     #[test]

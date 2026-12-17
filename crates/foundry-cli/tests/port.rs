@@ -374,9 +374,10 @@ fn port_binary_already_ported() {
     }
 }
 
-/// IT-PORT-010 (binary layer): guarded plant in the patched clone.
-/// Actual behaviour (see port_coverage deviation): the __QNX__
-/// branch is added and the guarded header is swapped in place.
+/// IT-PORT-010 (binary layer): guarded plant in the patched clone
+/// stays untouched (matcher suppresses `__linux__`-branch
+/// diagnostics), the __QNX__ branch is added, and the JSON report
+/// records the suppression.
 #[test]
 fn port_binary_guard_plant() {
     if !sdp_gated() {
@@ -405,4 +406,23 @@ fn port_binary_guard_plant() {
     walk(env.root(), &mut seen);
     assert!(!seen.is_empty(), "patched platform.c found in workspace clone");
     assert!(seen.contains("__QNX__"), "rule 24 branch added:\n{seen}");
+    assert!(
+        seen.contains("#include <sys/epoll.h>"),
+        "guarded include retained verbatim:\n{seen}"
+    );
+    assert!(
+        !seen.contains("qnxcompat/epoll.h"),
+        "no header swap inside the __linux__ guard:\n{seen}"
+    );
+
+    let report = find_report(&env).expect("port report JSON written");
+    let suppressed = report["suppressed_by_guard"]
+        .as_array()
+        .expect("suppressed_by_guard array in report JSON");
+    assert!(
+        suppressed
+            .iter()
+            .any(|e| e["file"] == "src/platform.c"),
+        "report notes the guard suppression: {suppressed:?}"
+    );
 }

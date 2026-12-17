@@ -1952,6 +1952,7 @@ mod tests {
             items,
             unresolved: Vec::new(),
             suppressed: Vec::new(),
+            suppressed_by_guard: Vec::new(),
             conflicts_dropped: Vec::new(),
         };
         PureRustFixEngine::new().apply(repo, &plan, &ctx)

@@ -581,7 +581,19 @@ mod tests {
             )
             .expect("watch loop runs");
         });
-        std::thread::sleep(Duration::from_millis(200));
+        // Synchronize on the baseline event instead of a fixed
+        // sleep: under full-suite parallel load the initial scan
+        // can take longer than the sleep, and editing first makes
+        // cycle 0 see the clean file (breaking_start reads 0) —
+        // the long-standing flake in this test.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while events.lock().unwrap().is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "watch baseline event never emitted within 30s"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
         fs::write(&file, "void f(void){}\n").unwrap();
         handle.join().expect("watch thread");
         let events = events.lock().unwrap();

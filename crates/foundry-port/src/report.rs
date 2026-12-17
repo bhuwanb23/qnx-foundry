@@ -141,6 +141,8 @@ pub struct PortReport {
     pub regressions: Vec<String>,
     /// Rule ids dropped by explicit-conflict resolution (§5.15.4).
     pub conflicts_dropped: Vec<u32>,
+    /// Diagnostics suppressed by `__linux__` guards (§12.4 IT-PORT-010).
+    pub suppressed_by_guard: Vec<crate::state::GuardSuppression>,
     /// Fixes safe to upstream (§6).
     pub upstream_friendly_fixes: usize,
     /// Fixes that should not go upstream (§6).
@@ -382,6 +384,7 @@ pub fn build_report(state: &PortState) -> PortReport {
         deployment: state.deployment.clone(),
         regressions: state.regressions.clone(),
         conflicts_dropped: state.conflicts_dropped.clone(),
+        suppressed_by_guard: state.suppressed_by_guard.clone(),
         upstream_friendly_fixes: upstream_fixes,
         not_upstream_friendly_fixes: not_upstream_fixes,
     }
@@ -469,6 +472,15 @@ pub fn render_markdown(report: &PortReport) -> String {
             "Rules dropped by explicit-conflict resolution (§5.15.4): {:?}\n",
             report.conflicts_dropped
         ));
+    }
+    if !report.suppressed_by_guard.is_empty() {
+        out.push_str(&format!(
+            "Diagnostics suppressed by `__linux__` guards (§12.4 IT-PORT-010): {}\n",
+            report.suppressed_by_guard.len()
+        ));
+        for entry in &report.suppressed_by_guard {
+            out.push_str(&format!("- `{}`:{}\n", entry.file, entry.line));
+        }
     }
 
     out.push_str("\n## 3. What Remains\n\n");

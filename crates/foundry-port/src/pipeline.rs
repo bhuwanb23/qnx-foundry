@@ -604,6 +604,18 @@ async fn run_pipeline_inner(
         );
         state.unresolved = plan.unresolved.clone();
         state.conflicts_dropped = plan.conflicts_dropped.clone();
+        for gid in &plan.suppressed_by_guard {
+            if let Some(d) = ordered.iter().find(|d| d.id == *gid) {
+                let entry = crate::state::GuardSuppression {
+                    diagnostic_id: d.id,
+                    file: d.file.clone(),
+                    line: d.line,
+                };
+                if !state.suppressed_by_guard.contains(&entry) {
+                    state.suppressed_by_guard.push(entry);
+                }
+            }
+        }
         if plan.items.is_empty() {
             progress.stage_finished(Stage::RuleMatching, false);
             loop_exit = Some(LoopExit::NoMatchingRules);

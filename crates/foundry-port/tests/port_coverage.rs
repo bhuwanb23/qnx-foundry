@@ -6,10 +6,10 @@
 //! - IT-PORT-002 (spot-check half): the patcher applies the plan and
 //!   the patched files must show the manifest's landmark transforms.
 //! - IT-PORT-010: the `#ifdef __linux__`-guarded include in
-//!   `src/platform.c` — spec expects it untouched; actual patcher
-//!   swaps the header inside the retained guard (deviation pinned
-//!   in the test), while the rule-24 context fix adds the `__QNX__`
-//!   branch to the same file as specified.
+//!   `src/platform.c` is untouched — the matcher suppresses
+//!   diagnostics inside `__linux__` branches
+//!   (`plan.suppressed_by_guard`), while the rule-24 context fix
+//!   adds the `__QNX__` branch to the same file as specified.
 //! - Shim mode (§12.1.2): the partial-fix fixture matched under
 //!   `FixStrategy::Shim` must yield shim-variant actions.
 //!
@@ -242,19 +242,28 @@ fn port_patched_landmarks_and_guard() {
     assert!(!app.contains("<malloc.h>"), "rule 27 replaced malloc.h");
 
     let plat = read(repo, "src/platform.c");
-    // IT-PORT-010 deviation (see phase-12 audit): the spec expects the
-    // guarded include to be untouched, but the patcher replaces the
-    // header inside the guard (guard structure retained, target
-    // swapped to the qnxcompat header). Pin actual behaviour so a
-    // future guard-aware fix updates this test deliberately. The
+    // IT-PORT-010: the guarded include is untouched — diagnostics
+    // inside __linux__ branches are suppressed by the matcher
+    // (plan.suppressed_by_guard) rather than rewritten. The
     // rule-24 fix (add the __QNX__ branch) works as specified.
     assert!(
-        plat.contains("#ifdef __linux__") && plat.contains("epoll.h"),
-        "guard structure retained around the epoll include:\n{plat}"
+        plat.contains("#ifdef __linux__") && plat.contains("#include <sys/epoll.h>"),
+        "guarded include retained verbatim:\n{plat}"
     );
     assert!(
-        plat.contains("#include <qnxcompat/epoll.h>"),
-        "actual behaviour: header swapped inside the guard (deviation):\n{plat}"
+        !plat.contains("qnxcompat/epoll.h"),
+        "no header swap inside the guard:\n{plat}"
+    );
+    let guarded_ids: Vec<u64> = diags
+        .iter()
+        .filter(|d| d.file == "src/platform.c" && d.message.contains("sys/epoll.h"))
+        .map(|d| d.id)
+        .collect();
+    assert_eq!(guarded_ids.len(), 1, "one guarded platform.c diagnostic");
+    assert!(
+        plan.suppressed_by_guard.contains(&guarded_ids[0]),
+        "guarded diagnostic in suppressed_by_guard: {:?}",
+        plan.suppressed_by_guard
     );
     assert!(plat.contains("__QNX__"), "rule 24 added the __QNX__ branch");
 
