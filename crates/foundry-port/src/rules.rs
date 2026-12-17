@@ -817,6 +817,9 @@ pub fn all_rules() -> Vec<Rule> {
             patterns: vec![
                 re(r"pthread_setname_np[^\n]*(too (many|few) arguments|no matching function)"),
                 re(r"too (many|few) arguments to function 'pthread_setname_np'"),
+                // GCC/Clang under UTF-8 locales quote with Unicode
+                // ‘’ “” instead of ASCII ' (§16.1 libuv finding).
+                re(r"too (many|few) arguments to function ['\u{2018}\u{201C}]pthread_setname_np['\u{2019}\u{201D}]"),
             ],
             patch: FixAction::ReplaceCall {
                 kind: CallReplacement::PthreadSetnameNp,
@@ -1052,6 +1055,19 @@ fn text_hash(text: &str) -> u64 {
 /// or the `#else` of `#ifndef __linux__`. Feature guards
 /// (`#if defined(HAVE_EPOLL)` etc.) are not linux-only: fixes
 /// still apply inside them. Index 0 is a dummy (lines are 1-based).
+/// Extracts the first quoted symbol from a diagnostic message
+/// (`'MADV_HUGEPAGE' was not declared…`, also ‘’/“” quoted).
+fn extract_quoted_symbol(message: &str) -> Option<String> {
+    let open = message.find(['\'', '\u{2018}', '\u{201C}', '"'])?;
+    let rest = &message[open + message[open..].chars().next().unwrap().len_utf8()..];
+    let close = rest.find(['\'', '\u{2019}', '\u{201D}', '"'])?;
+    let sym = &rest[..close];
+    if sym.is_empty() || sym.len() > 128 {
+        return None;
+    }
+    Some(sym.to_string())
+}
+
 fn linux_guarded_lines(text: &str) -> Vec<bool> {
     fn cond_is_linux(expr: &str) -> bool {
         expr.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
@@ -1143,9 +1159,18 @@ pub fn match_diagnostics_cached(
     // `__linux__`-only branch are partitioned out before matching —
     // neither fixed nor unresolved. Their ids are reported back in
     // `suppressed_by_guard` (and in `suppressed`).
+    //
+    // §16.1 finding (nlohmann/json): a symbol diagnostic pointing
+    // AT a conditional directive line — `#if defined(__linux__) &&
+    // defined(MADV_HUGEPAGE)` — is likewise never real (compilers
+    // do not diagnose `defined(X)` operands), and patching it
+    // corrupted preprocessor nesting. Conditional-directive lines
+    // count as guarded. `#include` lines are unaffected, so the
+    // fatal-header rules still fire at their sites.
     let mut suppressed_by_guard: Vec<u64> = Vec::new();
     let effective: Vec<PortDiagnostic> = {
         let mut guard_cache: HashMap<String, Vec<bool>> = HashMap::new();
+        let mut text_cache: HashMap<String, String> = HashMap::new();
         let mut kept: Vec<PortDiagnostic> = Vec::new();
         for diag in diagnostics {
             let guarded = diag.file != "<linker>"
@@ -1156,7 +1181,29 @@ pub fn match_diagnostics_cached(
                     .get(diag.line as usize)
                     .copied()
                     .unwrap_or(false);
-            if guarded {
+            // Only when the directive mentions the diagnosed
+            // symbol (the `defined(X)` artifact) — a diagnostic
+            // anchored at an unrelated `#ifdef __linux__` line must
+            // survive so context rules 23/24 can fire from it.
+            let diag_symbol = extract_quoted_symbol(&diag.message);
+            let on_conditional_directive = diag.file != "<linker>"
+                && diag.line >= 1
+                && text_cache
+                    .entry(diag.file.clone())
+                    .or_insert_with(|| read_repo_file(repo, &diag.file))
+                    .lines()
+                    .nth(diag.line as usize - 1)
+                    .is_some_and(|l| {
+                        let t = l.trim_start();
+                        (t.starts_with("#if")
+                            || t.starts_with("#elif")
+                            || t.starts_with("#else")
+                            || t.starts_with("#endif"))
+                            && diag_symbol
+                                .as_deref()
+                                .is_some_and(|sym| t.contains(sym))
+                    });
+            if guarded || on_conditional_directive {
                 suppressed_by_guard.push(diag.id);
             } else {
                 kept.push(diag.clone());
@@ -1421,21 +1468,34 @@ fn fix_already_present(action: &FixAction, text: &str, _line: u32) -> bool {
     }
 }
 
-/// True when `#include <header>` is directly preceded (within two
-/// lines) by the guard directive.
+/// True when `#include <header>` already sits behind `guard`:
+/// either inside a linux-only branch (§16.1) or directly preceded
+/// (within two lines) by a directive naming the guard macro.
 fn include_is_guarded(text: &str, header: &str, guard: &str) -> bool {
+    // Primary (§16.1 finding): the include line sits inside a
+    // linux-only branch per `linux_guarded_lines`. The previous
+    // probe treated ANY preceding `#if` (e.g. `#ifdef __ANDROID__`
+    // in Mosquitto) as a guard, parking diagnostics as already
+    // fixed forever — a permanent false negative.
+    let linux_guarded = linux_guarded_lines(text);
     let lines: Vec<&str> = text.lines().collect();
     for (idx, line) in lines.iter().enumerate() {
         let t = line.trim_start();
         if t.starts_with("#include")
             && (t.contains(&format!("<{header}>")) || t.contains(&format!("\"{header}\"")))
         {
+            if guard == "__linux__" && linux_guarded.get(idx).copied().unwrap_or(false) {
+                return true;
+            }
+            // Secondary: a directive within two lines above that
+            // names the guard macro specifically.
             for back in 1..=2usize {
                 if idx >= back {
                     let prev = lines[idx - back].trim_start();
-                    if prev.starts_with(&format!("#ifdef {guard}"))
-                        || prev.starts_with(&format!("#ifndef {guard}"))
-                        || prev.starts_with("#if")
+                    if (prev.starts_with("#ifdef")
+                        || prev.starts_with("#ifndef")
+                        || prev.starts_with("#if"))
+                        && prev.contains(guard)
                     {
                         return true;
                     }
@@ -1615,6 +1675,65 @@ mod tests {
         assert_eq!(plan.suppressed.len(), 2, "{:?}", plan.suppressed);
         assert_eq!(plan.unresolved.len(), 1);
         assert!(plan.unresolved[0].message.contains("something_else"));
+    }
+
+    #[test]
+    fn include_probe_rejects_unrelated_preceding_conditional() {
+        // §16.1 Mosquitto finding: `#include <sys/epoll.h>` inside
+        // `#ifdef __ANDROID__` is NOT linux-guarded; the old probe
+        // accepted any preceding `#if` and parked the diagnostic.
+        let android = "#ifdef __ANDROID__\n#include <sys/epoll.h>\n#endif\n";
+        assert!(!include_is_guarded(android, "sys/epoll.h", "__linux__"));
+        let linux = "#ifdef __linux__\n#include <sys/epoll.h>\n#endif\n";
+        assert!(include_is_guarded(linux, "sys/epoll.h", "__linux__"));
+        let linux_blank_between =
+            "#if defined(__linux__)\n\n#include <sys/epoll.h>\n#endif\n";
+        assert!(include_is_guarded(
+            linux_blank_between,
+            "sys/epoll.h",
+            "__linux__"
+        ));
+    }
+
+    #[test]
+    fn rule34_fires_on_unicode_quoted_clang_diagnostic() {
+        // §16.1 libuv finding: UTF-8 locales quote with ‘’/“”.
+        let tmp = tempfile::tempdir().unwrap();
+        let d = diag(
+            "src/x.c",
+            "too many arguments to function \u{2018}pthread_setname_np\u{2019}",
+        );
+        let plan = match_diagnostics(&[d], tmp.path(), FixStrategy::Patch);
+        assert!(
+            plan.items.iter().any(|i| i.rule_id == 34),
+            "rule 34 did not fire: {:?}",
+            plan.items.iter().map(|i| i.rule_id).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn symbol_diagnostic_on_conditional_directive_line_is_suppressed() {
+        // §16.1 nlohmann/json finding: `defined(MADV_HUGEPAGE)` in
+        // the directive itself must not produce a rule-32 patch.
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            tmp.path(),
+            "src/x.hpp",
+            "#if defined(__linux__) && defined(MADV_HUGEPAGE)\nint huge;\n#endif\n",
+        );
+        let d = diag(
+            "src/x.hpp",
+            "'MADV_HUGEPAGE' was not declared in this scope",
+        );
+        // diag() helper reports line 1 by default in some fixtures;
+        // the directive is line 1 here.
+        let plan = match_diagnostics(std::slice::from_ref(&d), tmp.path(), FixStrategy::Patch);
+        assert!(
+            plan.suppressed_by_guard.contains(&d.id),
+            "directive-line diagnostic not suppressed: {:?}",
+            plan.items.iter().map(|i| i.rule_id).collect::<Vec<_>>()
+        );
+        assert!(!plan.items.iter().any(|i| i.rule_id == 32));
     }
 
     #[test]

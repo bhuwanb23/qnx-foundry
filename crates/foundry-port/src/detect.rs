@@ -445,6 +445,48 @@ fn cmake_has_compiled_targets(text: &str) -> bool {
     false
 }
 
+/// True when any CMakeLists.txt in the tree (depth ≤ 3, skipping
+/// build/test/example/docs dirs) declares a compiled target.
+/// `tests/` is skipped deliberately: nlohmann/json has hundreds of
+/// test .cpp files yet is a genuinely header-only INTERFACE library
+/// (§16.1) — test compilations do not make the library compiled.
+fn tree_has_compiled_cmake_targets(root: &Path) -> bool {
+    fn walk(dir: &Path, depth: u32) -> bool {
+        if depth > 3 {
+            return false;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if path.is_file() && (name == "CMakeLists.txt" || name == "cmakelists.txt") {
+                if cmake_has_compiled_targets(&read_lossy(&path)) {
+                    return true;
+                }
+            } else if path.is_dir() {
+                let skip = name.starts_with('.')
+                    || matches!(
+                        name,
+                        "build"
+                            | "tests"
+                            | "test"
+                            | "examples"
+                            | "example"
+                            | "docs"
+                            | "CMakeFiles"
+                    );
+                if !skip && walk(&path, depth + 1) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    walk(root, 0)
+}
+
 /// Header-only classification (§5.17.1): CMake without compiled
 /// targets, or a Direct fallback with no loose sources but with
 /// public headers.
@@ -453,7 +495,11 @@ fn classify_header_only(root: &Path, primary: &DetectedBuildSystem) -> (bool, Op
     let header_only = match primary.system {
         BuildSystem::Cmake => {
             let text = read_lossy(&root.join("CMakeLists.txt"));
-            !cmake_has_compiled_targets(&text)
+            // §16.1 finding (Mosquitto): real targets may live in
+            // subdirectory CMakeLists (src/, lib/) behind the root
+            // file's add_subdirectory() calls, so a root-only scan
+            // misclassified a compiled C library as header-only.
+            !cmake_has_compiled_targets(&text) && !tree_has_compiled_cmake_targets(root)
         }
         BuildSystem::Direct => primary.sources.is_empty() && !headers.is_empty(),
         _ => false,
@@ -833,6 +879,47 @@ mod tests {
         let report = detect_build_systems(tmp.path());
         assert_eq!(report.primary.system, BuildSystem::Direct);
         assert_eq!(report.primary.sources.len(), 2);
+    }
+
+    #[test]
+    fn cmake_subdir_compiled_targets_not_header_only() {
+        // §16.1 Mosquitto shape: root CMakeLists only declares an
+        // INTERFACE library + add_subdirectory; the compiled
+        // targets live in src/CMakeLists.txt.
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            tmp.path(),
+            "CMakeLists.txt",
+            "project(mosq)\nadd_library(common-options INTERFACE)\nadd_subdirectory(src)\n",
+        );
+        write(
+            tmp.path(),
+            "src/CMakeLists.txt",
+            "custom_add_executable(mosquitto main.c net.c)\n",
+        );
+        write(tmp.path(), "include/mosquitto.h", "#pragma once\n");
+        let report = detect_build_systems(tmp.path());
+        assert!(!report.header_only, "{:?}", report);
+    }
+
+    #[test]
+    fn cmake_tests_dirs_do_not_defeat_header_only() {
+        // nlohmann/json shape (§16.1): INTERFACE library plus a
+        // tests/ tree full of .cpp — still header-only.
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            tmp.path(),
+            "CMakeLists.txt",
+            "project(myjson)\nadd_library(myjson INTERFACE)\n",
+        );
+        write(tmp.path(), "include/myjson/json.hpp", "#pragma once\n");
+        write(
+            tmp.path(),
+            "tests/CMakeLists.txt",
+            "add_executable(json_test test.cpp)\n",
+        );
+        let report = detect_build_systems(tmp.path());
+        assert!(report.header_only, "{:?}", report);
     }
 
     #[test]

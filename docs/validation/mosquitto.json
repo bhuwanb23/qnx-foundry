@@ -1,0 +1,270 @@
+{
+  "applied": [
+    {
+      "description": "rule 23: added #define _QNX_SOURCE before includes",
+      "file": "lib/net_mosq.c",
+      "rule_id": 23
+    },
+    {
+      "description": "rule 25: guarded #include <linux/in.h> with #ifdef __linux__",
+      "file": "lib/net_mosq.c",
+      "rule_id": 25
+    },
+    {
+      "description": "rule 25: guarded #include <linux/in6.h> with #ifdef __linux__",
+      "file": "lib/net_mosq.c",
+      "rule_id": 25
+    },
+    {
+      "description": "rule 19: added #ifndef guard defining MSG_NOSIGNAL as 0",
+      "file": "lib/net_mosq.c",
+      "rule_id": 19
+    },
+    {
+      "description": "rule 19: added #ifndef guard defining MSG_NOSIGNAL as 0",
+      "file": "lib/net_mosq.h",
+      "rule_id": 19
+    },
+    {
+      "description": "rule 24: added #elif defined(__QNX__) branch",
+      "file": "lib/thread_mosq.c",
+      "rule_id": 24
+    },
+    {
+      "description": "rule 13: replaced call via getrandom pattern",
+      "file": "libcommon/random_common.c",
+      "rule_id": 13
+    }
+  ],
+  "detection": {
+    "alternatives": [],
+    "confidence": 90,
+    "entry_point": "CMakeLists.txt",
+    "header_only": false,
+    "main_header": null,
+    "nested_count": 37,
+    "system": "Cmake"
+  },
+  "diagnostics_harvested": 20,
+  "diff_bytes": 1907,
+  "library_path": "C:\\Users\\Bhuwan\\AppData\\Local\\Temp\\forge16-check\\mosquitto",
+  "modified_files": [
+    "C:\\Users\\Bhuwan\\AppData\\Local\\Temp\\forge16-trials\\mosquitto-work\\lib/net_mosq.c",
+    "C:\\Users\\Bhuwan\\AppData\\Local\\Temp\\forge16-trials\\mosquitto-work\\lib/net_mosq.h",
+    "C:\\Users\\Bhuwan\\AppData\\Local\\Temp\\forge16-trials\\mosquitto-work\\lib/thread_mosq.c",
+    "C:\\Users\\Bhuwan\\AppData\\Local\\Temp\\forge16-trials\\mosquitto-work\\libcommon/random_common.c"
+  ],
+  "plan_items": [
+    {
+      "action": "InsertDefineBeforeIncludes { name: \"_QNX_SOURCE\" }",
+      "file": "lib/net_mosq.c",
+      "line": 39,
+      "rule_id": 23
+    },
+    {
+      "action": "GuardInclude { guard: \"__linux__\", header: Some(\"linux/in.h\") }",
+      "file": "lib/net_mosq.c",
+      "line": 39,
+      "rule_id": 25
+    },
+    {
+      "action": "GuardInclude { guard: \"__linux__\", header: Some(\"linux/in6.h\") }",
+      "file": "lib/net_mosq.c",
+      "line": 40,
+      "rule_id": 25
+    },
+    {
+      "action": "InsertDefineGuard { name: \"MSG_NOSIGNAL\", value: \"0\" }",
+      "file": "lib/net_mosq.c",
+      "line": 1104,
+      "rule_id": 19
+    },
+    {
+      "action": "InsertDefineGuard { name: \"MSG_NOSIGNAL\", value: \"0\" }",
+      "file": "lib/net_mosq.h",
+      "line": 57,
+      "rule_id": 19
+    },
+    {
+      "action": "AddElifQnxBranch",
+      "file": "lib/thread_mosq.c",
+      "line": 55,
+      "rule_id": 24
+    },
+    {
+      "action": "AddElifQnxBranch",
+      "file": "libcommon/random_common.c",
+      "line": 44,
+      "rule_id": 24
+    },
+    {
+      "action": "ReplaceCall { kind: Getrandom }",
+      "file": "include/mosquitto/libcommon_random.h",
+      "line": 44,
+      "rule_id": 13
+    },
+    {
+      "action": "ReplaceCall { kind: Getrandom }",
+      "file": "lib/connect.c",
+      "line": 77,
+      "rule_id": 13
+    },
+    {
+      "action": "ReplaceCall { kind: Getrandom }",
+      "file": "lib/http_client.c",
+      "line": 41,
+      "rule_id": 13
+    },
+    {
+      "action": "ReplaceCall { kind: Getrandom }",
+      "file": "lib/net_ws.c",
+      "line": 101,
+      "rule_id": 13
+    },
+    {
+      "action": "ReplaceCall { kind: PthreadSetnameNp }",
+      "file": "lib/thread_mosq.c",
+      "line": 55,
+      "rule_id": 34
+    },
+    {
+      "action": "ReplaceCall { kind: Getrandom }",
+      "file": "libcommon/password_common.c",
+      "line": 108,
+      "rule_id": 13
+    },
+    {
+      "action": "ReplaceCall { kind: Getrandom }",
+      "file": "libcommon/random_common.c",
+      "line": 44,
+      "rule_id": 13
+    },
+    {
+      "action": "ReplaceCall { kind: Getrandom }",
+      "file": "src/bridge.c",
+      "line": 915,
+      "rule_id": 13
+    },
+    {
+      "action": "ReplaceCall { kind: Getrandom }",
+      "file": "src/handle_connect.c",
+      "line": 56,
+      "rule_id": 13
+    },
+    {
+      "action": "ReplaceCall { kind: Getrandom }",
+      "file": "test/mock/libcommon/random_common_mock.cpp",
+      "line": 4,
+      "rule_id": 13
+    },
+    {
+      "action": "RemoveLinkFlag(\"-lrt\")",
+      "file": "apps/db_dump/Makefile",
+      "line": 36,
+      "rule_id": 3
+    },
+    {
+      "action": "RemoveLinkFlag(\"-ldl\")",
+      "file": "apps/mosquitto_ctrl/Makefile",
+      "line": 9,
+      "rule_id": 4
+    },
+    {
+      "action": "RemoveLinkFlag(\"-ldl\")",
+      "file": "src/Makefile",
+      "line": 17,
+      "rule_id": 4
+    }
+  ],
+  "rejected": [
+    {
+      "file": "CMakeLists.txt",
+      "reason": "-lrt not present in any target_link_libraries()",
+      "rule_id": 3
+    },
+    {
+      "file": "CMakeLists.txt",
+      "reason": "-ldl not present in any target_link_libraries()",
+      "rule_id": 4
+    },
+    {
+      "file": "CMakeLists.txt",
+      "reason": "-ldl not present in any target_link_libraries()",
+      "rule_id": 4
+    },
+    {
+      "file": "lib/thread_mosq.c",
+      "reason": "already the two-argument QNX form",
+      "rule_id": 34
+    },
+    {
+      "file": "libcommon/random_common.c",
+      "reason": "no __linux__ conditional block without a __QNX__ branch found",
+      "rule_id": 24
+    },
+    {
+      "file": "include/mosquitto/libcommon_random.h",
+      "reason": "no getrandom() call sites found",
+      "rule_id": 13
+    },
+    {
+      "file": "lib/connect.c",
+      "reason": "no getrandom() call sites found",
+      "rule_id": 13
+    },
+    {
+      "file": "lib/http_client.c",
+      "reason": "no getrandom() call sites found",
+      "rule_id": 13
+    },
+    {
+      "file": "lib/net_ws.c",
+      "reason": "no getrandom() call sites found",
+      "rule_id": 13
+    },
+    {
+      "file": "libcommon/password_common.c",
+      "reason": "no getrandom() call sites found",
+      "rule_id": 13
+    },
+    {
+      "file": "src/bridge.c",
+      "reason": "no getrandom() call sites found",
+      "rule_id": 13
+    },
+    {
+      "file": "src/handle_connect.c",
+      "reason": "no getrandom() call sites found",
+      "rule_id": 13
+    },
+    {
+      "file": "test/mock/libcommon/random_common_mock.cpp",
+      "reason": "no getrandom() call sites found",
+      "rule_id": 13
+    }
+  ],
+  "rule_histogram": {
+    "13": 9,
+    "19": 2,
+    "23": 1,
+    "24": 2,
+    "25": 2,
+    "3": 1,
+    "34": 1,
+    "4": 2
+  },
+  "socket_symbols": [
+    "accept",
+    "bind",
+    "connect",
+    "getaddrinfo",
+    "listen",
+    "recv",
+    "send",
+    "shutdown",
+    "socket"
+  ],
+  "strategy": "Patch",
+  "suppressed_by_guard": [],
+  "unresolved": []
+}

@@ -1,0 +1,75 @@
+{
+  "applied": [
+    {
+      "description": "rule 1: added -lsocket in target_link_libraries",
+      "file": "CMakeLists.txt",
+      "rule_id": 1
+    }
+  ],
+  "detection": {
+    "alternatives": [
+      "Meson(85)"
+    ],
+    "confidence": 90,
+    "entry_point": "CMakeLists.txt",
+    "header_only": true,
+    "main_header": null,
+    "nested_count": 16,
+    "system": "Cmake"
+  },
+  "diagnostics_harvested": 7,
+  "diff_bytes": 218,
+  "library_path": "C:\\Users\\Bhuwan\\AppData\\Local\\Temp\\forge16-check\\json",
+  "modified_files": [
+    "C:\\Users\\Bhuwan\\AppData\\Local\\Temp\\forge16-trials\\json-work\\CMakeLists.txt"
+  ],
+  "plan_items": [
+    {
+      "action": "AddLinkFlag(\"-lsocket\")",
+      "file": "<linker>",
+      "line": 0,
+      "rule_id": 1
+    }
+  ],
+  "rejected": [],
+  "rule_histogram": {
+    "1": 1
+  },
+  "socket_symbols": [
+    "accept"
+  ],
+  "strategy": "Patch",
+  "suppressed_by_guard": [
+    {
+      "file": "include/nlohmann/detail/view/builder.hpp",
+      "line": 1330,
+      "message": "‘MADV_HUGEPAGE’ was not declared in this scope"
+    },
+    {
+      "file": "include/nlohmann/detail/view/document_data.hpp",
+      "line": 222,
+      "message": "‘MADV_HUGEPAGE’ was not declared in this scope"
+    },
+    {
+      "file": "include/nlohmann/detail/view/document_data.hpp",
+      "line": 228,
+      "message": "‘MADV_HUGEPAGE’ was not declared in this scope"
+    },
+    {
+      "file": "single_include/nlohmann/json_view.hpp",
+      "line": 566,
+      "message": "‘MADV_HUGEPAGE’ was not declared in this scope"
+    },
+    {
+      "file": "single_include/nlohmann/json_view.hpp",
+      "line": 572,
+      "message": "‘MADV_HUGEPAGE’ was not declared in this scope"
+    },
+    {
+      "file": "single_include/nlohmann/json_view.hpp",
+      "line": 2754,
+      "message": "‘MADV_HUGEPAGE’ was not declared in this scope"
+    }
+  ],
+  "unresolved": []
+}

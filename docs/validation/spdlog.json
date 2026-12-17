@@ -1,0 +1,74 @@
+{
+  "applied": [
+    {
+      "description": "rule 1: added -lsocket in target_link_libraries",
+      "file": "CMakeLists.txt",
+      "rule_id": 1
+    },
+    {
+      "description": "rule 18: added #ifndef guard defining SOCK_CLOEXEC as 0",
+      "file": "include/spdlog/details/tcp_client.h",
+      "rule_id": 18
+    },
+    {
+      "description": "rule 19: added #ifndef guard defining MSG_NOSIGNAL as 0",
+      "file": "include/spdlog/details/tcp_client.h",
+      "rule_id": 19
+    }
+  ],
+  "detection": {
+    "alternatives": [],
+    "confidence": 100,
+    "entry_point": "CMakeLists.txt",
+    "header_only": false,
+    "main_header": null,
+    "nested_count": 3,
+    "system": "Cmake"
+  },
+  "diagnostics_harvested": 15,
+  "diff_bytes": 948,
+  "library_path": "C:\\Users\\Bhuwan\\AppData\\Local\\Temp\\forge16-check\\spdlog",
+  "modified_files": [
+    "C:\\Users\\Bhuwan\\AppData\\Local\\Temp\\forge16-trials\\spdlog-work\\CMakeLists.txt",
+    "C:\\Users\\Bhuwan\\AppData\\Local\\Temp\\forge16-trials\\spdlog-work\\include/spdlog/details/tcp_client.h"
+  ],
+  "plan_items": [
+    {
+      "action": "InsertDefineGuard { name: \"SOCK_CLOEXEC\", value: \"0\" }",
+      "file": "include/spdlog/details/tcp_client.h",
+      "line": 133,
+      "rule_id": 18
+    },
+    {
+      "action": "InsertDefineGuard { name: \"MSG_NOSIGNAL\", value: \"0\" }",
+      "file": "include/spdlog/details/tcp_client.h",
+      "line": 169,
+      "rule_id": 19
+    },
+    {
+      "action": "AddLinkFlag(\"-lsocket\")",
+      "file": "<linker>",
+      "line": 0,
+      "rule_id": 1
+    }
+  ],
+  "rejected": [],
+  "rule_histogram": {
+    "1": 1,
+    "18": 1,
+    "19": 1
+  },
+  "socket_symbols": [
+    "bind",
+    "connect",
+    "getaddrinfo",
+    "listen",
+    "send",
+    "sendto",
+    "shutdown",
+    "socket"
+  ],
+  "strategy": "Patch",
+  "suppressed_by_guard": [],
+  "unresolved": []
+}

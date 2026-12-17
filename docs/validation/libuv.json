@@ -1,0 +1,560 @@
+{
+  "applied": [
+    {
+      "description": "rule 1: added -lsocket in target_link_libraries",
+      "file": "CMakeLists.txt",
+      "rule_id": 1
+    },
+    {
+      "description": "rule 5: replaced <sys/epoll.h> with <qnxcompat/epoll.h>",
+      "file": "src/unix/linux.c",
+      "rule_id": 5
+    },
+    {
+      "description": "rule 30: guarded <sys/inotify.h> and inserted stubs",
+      "file": "src/unix/linux.c",
+      "rule_id": 30
+    },
+    {
+      "description": "rule 10: guarded prctl() usage with #ifdef __linux__",
+      "file": "src/unix/linux.c",
+      "rule_id": 10
+    },
+    {
+      "description": "rule 24: added #elif defined(__QNX__) branch",
+      "file": "src/unix/pipe.c",
+      "rule_id": 24
+    },
+    {
+      "description": "rule 16: replaced call via pipe2 pattern",
+      "file": "src/unix/pipe.c",
+      "rule_id": 16
+    },
+    {
+      "description": "rule 24: added #elif defined(__QNX__) branch",
+      "file": "src/unix/random-getrandom.c",
+      "rule_id": 24
+    },
+    {
+      "description": "rule 17: added #ifndef guard defining SOCK_NONBLOCK as 0",
+      "file": "src/unix/tcp.c",
+      "rule_id": 17
+    },
+    {
+      "description": "rule 18: added #ifndef guard defining SOCK_CLOEXEC as 0",
+      "file": "src/unix/tcp.c",
+      "rule_id": 18
+    },
+    {
+      "description": "rule 24: added #elif defined(__QNX__) branch",
+      "file": "src/unix/thread.c",
+      "rule_id": 24
+    },
+    {
+      "description": "rule 27: replaced <malloc.h> with <stdlib.h>",
+      "file": "test/runner-win.c",
+      "rule_id": 27
+    },
+    {
+      "description": "rule 24: added #elif defined(__QNX__) branch",
+      "file": "test/test-threadpool-cancel.c",
+      "rule_id": 24
+    },
+    {
+      "description": "rule 32: wrapped statement in #ifdef __linux__",
+      "file": "test/test-osx-resident-set-memory.c",
+      "rule_id": 32
+    },
+    {
+      "description": "rule 11: replaced call via sendfile pattern",
+      "file": "src/unix/fs.c",
+      "rule_id": 11
+    }
+  ],
+  "detection": {
+    "alternatives": [],
+    "confidence": 70,
+    "entry_point": "CMakeLists.txt",
+    "header_only": false,
+    "main_header": null,
+    "nested_count": 3,
+    "system": "Cmake"
+  },
+  "diagnostics_harvested": 106,
+  "diff_bytes": 5906,
+  "library_path": "C:\\Users\\Bhuwan\\AppData\\Local\\Temp\\forge16-check\\libuv",
+  "modified_files": [
+    "C:\\Users\\Bhuwan\\AppData\\Local\\Temp\\forge16-trials\\libuv-work\\CMakeLists.txt",
+    "C:\\Users\\Bhuwan\\AppData\\Local\\Temp\\forge16-trials\\libuv-work\\src/unix/linux.c",
+    "C:\\Users\\Bhuwan\\AppData\\Local\\Temp\\forge16-trials\\libuv-work\\src/unix/pipe.c",
+    "C:\\Users\\Bhuwan\\AppData\\Local\\Temp\\forge16-trials\\libuv-work\\src/unix/random-getrandom.c",
+    "C:\\Users\\Bhuwan\\AppData\\Local\\Temp\\forge16-trials\\libuv-work\\src/unix/tcp.c",
+    "C:\\Users\\Bhuwan\\AppData\\Local\\Temp\\forge16-trials\\libuv-work\\src/unix/thread.c",
+    "C:\\Users\\Bhuwan\\AppData\\Local\\Temp\\forge16-trials\\libuv-work\\test/runner-win.c",
+    "C:\\Users\\Bhuwan\\AppData\\Local\\Temp\\forge16-trials\\libuv-work\\test/test-threadpool-cancel.c",
+    "C:\\Users\\Bhuwan\\AppData\\Local\\Temp\\forge16-trials\\libuv-work\\test/test-osx-resident-set-memory.c",
+    "C:\\Users\\Bhuwan\\AppData\\Local\\Temp\\forge16-trials\\libuv-work\\src/unix/fs.c"
+  ],
+  "plan_items": [
+    {
+      "action": "InsertDefineGuard { name: \"SOCK_NONBLOCK\", value: \"0\" }",
+      "file": "src/unix/core.c",
+      "line": 512,
+      "rule_id": 17
+    },
+    {
+      "action": "InsertDefineGuard { name: \"SOCK_CLOEXEC\", value: \"0\" }",
+      "file": "src/unix/core.c",
+      "line": 512,
+      "rule_id": 18
+    },
+    {
+      "action": "ReplaceInclude { from: \"sys/epoll.h\", to: \"qnxcompat/epoll.h\" }",
+      "file": "src/unix/linux.c",
+      "line": 45,
+      "rule_id": 5
+    },
+    {
+      "action": "InsertStubs { guard: \"__linux__\", header: \"sys/inotify.h\", stubs: [\"static inline int inotify_init(void) { return -1; }\", \"static inline int inotify_init1(int flags) { (void)flags; return -1; }\", \"static inline int inotify_add_watch(int fd, const char *path, unsigned int mask) { (void)fd; (void)path; (void)mask; return -1; }\", \"static inline int inotify_rm_watch(int fd, int wd) { (void)fd; (void)wd; return -1; }\"] }",
+      "file": "src/unix/linux.c",
+      "line": 46,
+      "rule_id": 30
+    },
+    {
+      "action": "AddElifQnxBranch",
+      "file": "src/unix/pipe.c",
+      "line": 530,
+      "rule_id": 24
+    },
+    {
+      "action": "AddElifQnxBranch",
+      "file": "src/unix/random-getrandom.c",
+      "line": 54,
+      "rule_id": 24
+    },
+    {
+      "action": "InsertDefineGuard { name: \"SOCK_NONBLOCK\", value: \"0\" }",
+      "file": "src/unix/tcp.c",
+      "line": 637,
+      "rule_id": 17
+    },
+    {
+      "action": "InsertDefineGuard { name: \"SOCK_CLOEXEC\", value: \"0\" }",
+      "file": "src/unix/tcp.c",
+      "line": 637,
+      "rule_id": 18
+    },
+    {
+      "action": "AddElifQnxBranch",
+      "file": "src/unix/thread.c",
+      "line": 218,
+      "rule_id": 24
+    },
+    {
+      "action": "ReplaceInclude { from: \"malloc.h\", to: \"stdlib.h\" }",
+      "file": "test/runner-win.c",
+      "line": 24,
+      "rule_id": 27
+    },
+    {
+      "action": "AddElifQnxBranch",
+      "file": "test/test-threadpool-cancel.c",
+      "line": 402,
+      "rule_id": 24
+    },
+    {
+      "action": "GuardIncludeAndCalls { function: \"prctl\", guard: \"__linux__\" }",
+      "file": "src/unix/linux.c",
+      "line": 49,
+      "rule_id": 10
+    },
+    {
+      "action": "WrapStatement { guard: \"SO_REUSEPORT\" }",
+      "file": "include/uv.h",
+      "line": 660,
+      "rule_id": 22
+    },
+    {
+      "action": "WrapStatement { guard: \"SO_REUSEPORT\" }",
+      "file": "src/rtos/freertos-udp.c",
+      "line": 634,
+      "rule_id": 22
+    },
+    {
+      "action": "WrapStatement { guard: \"SO_REUSEPORT\" }",
+      "file": "src/unix/core.c",
+      "line": 2143,
+      "rule_id": 22
+    },
+    {
+      "action": "WrapStatement { guard: \"__linux__\" }",
+      "file": "src/unix/darwin.c",
+      "line": 160,
+      "rule_id": 32
+    },
+    {
+      "action": "WrapStatement { guard: \"SO_REUSEPORT\" }",
+      "file": "src/unix/udp.c",
+      "line": 385,
+      "rule_id": 22
+    },
+    {
+      "action": "WrapStatement { guard: \"SO_REUSEPORT\" }",
+      "file": "src/win/tcp.c",
+      "line": 378,
+      "rule_id": 22
+    },
+    {
+      "action": "WrapStatement { guard: \"SO_REUSEPORT\" }",
+      "file": "src/win/udp.c",
+      "line": 199,
+      "rule_id": 22
+    },
+    {
+      "action": "WrapStatement { guard: \"__linux__\" }",
+      "file": "test/test-osx-resident-set-memory.c",
+      "line": 54,
+      "rule_id": 32
+    },
+    {
+      "action": "WrapStatement { guard: \"SO_REUSEPORT\" }",
+      "file": "test/test-udp-reuseport.c",
+      "line": 173,
+      "rule_id": 22
+    },
+    {
+      "action": "ReplaceCall { kind: Sendfile }",
+      "file": "include/uv.h",
+      "line": 1629,
+      "rule_id": 11
+    },
+    {
+      "action": "ReplaceCall { kind: Sendfile }",
+      "file": "src/rtos/freertos-stubs.c",
+      "line": 270,
+      "rule_id": 11
+    },
+    {
+      "action": "ReplaceCall { kind: Accept4 }",
+      "file": "src/unix/core.c",
+      "line": 86,
+      "rule_id": 15
+    },
+    {
+      "action": "ReplaceCall { kind: Sendfile }",
+      "file": "src/unix/fs.c",
+      "line": 1030,
+      "rule_id": 11
+    },
+    {
+      "action": "ReplaceCall { kind: Getrandom }",
+      "file": "src/unix/internal.h",
+      "line": 415,
+      "rule_id": 13
+    },
+    {
+      "action": "ReplaceCall { kind: Getrandom }",
+      "file": "src/unix/linux.c",
+      "line": 438,
+      "rule_id": 13
+    },
+    {
+      "action": "ReplaceCall { kind: Pipe2 }",
+      "file": "src/unix/pipe.c",
+      "line": 530,
+      "rule_id": 16
+    },
+    {
+      "action": "ReplaceCall { kind: Getrandom }",
+      "file": "src/unix/random-getrandom.c",
+      "line": 54,
+      "rule_id": 13
+    },
+    {
+      "action": "ReplaceCall { kind: Getrandom }",
+      "file": "src/unix/random-sysctl-linux.c",
+      "line": 65,
+      "rule_id": 13
+    },
+    {
+      "action": "ReplaceCall { kind: SchedSetAffinity }",
+      "file": "src/unix/thread.c",
+      "line": 218,
+      "rule_id": 14
+    },
+    {
+      "action": "ReplaceCall { kind: PthreadSetnameNp }",
+      "file": "src/unix/thread.c",
+      "line": 917,
+      "rule_id": 34
+    },
+    {
+      "action": "ReplaceCall { kind: Sendfile }",
+      "file": "src/win/fs.c",
+      "line": 2496,
+      "rule_id": 11
+    },
+    {
+      "action": "ReplaceCall { kind: Sendfile }",
+      "file": "test/test-fs.c",
+      "line": 1357,
+      "rule_id": 11
+    },
+    {
+      "action": "ReplaceCall { kind: Sendfile }",
+      "file": "test/test-io-64-safe.c",
+      "line": 107,
+      "rule_id": 11
+    },
+    {
+      "action": "ReplaceCall { kind: Sendfile }",
+      "file": "test/test-threadpool-cancel.c",
+      "line": 402,
+      "rule_id": 11
+    },
+    {
+      "action": "AddLinkFlag(\"-lsocket\")",
+      "file": "<linker>",
+      "line": 0,
+      "rule_id": 1
+    }
+  ],
+  "rejected": [
+    {
+      "file": "src/unix/core.c",
+      "reason": "no accept4() call sites found",
+      "rule_id": 15
+    },
+    {
+      "file": "src/unix/core.c",
+      "reason": "patched text failed structural validation: unbalanced delimiter before line 2161",
+      "rule_id": 17
+    },
+    {
+      "file": "src/unix/core.c",
+      "reason": "patched text failed structural validation: unbalanced delimiter before line 2161",
+      "rule_id": 18
+    },
+    {
+      "file": "src/unix/core.c",
+      "reason": "patched text failed structural validation: unbalanced delimiter before line 2161",
+      "rule_id": 22
+    },
+    {
+      "file": "src/unix/linux.c",
+      "reason": "no getrandom() call sites found",
+      "rule_id": 13
+    },
+    {
+      "file": "src/unix/random-getrandom.c",
+      "reason": "no getrandom() call sites found",
+      "rule_id": 13
+    },
+    {
+      "file": "src/unix/thread.c",
+      "reason": "sched_setaffinity replacement needs statement context",
+      "rule_id": 14
+    },
+    {
+      "file": "src/unix/thread.c",
+      "reason": "already the two-argument QNX form",
+      "rule_id": 34
+    },
+    {
+      "file": "test/test-threadpool-cancel.c",
+      "reason": "no sendfile() call sites found",
+      "rule_id": 11
+    },
+    {
+      "file": "include/uv.h",
+      "reason": "no token on line 660",
+      "rule_id": 22
+    },
+    {
+      "file": "include/uv.h",
+      "reason": "no sendfile() call sites found",
+      "rule_id": 11
+    },
+    {
+      "file": "src/rtos/freertos-udp.c",
+      "reason": "no token on line 634",
+      "rule_id": 22
+    },
+    {
+      "file": "src/unix/darwin.c",
+      "reason": "no token on line 160",
+      "rule_id": 32
+    },
+    {
+      "file": "src/unix/udp.c",
+      "reason": "no token on line 385",
+      "rule_id": 22
+    },
+    {
+      "file": "src/win/tcp.c",
+      "reason": "no token on line 378",
+      "rule_id": 22
+    },
+    {
+      "file": "src/win/udp.c",
+      "reason": "no token on line 199",
+      "rule_id": 22
+    },
+    {
+      "file": "test/test-udp-reuseport.c",
+      "reason": "no token on line 173",
+      "rule_id": 22
+    },
+    {
+      "file": "src/rtos/freertos-stubs.c",
+      "reason": "no sendfile() call sites found",
+      "rule_id": 11
+    },
+    {
+      "file": "src/unix/internal.h",
+      "reason": "no getrandom() call sites found",
+      "rule_id": 13
+    },
+    {
+      "file": "src/unix/random-sysctl-linux.c",
+      "reason": "no getrandom() call sites found",
+      "rule_id": 13
+    },
+    {
+      "file": "src/win/fs.c",
+      "reason": "no sendfile() call sites found",
+      "rule_id": 11
+    },
+    {
+      "file": "test/test-fs.c",
+      "reason": "no sendfile() call sites found",
+      "rule_id": 11
+    },
+    {
+      "file": "test/test-io-64-safe.c",
+      "reason": "no sendfile() call sites found",
+      "rule_id": 11
+    }
+  ],
+  "rule_histogram": {
+    "1": 1,
+    "10": 1,
+    "11": 7,
+    "13": 4,
+    "14": 1,
+    "15": 1,
+    "16": 1,
+    "17": 2,
+    "18": 2,
+    "22": 7,
+    "24": 4,
+    "27": 1,
+    "30": 1,
+    "32": 2,
+    "34": 1,
+    "5": 1
+  },
+  "socket_symbols": [
+    "accept",
+    "accept4",
+    "bind",
+    "connect",
+    "getaddrinfo",
+    "listen",
+    "recv",
+    "recvfrom",
+    "send",
+    "sendto",
+    "shutdown",
+    "socket"
+  ],
+  "strategy": "Patch",
+  "suppressed_by_guard": [
+    {
+      "file": "src/random.c",
+      "line": 46,
+      "message": "‘getrandom’ was not declared in this scope"
+    },
+    {
+      "file": "src/unix/async.c",
+      "line": 37,
+      "message": "sys/eventfd.h: No such file or directory"
+    },
+    {
+      "file": "src/unix/core.c",
+      "line": 2153,
+      "message": "‘SO_REUSEPORT’ was not declared in this scope"
+    },
+    {
+      "file": "src/unix/core.c",
+      "line": 2154,
+      "message": "‘SO_REUSEPORT’ was not declared in this scope"
+    },
+    {
+      "file": "src/unix/core.c",
+      "line": 2156,
+      "message": "‘SO_REUSEPORT’ was not declared in this scope"
+    },
+    {
+      "file": "src/unix/core.c",
+      "line": 2159,
+      "message": "‘SO_REUSEPORT’ was not declared in this scope"
+    },
+    {
+      "file": "src/unix/core.c",
+      "line": 2160,
+      "message": "‘SO_REUSEPORT’ was not declared in this scope"
+    },
+    {
+      "file": "src/unix/core.c",
+      "line": 2163,
+      "message": "‘SO_REUSEPORT’ was not declared in this scope"
+    },
+    {
+      "file": "src/unix/core.c",
+      "line": 2165,
+      "message": "‘SO_REUSEPORT’ was not declared in this scope"
+    },
+    {
+      "file": "src/unix/core.c",
+      "line": 2167,
+      "message": "‘SO_REUSEPORT’ was not declared in this scope"
+    },
+    {
+      "file": "src/unix/core.c",
+      "line": 2169,
+      "message": "‘SO_REUSEPORT’ was not declared in this scope"
+    },
+    {
+      "file": "src/unix/fs.c",
+      "line": 1054,
+      "message": "‘sendfile’ was not declared in this scope"
+    },
+    {
+      "file": "src/unix/fs.c",
+      "line": 1056,
+      "message": "‘sendfile’ was not declared in this scope"
+    },
+    {
+      "file": "src/unix/fs.c",
+      "line": 1076,
+      "message": "‘sendfile’ was not declared in this scope"
+    },
+    {
+      "file": "src/unix/internal.h",
+      "line": 550,
+      "message": "‘getrandom’ was not declared in this scope"
+    },
+    {
+      "file": "src/unix/udp.c",
+      "line": 36,
+      "message": "linux/errqueue.h: No such file or directory"
+    },
+    {
+      "file": "test/test-udp-reuseport.c",
+      "line": 60,
+      "message": "‘SO_REUSEPORT’ was not declared in this scope"
+    }
+  ],
+  "unresolved": []
+}

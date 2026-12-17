@@ -1,0 +1,214 @@
+{
+  "applied": [
+    {
+      "description": "rule 1: added -lsocket in target_link_libraries",
+      "file": "CMakeLists.txt",
+      "rule_id": 1
+    },
+    {
+      "description": "rule 24: added #elif defined(__QNX__) branch",
+      "file": "absl/base/internal/sysinfo.cc",
+      "rule_id": 24
+    },
+    {
+      "description": "rule 33: added #ifndef guard defining CLOCK_MONOTONIC_RAW as CLOCK_MONOTONIC",
+      "file": "absl/base/internal/sysinfo.cc",
+      "rule_id": 33
+    },
+    {
+      "description": "rule 26: replaced <elf.h> with <sys/elf.h>",
+      "file": "absl/debugging/internal/elf_mem_image.h",
+      "rule_id": 26
+    },
+    {
+      "description": "rule 14: replaced call via sched_setaffinity pattern",
+      "file": "absl/random/internal/nanobenchmark.cc",
+      "rule_id": 14
+    },
+    {
+      "description": "rule 31: guarded getauxval() call sites with #ifdef __linux__",
+      "file": "absl/debugging/internal/vdso_support.cc",
+      "rule_id": 31
+    }
+  ],
+  "detection": {
+    "alternatives": [],
+    "confidence": 100,
+    "entry_point": "CMakeLists.txt",
+    "header_only": false,
+    "main_header": null,
+    "nested_count": 23,
+    "system": "Cmake"
+  },
+  "diagnostics_harvested": 20,
+  "diff_bytes": 2539,
+  "library_path": "C:\\Users\\Bhuwan\\AppData\\Local\\Temp\\forge16-check\\abseil",
+  "modified_files": [
+    "C:\\Users\\Bhuwan\\AppData\\Local\\Temp\\forge16-trials\\abseil-work\\CMakeLists.txt",
+    "C:\\Users\\Bhuwan\\AppData\\Local\\Temp\\forge16-trials\\abseil-work\\absl/base/internal/sysinfo.cc",
+    "C:\\Users\\Bhuwan\\AppData\\Local\\Temp\\forge16-trials\\abseil-work\\absl/debugging/internal/elf_mem_image.h",
+    "C:\\Users\\Bhuwan\\AppData\\Local\\Temp\\forge16-trials\\abseil-work\\absl/random/internal/nanobenchmark.cc",
+    "C:\\Users\\Bhuwan\\AppData\\Local\\Temp\\forge16-trials\\abseil-work\\absl/debugging/internal/vdso_support.cc"
+  ],
+  "plan_items": [
+    {
+      "action": "AddElifQnxBranch",
+      "file": "absl/base/internal/sysinfo.cc",
+      "line": 244,
+      "rule_id": 24
+    },
+    {
+      "action": "InsertDefineGuard { name: \"CLOCK_MONOTONIC_RAW\", value: \"CLOCK_MONOTONIC\" }",
+      "file": "absl/base/internal/sysinfo.cc",
+      "line": 244,
+      "rule_id": 33
+    },
+    {
+      "action": "ReplaceInclude { from: \"elf.h\", to: \"sys/elf.h\" }",
+      "file": "absl/debugging/internal/elf_mem_image.h",
+      "line": 48,
+      "rule_id": 26
+    },
+    {
+      "action": "AddElifQnxBranch",
+      "file": "absl/random/internal/nanobenchmark.cc",
+      "line": 715,
+      "rule_id": 24
+    },
+    {
+      "action": "AddElifQnxBranch",
+      "file": "absl/random/internal/seed_material.cc",
+      "line": 210,
+      "rule_id": 24
+    },
+    {
+      "action": "GuardCallSites { function: \"getauxval\", guard: \"__linux__\", else_zero: true }",
+      "file": "absl/debugging/internal/vdso_support.cc",
+      "line": 103,
+      "rule_id": 31
+    },
+    {
+      "action": "ReplaceCall { kind: SchedSetAffinity }",
+      "file": "absl/random/internal/nanobenchmark.cc",
+      "line": 715,
+      "rule_id": 14
+    },
+    {
+      "action": "ReplaceCall { kind: Getrandom }",
+      "file": "absl/random/internal/seed_material.cc",
+      "line": 210,
+      "rule_id": 13
+    },
+    {
+      "action": "AddLinkFlag(\"-lsocket\")",
+      "file": "<linker>",
+      "line": 0,
+      "rule_id": 1
+    },
+    {
+      "action": "RemoveLinkFlag(\"-lrt\")",
+      "file": "absl/base/CMakeLists.txt",
+      "line": 320,
+      "rule_id": 3
+    }
+  ],
+  "rejected": [
+    {
+      "file": "CMakeLists.txt",
+      "reason": "no target_link_libraries() call found",
+      "rule_id": 3
+    },
+    {
+      "file": "absl/random/internal/nanobenchmark.cc",
+      "reason": "no __linux__ conditional block without a __QNX__ branch found",
+      "rule_id": 24
+    },
+    {
+      "file": "absl/random/internal/seed_material.cc",
+      "reason": "no __linux__ conditional block without a __QNX__ branch found",
+      "rule_id": 24
+    },
+    {
+      "file": "absl/random/internal/seed_material.cc",
+      "reason": "patched text failed structural validation: unbalanced delimiter before line 54",
+      "rule_id": 13
+    }
+  ],
+  "rule_histogram": {
+    "1": 1,
+    "13": 1,
+    "14": 1,
+    "24": 3,
+    "26": 1,
+    "3": 1,
+    "31": 1,
+    "33": 1
+  },
+  "socket_symbols": [
+    "bind"
+  ],
+  "strategy": "Patch",
+  "suppressed_by_guard": [
+    {
+      "file": "absl/base/internal/cpu_detect_internal.cc",
+      "line": 154,
+      "message": "‘getauxval’ was not declared in this scope"
+    },
+    {
+      "file": "absl/base/internal/cpu_detect_internal.cc",
+      "line": 155,
+      "message": "‘getauxval’ was not declared in this scope"
+    },
+    {
+      "file": "absl/base/internal/cpu_detect_test.cc",
+      "line": 292,
+      "message": "‘getauxval’ was not declared in this scope"
+    },
+    {
+      "file": "absl/base/internal/cpu_detect_test.cc",
+      "line": 303,
+      "message": "‘getauxval’ was not declared in this scope"
+    },
+    {
+      "file": "absl/base/internal/direct_mmap.h",
+      "line": 36,
+      "message": "linux/unistd.h: No such file or directory"
+    },
+    {
+      "file": "absl/base/internal/low_level_alloc.cc",
+      "line": 49,
+      "message": "sys/prctl.h: No such file or directory"
+    },
+    {
+      "file": "absl/debugging/failure_signal_handler.cc",
+      "line": 54,
+      "message": "sys/prctl.h: No such file or directory"
+    },
+    {
+      "file": "absl/debugging/internal/symbolize.h",
+      "line": 36,
+      "message": "elf.h: No such file or directory"
+    },
+    {
+      "file": "absl/profiling/internal/profile_builder.cc",
+      "line": 35,
+      "message": "elf.h: No such file or directory"
+    },
+    {
+      "file": "absl/synchronization/internal/futex.h",
+      "line": 35,
+      "message": "linux/futex.h: No such file or directory"
+    },
+    {
+      "file": "absl/time/internal/cctz/src/time_zone_format_test.cc",
+      "line": 25,
+      "message": "features.h: No such file or directory"
+    },
+    {
+      "file": "absl/time/internal/cctz/src/time_zone_lookup_test.cc",
+      "line": 32,
+      "message": "features.h: No such file or directory"
+    }
+  ],
+  "unresolved": []
+}

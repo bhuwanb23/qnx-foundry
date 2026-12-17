@@ -478,6 +478,50 @@ fn split_args(src: &str, toks: &[Tok], open_idx: usize, close_idx: usize) -> Vec
 }
 
 /// Call sites of `name`: (fn token, open paren, close paren).
+/// True when the `name(` occurrence at token `idx` is a declaration
+/// or definition header (`static int ev_poll(...)`,
+/// `unsigned long long uv_hrtime(...)`, `char *strdup(...)`), not a
+/// call site: the token before the name (skipping `*`) is a type
+/// keyword. Guarding a declaration in `#ifdef __linux__` would
+/// delete the QNX prototype while calls remain (§16.1 finding).
+fn is_declaration_site(toks: &[Tok], idx: usize) -> bool {
+    fn is_type_word(w: &str) -> bool {
+        matches!(
+            w,
+            "void"
+                | "char"
+                | "short"
+                | "int"
+                | "long"
+                | "unsigned"
+                | "signed"
+                | "float"
+                | "double"
+                | "static"
+                | "extern"
+                | "typedef"
+                | "struct"
+                | "union"
+                | "enum"
+                | "const"
+                | "volatile"
+                | "bool"
+                | "_Bool"
+                | "size_t"
+                | "ssize_t"
+        )
+    }
+    let mut j = idx;
+    while j > 0 {
+        match &toks[j - 1].kind {
+            TokKind::Punct('*') => j -= 1,
+            TokKind::Ident(w) if is_type_word(w) => return true,
+            _ => break,
+        }
+    }
+    false
+}
+
 fn call_sites(toks: &[Tok], name: &str) -> Vec<(usize, usize, usize)> {
     let mut sites = Vec::new();
     for (idx, tok) in toks.iter().enumerate() {
@@ -977,9 +1021,12 @@ fn replace_call_edits(
                 return Err("sched_setaffinity replacement needs statement context".into());
             }
             let orig_stmt = &src[stmt_start..stmt_end];
+            // sched_setaffinity(pid, size, mask): the RUNMASK
+            // value is the cpu_set mask — args[2], not the size
+            // argument args[1] (§16.1 Abseil finding).
             let qnx_stmt = format!(
                 "ThreadCtl(_NTO_TCTL_RUNMASK, (void *)({}), 0)",
-                args[1]
+                args[2]
             );
             let qnx_full = replace_span_text(orig_stmt, src, call_start - stmt_start, call_end - stmt_start, &qnx_stmt);
             Ok(vec![Edit {
@@ -1169,6 +1216,9 @@ fn item_edits(
             }
             let mut edits = Vec::new();
             for (fn_idx, _open_idx, close_idx) in sites {
+                if is_declaration_site(toks, fn_idx) {
+                    continue;
+                }
                 let (s, e) = statement_span(toks, fn_idx);
                 let else_text = if *else_zero {
                     let stmt_text = &src[toks[s].start..toks[e - 1].end];
@@ -1322,6 +1372,12 @@ fn add_elif_branch_edits(src: &str, toks: &[Tok]) -> Result<Vec<Edit>, String> {
         is_linux: bool,
         has_qnx: bool,
         insert_at: Option<usize>,
+        /// The branch currently being scanned is a linux branch
+        /// (`#ifdef __linux__` body or `#elif ...__linux__...`).
+        /// The QNX `#elif` must be inserted when this branch ENDS,
+        /// not at the first `#elif` seen (§16.1 Abseil finding:
+        /// `#elif defined(__linux__)` branches were split).
+        in_linux_branch: bool,
     }
     let mut stack: Vec<Frame> = Vec::new();
     let mut fallback: Option<usize> = None;
@@ -1332,19 +1388,30 @@ fn add_elif_branch_edits(src: &str, toks: &[Tok]) -> Result<Vec<Edit>, String> {
         let (directive, rest) = parse_preproc(text);
         match directive.as_str() {
             "if" | "ifdef" | "ifndef" => {
+                let linux_cond = rest.contains("__linux__") || text.contains("__linux__");
                 stack.push(Frame {
-                    is_linux: rest.contains("__linux__") || text.contains("__linux__"),
+                    is_linux: linux_cond,
                     has_qnx: rest.contains("__QNX__"),
                     insert_at: None,
+                    in_linux_branch: linux_cond && directive != "ifndef",
                 });
             }
             "elif" | "else" => {
                 if let Some(frame) = stack.last_mut() {
                     if rest.contains("__QNX__") {
                         frame.has_qnx = true;
-                    } else if frame.is_linux && frame.insert_at.is_none() {
+                    }
+                    // Leaving a linux branch (the #elif/#else line
+                    // itself is not a linux branch): record the
+                    // insertion point exactly once.
+                    if frame.in_linux_branch
+                        && !rest.contains("__linux__")
+                        && frame.insert_at.is_none()
+                    {
                         frame.insert_at = Some(line_start(src, tok.start));
                     }
+                    frame.in_linux_branch =
+                        rest.contains("__linux__") && !rest.contains("__QNX__");
                 }
             }
             "endif" => {
@@ -1828,15 +1895,24 @@ fn edit_cmake_link_libs(text: &str, flag: &str, add: bool) -> Result<String, Str
     }
     let mut out = text.to_string();
     let mut found = false;
+    // Dedupe across every target_link_libraries() call in the file
+    // (§16.1 Mosquitto finding: three identical -lsocket copies).
+    // If the flag is already linked by any target, or has just been
+    // added by this run, do not add it again.
+    let already_anywhere = spans
+        .iter()
+        .any(|(s, e)| text[*s..*e].split_whitespace().any(|t| t == flag));
+    let mut added = false;
     for (start, end) in spans.iter().rev() {
         let inner = &text[*start..*end];
         if add {
-            if inner.split_whitespace().any(|t| t == flag) {
+            if already_anywhere || added || inner.split_whitespace().any(|t| t == flag) {
                 found = true;
                 continue;
             }
             let insertion = format!(" {flag}");
             out.replace_range(*start..*end, &format!("{inner}{insertion}"));
+            added = true;
             found = true;
         } else if inner.split_whitespace().any(|t| t == flag) {
             let kept: Vec<&str> = inner
@@ -2218,6 +2294,103 @@ mod tests {
         );
         assert_eq!(report.applied.len(), 1, "{report:?}");
         assert!(read(tmp2.path(), "Makefile").contains("-lsocket"));
+    }
+
+    #[test]
+    fn sched_setaffinity_uses_mask_argument_not_size() {
+        // §16.1 Abseil finding: args[2] is the cpu_set mask;
+        // args[1] is the size and produced a nonsense RUNMASK.
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            tmp.path(),
+            "src/a.c",
+            "void f(void)\n{\n    sched_setaffinity(0, sizeof(set), &set);\n}\n",
+        );
+        let report = apply(
+            tmp.path(),
+            vec![item(
+                14,
+                "src/a.c",
+                1,
+                FixAction::ReplaceCall {
+                    kind: CallReplacement::SchedSetAffinity,
+                },
+            )],
+            FixStrategy::Patch,
+        );
+        assert_eq!(report.applied.len(), 1, "{report:?}");
+        let text = read(tmp.path(), "src/a.c");
+        assert!(
+            text.contains("ThreadCtl(_NTO_TCTL_RUNMASK, (void *)(&set), 0)"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn guard_call_sites_skips_declarations() {
+        // §16.1 finding: wrapping the prototype in #ifdef __linux__
+        // deletes the declaration while call sites remain.
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            tmp.path(),
+            "src/a.c",
+            "static int ev_poll(int fd);\nint main(void) { return ev_poll(3); }\n",
+        );
+        let report = apply(
+            tmp.path(),
+            vec![item(
+                5,
+                "src/a.c",
+                1,
+                FixAction::GuardCallSites {
+                    function: "ev_poll".into(),
+                    guard: "__linux__".into(),
+                    else_zero: false,
+                },
+            )],
+            FixStrategy::Patch,
+        );
+        assert_eq!(report.applied.len(), 1, "{report:?}");
+        let text = read(tmp.path(), "src/a.c");
+        assert!(text.starts_with("static int ev_poll"), "{text}");
+        assert!(text.contains("#ifdef __linux__"), "{text}");
+    }
+
+    #[test]
+    fn elif_branch_inserted_after_last_linux_branch() {
+        // §16.1 Abseil finding: with an `#elif defined(__linux__)`
+        // branch present, the QNX branch goes after it, not
+        // between the two linux branches.
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            tmp.path(),
+            "src/a.c",
+            "#ifdef __linux__\nint a;\n#elif defined(__linux__)\nint b;\n#else\nint c;\n#endif\n",
+        );
+        let report = apply(
+            tmp.path(),
+            vec![item(24, "src/a.c", 1, FixAction::AddElifQnxBranch)],
+            FixStrategy::Patch,
+        );
+        assert_eq!(report.applied.len(), 1, "{report:?}");
+        let text = read(tmp.path(), "src/a.c");
+        let b_pos = text.find("int b;").expect("b branch kept");
+        let qnx_pos = text
+            .find("#elif defined(__QNX__)")
+            .expect("qnx branch inserted");
+        let c_pos = text.find("int c;").expect("else branch kept");
+        assert!(b_pos < qnx_pos && qnx_pos < c_pos, "{text}");
+    }
+
+    #[test]
+    fn cmake_add_link_flag_dedupes_across_targets() {
+        // §16.1 Mosquitto finding: one copy per file, not per
+        // target_link_libraries() call, and idempotent on re-run.
+        let text = "add_library(a a.c)\ntarget_link_libraries(a m)\nadd_library(b b.c)\ntarget_link_libraries(b m)\n";
+        let out = edit_cmake_link_libs(text, "-lsocket", true).unwrap();
+        assert_eq!(out.matches("-lsocket").count(), 1, "{out}");
+        let out2 = edit_cmake_link_libs(&out, "-lsocket", true).unwrap();
+        assert_eq!(out2.matches("-lsocket").count(), 1, "{out2}");
     }
 
     #[test]
