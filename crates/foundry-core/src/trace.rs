@@ -434,6 +434,23 @@ pub fn parse_traceprinter_output(text: &str) -> ParsedTrace {
     parser.finish()
 }
 
+/// `.kev` size above which summary/check emit the spec 9.9 advisory.
+pub const LARGE_KEV_ADVISORY_BYTES: u64 = 50 * 1024 * 1024;
+
+/// Spec 9.9 file-size advisory: `Some(message)` when `bytes` exceeds
+/// 50MB, `None` otherwise. Pure; the caller decides when to print it.
+pub fn large_file_advisory(bytes: u64) -> Option<String> {
+    if bytes > LARGE_KEV_ADVISORY_BYTES {
+        Some(format!(
+            "Large trace file detected ({:.1} MB). Analysis may take 30+ seconds. \
+             For faster checks, use shorter capture durations (--duration 10).",
+            bytes as f64 / 1_048_576.0
+        ))
+    } else {
+        None
+    }
+}
+
 /// Runs `traceprinter -l <kev>` through the Runner seam, streaming
 /// stdout lines into the parser. Header-validates the `.kev` first.
 pub async fn load_parsed_trace(
@@ -441,17 +458,41 @@ pub async fn load_parsed_trace(
     traceprinter: &Path,
     kev: &Path,
 ) -> Result<ParsedTrace> {
+    load_parsed_trace_with_progress(runner, traceprinter, kev, None).await
+}
+
+/// Like [`load_parsed_trace`], but invokes `on_stdout_bytes` with the
+/// cumulative traceprinter stdout byte count as lines stream in (spec
+/// 9.9 throughput proxy: stdout bytes vs the known `.kev` size). The
+/// count is approximate — each line contributes `len + 1` for its
+/// newline, and `\r` line endings are not reconstructed.
+pub async fn load_parsed_trace_with_progress(
+    runner: &Arc<dyn Runner>,
+    traceprinter: &Path,
+    kev: &Path,
+    on_stdout_bytes: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+) -> Result<ParsedTrace> {
     validate_kev_header(kev)?;
     let spec = CommandSpec::new(traceprinter).arg("-l").arg_path(kev);
     let parser = Arc::new(Mutex::new(TraceLineParser::new()));
     let stderr_lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let stdout_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let parser_sink = Arc::clone(&parser);
     let stderr_sink = Arc::clone(&stderr_lines);
+    let bytes_sink = Arc::clone(&stdout_bytes);
     let mut sink = move |is_stderr: bool, line: &str| {
         if is_stderr {
             stderr_sink.lock().unwrap().push(line.to_string());
         } else {
             parser_sink.lock().unwrap().feed_line(line);
+            let total = bytes_sink.fetch_add(
+                line.len() as u64 + 1,
+                std::sync::atomic::Ordering::Relaxed,
+            ) + line.len() as u64
+                + 1;
+            if let Some(callback) = &on_stdout_bytes {
+                callback(total);
+            }
         }
     };
     let out = runner.run_streaming_tagged(&spec, &mut sink).await?;
@@ -468,6 +509,62 @@ pub async fn load_parsed_trace(
     let taken = std::mem::take(&mut *guard);
     drop(guard);
     Ok(taken.finish())
+}
+
+/// Session-scoped verdict cache written by `trace check` on
+/// completion and read by the Phase 10 dashboard Build Results
+/// panel (spec 9.8). A single JSON file (`trace-verdict.json`) in
+/// the foundry state dir, overwritten on every successful check.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TraceVerdictCache {
+    pub kev_file: String,
+    pub verdict: TraceVerdict,
+    pub checked_at_utc: String,
+    pub duration_s: f64,
+    pub total_events: u64,
+    pub warning_count: usize,
+    pub anomaly_count: usize,
+}
+
+impl TraceVerdictCache {
+    /// Builds the cache entry for a completed check report.
+    pub fn from_report(report: &TraceCheckReport, checked_at_utc: String) -> Self {
+        Self {
+            kev_file: report.file.clone(),
+            verdict: report.verdict,
+            checked_at_utc,
+            duration_s: report.duration_s,
+            total_events: report.total_events,
+            warning_count: report
+                .findings
+                .iter()
+                .filter(|f| f.severity == Severity::Warning)
+                .count(),
+            anomaly_count: report
+                .findings
+                .iter()
+                .filter(|f| f.severity == Severity::Anomaly)
+                .count(),
+        }
+    }
+}
+
+/// Default verdict-cache path: `trace-verdict.json` in the foundry
+/// state dir (beside `instances/`).
+pub fn verdict_cache_path() -> PathBuf {
+    crate::qemu::foundry_state_dir().join("trace-verdict.json")
+}
+
+/// Writes (overwriting) the verdict cache for `report` into `dir`
+/// as `trace-verdict.json`, creating `dir` if needed. Returns the
+/// written path. The entry is timestamped with the current UTC time.
+pub fn store_verdict_cache(dir: &Path, report: &TraceCheckReport) -> Result<PathBuf> {
+    let cache = TraceVerdictCache::from_report(report, iso_now());
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join("trace-verdict.json");
+    let text = serde_json::to_string_pretty(&cache)?;
+    std::fs::write(&path, text)?;
+    Ok(path)
 }
 
 fn round1(value: f64) -> f64 {
@@ -1743,6 +1840,94 @@ not-a-timestamp 0 SCHED RUNNING\n\
         assert_eq!(parsed.events.len(), 2);
         assert_eq!(parsed.events[1].event_class, TraceEventClass::Ker);
         assert_eq!(parsed.events[1].payload_raw, "code=EPERM");
+    }
+
+    #[test]
+    fn large_file_advisory_threshold() {
+        assert!(large_file_advisory(0).is_none());
+        assert!(large_file_advisory(LARGE_KEV_ADVISORY_BYTES).is_none());
+        let message = large_file_advisory(LARGE_KEV_ADVISORY_BYTES + 1).unwrap();
+        assert!(message.contains("Large trace file detected (50.0 MB)"), "{message}");
+        assert!(message.contains("30+ seconds"), "{message}");
+        assert!(message.contains("--duration 10"), "{message}");
+        let bigger = large_file_advisory(120 * 1024 * 1024).unwrap();
+        assert!(bigger.contains("(120.0 MB)"), "{bigger}");
+    }
+
+    #[tokio::test]
+    async fn load_parsed_trace_with_progress_reports_stdout_bytes() {
+        struct FakeRunner;
+        #[async_trait::async_trait]
+        impl Runner for FakeRunner {
+            async fn run(&self, _spec: &CommandSpec) -> Result<ProcessOutput> {
+                Ok(out(
+                    0,
+                    "# start: 0\n# end: 1000\n0 0 SCHED RUNNING\n500 1 KER ERROR code=EPERM\n",
+                    "",
+                ))
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let kev = dir.path().join("a.kev");
+        std::fs::write(&kev, b"KEV!data").unwrap();
+        let totals: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
+        let totals_sink = Arc::clone(&totals);
+        let callback: Arc<dyn Fn(u64) + Send + Sync> =
+            Arc::new(move |total| totals_sink.lock().unwrap().push(total));
+        let runner: Arc<dyn Runner> = Arc::new(FakeRunner);
+        let parsed = load_parsed_trace_with_progress(
+            &runner,
+            Path::new("traceprinter"),
+            &kev,
+            Some(callback),
+        )
+        .await
+        .unwrap();
+        assert_eq!(parsed.events.len(), 2);
+        let seen = totals.lock().unwrap();
+        assert!(!seen.is_empty(), "progress callback was never invoked");
+        // Every line contributes len+1: 11 + 12 + 18 + 27 = 68 bytes.
+        assert_eq!(*seen.last().unwrap(), 68);
+        assert!(seen.windows(2).all(|w| w[0] <= w[1]), "totals must not decrease");
+    }
+
+    #[test]
+    fn store_verdict_cache_round_trip() {
+        let report = TraceCheckReport {
+            file: "trace-default-x.kev".to_string(),
+            duration_s: 10.0,
+            total_events: 1784,
+            checks_run: 6,
+            verdict: TraceVerdict::Anomaly,
+            findings: vec![CheckFinding {
+                check_id: "TC-001".to_string(),
+                severity: Severity::Anomaly,
+                title: "Kernel error events detected".to_string(),
+                detail: "1 kernel error event(s) found".to_string(),
+                threshold_value: Some(0.0),
+                observed_value: Some(1.0),
+                unit: Some("events".to_string()),
+                events: Vec::new(),
+            }],
+            passed_checks: Vec::new(),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = store_verdict_cache(dir.path(), &report).unwrap();
+        assert_eq!(path, dir.path().join("trace-verdict.json"));
+        let text = std::fs::read_to_string(&path).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["kev_file"], "trace-default-x.kev");
+        assert_eq!(value["verdict"], "ANOMALY");
+        assert_eq!(value["anomaly_count"], 1);
+        assert_eq!(value["warning_count"], 0);
+        assert_eq!(value["total_events"], 1784);
+        let checked_at = value["checked_at_utc"].as_str().unwrap();
+        assert!(
+            checked_at.contains('T') && checked_at.ends_with('Z'),
+            "{checked_at}"
+        );
+        // Default path lives in the foundry state dir.
+        assert!(verdict_cache_path().ends_with("trace-verdict.json"));
     }
 
     fn ev(ts: u64, cpu: u8, class: TraceEventClass, ty: TraceEventType) -> TraceEvent {

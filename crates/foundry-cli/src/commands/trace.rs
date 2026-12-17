@@ -1,4 +1,4 @@
-//! `foundry trace` subcommands (Phase 9, spec 9.0–9.7).
+//! `foundry trace` subcommands (Phase 9, spec 9.0–9.9).
 //!
 //! The CLI owns argument shape, progress display, rendering and exit
 //! codes; capture orchestration, parsing, summary statistics and the
@@ -14,14 +14,19 @@ use clap::{Args, CommandFactory, Subcommand};
 use foundry_core::config::Config;
 use foundry_core::guest;
 use foundry_core::proc::SystemRunner;
-use foundry_core::qemu::{InstanceStore, PreflightError, SystemBackend, VmBackend};
+use foundry_core::qemu::{foundry_state_dir, InstanceStore, PreflightError, SystemBackend, VmBackend};
 use foundry_core::ssh::SshExecutor;
 use foundry_core::trace::{
     build_summary, capture_explicit, capture_with_executor, default_event_classes,
-    load_parsed_trace, parse_event_class_name, parse_host_arg, resolve_traceprinter_env,
-    run_checks, traceprinter_not_found_message, CaptureOptions, CheckFinding, ParsedTrace,
+    large_file_advisory, load_parsed_trace_with_progress, parse_event_class_name,
+    parse_host_arg, resolve_traceprinter_env, run_checks, store_verdict_cache,
+    traceprinter_not_found_message,
+    CaptureOptions, CheckFinding, ParsedTrace,
     Severity, TimelineBucket, TraceCheckReport, TraceSummary, TraceVerdict,
 };
+
+use foundry_analyze::log_output::LogReport;
+use foundry_analyze::output::RenderOptions;
 
 use super::Context;
 
@@ -80,6 +85,9 @@ pub struct SummaryArgs {
     /// Top event types to list (default 10).
     #[arg(long, value_name = "N")]
     pub top_n: Option<usize>,
+    /// slog2 log file to include in a combined report (spec 9.8).
+    #[arg(long, value_name = "PATH")]
+    pub log_file: Option<PathBuf>,
     /// Path to the host `traceprinter` binary.
     #[arg(long, value_name = "PATH")]
     pub traceprinter_path: Option<PathBuf>,
@@ -222,30 +230,88 @@ fn sanitize_label(value: &str) -> String {
     }
 }
 
+/// Minimum .kev size for the traceprinter throughput progress bar
+/// (spec 9.9 proxy). Below this, parsing is sub-second and a bar is noise.
+const PROGRESS_MIN_BYTES: u64 = 10 * 1024 * 1024;
+
 /// Loads + parses a .kev via traceprinter, mapping failures to the
 /// caller's exit codes (summary: missing=2, other=1; check: all=3).
+/// Emits the spec 9.9 >50MB advisory on stderr (unless quiet) and,
+/// for large files on a TTY, a throughput progress bar driven by
+/// traceprinter stdout bytes vs the .kev size.
 async fn load_parsed(
     kev_file: &Path,
     flag: Option<&Path>,
     missing_code: i32,
     failure_code: i32,
+    quiet: bool,
 ) -> std::result::Result<ParsedTrace, i32> {
+    use std::io::IsTerminal;
+
     if !kev_file.is_file() {
         eprintln!("foundry: kev file not found: {}", kev_file.display());
         return Err(missing_code);
+    }
+    let size = std::fs::metadata(kev_file).map(|m| m.len()).unwrap_or(0);
+    if !quiet {
+        if let Some(advisory) = large_file_advisory(size) {
+            eprintln!("warning: {advisory}");
+        }
     }
     let Some(traceprinter) = resolve_traceprinter_env(flag) else {
         eprintln!("foundry: {}", traceprinter_not_found_message());
         return Err(failure_code);
     };
+    let bar = if size > PROGRESS_MIN_BYTES && std::io::stderr().is_terminal() {
+        let bar = indicatif::ProgressBar::new(size);
+        bar.set_style(
+            indicatif::ProgressStyle::default_bar()
+                .template("{msg} [{bar:24}] {elapsed_precise}")
+                .unwrap_or_else(|_| indicatif::ProgressStyle::default_bar()),
+        );
+        bar.set_message("Reading trace via traceprinter...");
+        Some(bar)
+    } else {
+        None
+    };
+    let callback = bar.as_ref().map(|bar| {
+        let bar = bar.clone();
+        let last = Arc::new(std::sync::Mutex::new(0u64));
+        Arc::new(move |total: u64| {
+            let mut last = last.lock().unwrap();
+            // Throttle redraws to ~64KB steps of stdout consumed.
+            if total.saturating_sub(*last) >= 65_536 {
+                *last = total;
+                let cap = bar.length().unwrap_or(total);
+                bar.set_position(total.min(cap));
+            }
+        }) as Arc<dyn Fn(u64) + Send + Sync>
+    });
     let runner: Arc<dyn foundry_core::proc::Runner> = Arc::new(SystemRunner);
-    match load_parsed_trace(&runner, &traceprinter, kev_file).await {
+    let result =
+        load_parsed_trace_with_progress(&runner, &traceprinter, kev_file, callback).await;
+    if let Some(bar) = &bar {
+        bar.finish_and_clear();
+    }
+    match result {
         Ok(parsed) => Ok(parsed),
         Err(err) => {
             eprintln!("foundry: {err:#}");
             Err(failure_code)
         }
     }
+}
+
+/// Pure countdown mapping for the capture progress ticker (spec 9.2
+/// DoD: updates at minimum every 500ms — we tick every 100ms — and
+/// reaches the full duration at subprocess exit). Returns
+/// `(position_secs, retrieving)` where `retrieving` flips the bar
+/// message to the SCP stage once the capture window has elapsed.
+fn countdown_tick(elapsed_secs: u64, duration_secs: u64) -> (u64, bool) {
+    (
+        elapsed_secs.min(duration_secs),
+        elapsed_secs >= duration_secs,
+    )
 }
 
 async fn run_capture(args: &CaptureArgs, ctx: &Context) -> Result<i32> {
@@ -371,8 +437,9 @@ async fn run_capture(args: &CaptureArgs, ctx: &Context) -> Result<i32> {
             loop {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 let elapsed = started.elapsed().as_secs();
-                bar.set_position(elapsed.min(duration));
-                if elapsed >= duration {
+                let (position, retrieving) = countdown_tick(elapsed, duration);
+                bar.set_position(position);
+                if retrieving {
                     bar.set_message("Retrieving .kev via SCP...");
                 }
             }
@@ -432,12 +499,76 @@ async fn run_capture(args: &CaptureArgs, ctx: &Context) -> Result<i32> {
     }
 }
 
+/// Loads the optional slog2 log for `summary --log-file` (spec 9.8),
+/// mapping failures to summary exit codes: missing file = 2 (usage),
+/// unparseable content = 1 (runtime). Runs before any traceprinter
+/// work so bad inputs fail fast.
+fn load_log_report(path: &Path) -> std::result::Result<LogReport, i32> {
+    if !path.is_file() {
+        eprintln!("foundry: log file not found: {}", path.display());
+        return Err(2);
+    }
+    // boot_epoch stays None: trace session timestamps are QNX
+    // monotonic nanoseconds, not unix epoch, so they cannot seed
+    // slog2 wall-clock conversion.
+    match foundry_analyze::analyze_logs(
+        path,
+        &foundry_analyze::loganalysis::AnalysisOptions::default(),
+        None,
+    ) {
+        Ok(report) => Ok(report),
+        Err(err) => {
+            eprintln!("foundry: {err}");
+            Err(1)
+        }
+    }
+}
+
+/// Appends the slog2 terminal section to a trace summary (spec 9.8
+/// combined report); returns the base text unchanged without a log.
+fn append_log_terminal(base: String, report: Option<&LogReport>, opts: &RenderOptions) -> String {
+    match report {
+        Some(report) => format!(
+            "{base}\n{}",
+            foundry_analyze::log_output::render_terminal(report, opts)
+        ),
+        None => base,
+    }
+}
+
+/// Markdown twin of [`append_log_terminal`].
+fn append_log_markdown(base: String, report: Option<&LogReport>, opts: &RenderOptions) -> String {
+    match report {
+        Some(report) => format!(
+            "{base}\n{}",
+            foundry_analyze::log_output::render_markdown(report, opts)
+        ),
+        None => base,
+    }
+}
+
+/// Embeds the slog2 analysis as `log_analysis` in summary JSON,
+/// reusing the analyze renderer's JSON document verbatim.
+fn insert_log_analysis(value: &mut serde_json::Value, report: &LogReport) {
+    let parsed: serde_json::Value =
+        serde_json::from_str(&foundry_analyze::log_output::render_json(report))
+            .unwrap_or(serde_json::Value::Null);
+    value["log_analysis"] = parsed;
+}
+
 async fn run_summary(args: &SummaryArgs, ctx: &Context) -> Result<i32> {
     let format = match resolve_format(args.format.as_deref(), ctx, true) {
         Ok(f) => f,
         Err(code) => return Ok(code),
     };
-    let parsed = match load_parsed(&args.kev_file, args.traceprinter_path.as_deref(), 2, 1).await {
+    let log_report = match &args.log_file {
+        Some(path) => match load_log_report(path) {
+            Ok(report) => Some(report),
+            Err(code) => return Ok(code),
+        },
+        None => None,
+    };
+    let parsed = match load_parsed(&args.kev_file, args.traceprinter_path.as_deref(), 2, 1, ctx.quiet).await {
         Ok(parsed) => parsed,
         Err(code) => return Ok(code),
     };
@@ -447,16 +578,40 @@ async fn run_summary(args: &SummaryArgs, ctx: &Context) -> Result<i32> {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| args.kev_file.display().to_string());
     let summary = build_summary(&parsed, &file_name, args.top_n.unwrap_or(10));
+    let render_opts = RenderOptions {
+        color: ctx.color && format == TraceFormat::Terminal,
+        fix_hints: false,
+    };
     match format {
-        TraceFormat::Json => println!("{}", serde_json::to_string_pretty(&summary_json(&summary))?),
+        TraceFormat::Json => {
+            let mut value = summary_json(&summary);
+            if let Some(report) = &log_report {
+                insert_log_analysis(&mut value, report);
+            }
+            println!("{}", serde_json::to_string_pretty(&value)?);
+        }
         TraceFormat::Markdown => {
             if !ctx.quiet {
-                println!("{}", render_summary_markdown(&summary));
+                println!(
+                    "{}",
+                    append_log_markdown(
+                        render_summary_markdown(&summary),
+                        log_report.as_ref(),
+                        &render_opts,
+                    )
+                );
             }
         }
         TraceFormat::Terminal => {
             if !ctx.quiet {
-                print!("{}", render_summary_terminal(&summary));
+                print!(
+                    "{}",
+                    append_log_terminal(
+                        render_summary_terminal(&summary),
+                        log_report.as_ref(),
+                        &render_opts,
+                    )
+                );
             }
         }
     }
@@ -472,7 +627,7 @@ async fn run_check(args: &CheckArgs, ctx: &Context) -> Result<i32> {
             Err(code) => return Ok(code),
         }
     };
-    let parsed = match load_parsed(&args.kev_file, args.traceprinter_path.as_deref(), 3, 3).await {
+    let parsed = match load_parsed(&args.kev_file, args.traceprinter_path.as_deref(), 3, 3, ctx.quiet).await {
         Ok(parsed) => parsed,
         Err(code) => return Ok(code),
     };
@@ -495,6 +650,13 @@ async fn run_check(args: &CheckArgs, ctx: &Context) -> Result<i32> {
             if !ctx.quiet {
                 print!("{}", render_check_terminal(&report));
             }
+        }
+    }
+    // Spec 9.8: persist the verdict for the Phase 10 dashboard.
+    // Best-effort: a failed write warns but never changes the exit code.
+    if let Err(err) = store_verdict_cache(&foundry_state_dir(), &report) {
+        if !ctx.quiet {
+            eprintln!("warning: could not write trace verdict cache: {err:#}");
         }
     }
     Ok(match report.verdict {
@@ -852,6 +1014,71 @@ mod tests {
         for expected in ["kev_file", "format", "ci", "traceprinter_path"] {
             assert!(names.contains(&expected), "check missing {expected}: {names:?}");
         }
+        let summary_cmd = trace.find_subcommand("summary").unwrap();
+        let names: Vec<&str> = summary_cmd
+            .get_arguments()
+            .map(|a| a.get_id().as_str())
+            .collect();
+        for expected in ["kev_file", "format", "top_n", "log_file", "traceprinter_path"] {
+            assert!(names.contains(&expected), "summary missing {expected}: {names:?}");
+        }
+    }
+
+    #[test]
+    fn countdown_tick_clamps_and_switches_at_duration() {
+        assert_eq!(countdown_tick(0, 10), (0, false));
+        assert_eq!(countdown_tick(5, 10), (5, false));
+        assert_eq!(countdown_tick(9, 10), (9, false));
+        assert_eq!(countdown_tick(10, 10), (10, true));
+        assert_eq!(
+            countdown_tick(25, 10),
+            (10, true),
+            "position clamps at the capture duration"
+        );
+    }
+
+    #[test]
+    fn summary_log_file_combined_rendering_and_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("slog2.txt");
+        std::fs::write(
+            &log_path,
+            "1700000000000 cameralib:42 I capture started\n\
+             1700000001000 cameralib:42 W frame dropped\n\
+             garbage line that is not slog2\n",
+        )
+        .unwrap();
+        let report = load_log_report(&log_path).unwrap();
+        let opts = RenderOptions {
+            color: false,
+            fix_hints: false,
+        };
+
+        let terminal = append_log_terminal("TRACE-BASE\n".to_string(), Some(&report), &opts);
+        assert!(terminal.starts_with("TRACE-BASE"), "{terminal}");
+        assert!(terminal.contains("Slog2 log analysis"), "{terminal}");
+        assert_eq!(
+            append_log_terminal("BASE\n".to_string(), None, &opts),
+            "BASE\n",
+            "no log must leave the base text untouched"
+        );
+
+        let markdown = append_log_markdown("# Trace\n".to_string(), Some(&report), &opts);
+        assert!(markdown.contains("Slog2 log analysis"), "{markdown}");
+
+        let mut value = serde_json::json!({"file": "x.kev"});
+        insert_log_analysis(&mut value, &report);
+        let log_analysis = value.get("log_analysis").expect("log_analysis inserted");
+        assert!(log_analysis.get("verdict").is_some(), "{log_analysis}");
+        assert!(log_analysis.get("summary").is_some(), "{log_analysis}");
+        assert_eq!(log_analysis["summary"]["entries"], 2);
+
+        // Missing log file -> usage code 2; unparseable -> runtime code 1.
+        // (.err() rather than .unwrap_err(): LogReport has no Debug.)
+        assert_eq!(load_log_report(&dir.path().join("nope.txt")).err().unwrap(), 2);
+        let garbage = dir.path().join("garbage.txt");
+        std::fs::write(&garbage, "nothing parseable here\n").unwrap();
+        assert_eq!(load_log_report(&garbage).err().unwrap(), 1);
     }
 
     #[test]
@@ -970,6 +1197,7 @@ mod tests {
             kev_file: PathBuf::from("definitely-not-there-xyz.kev"),
             format: None,
             top_n: None,
+            log_file: None,
             traceprinter_path: None,
         });
         assert_eq!(run(Some(&action), &ctx).await.unwrap(), 2);
@@ -979,6 +1207,7 @@ mod tests {
                 kev_file: PathBuf::from("x.kev"),
                 format: None,
                 top_n: None,
+                log_file: None,
                 traceprinter_path: None,
             }
         });

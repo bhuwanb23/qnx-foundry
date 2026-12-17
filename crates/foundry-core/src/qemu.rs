@@ -117,6 +117,18 @@ impl InstanceState {
     }
 }
 
+/// Foundry state directory: `<data>/qnx-foundry` under the OS data
+/// dir (Linux `~/.local/share`, macOS `~/Library/Application
+/// Support`, Windows `%APPDATA%`, spec 8.1). Instance state files
+/// live in `instances/` beneath it; other per-user foundry state
+/// (e.g. the trace verdict cache, spec 9.8) lives directly here.
+pub fn foundry_state_dir() -> PathBuf {
+    match dirs::data_dir() {
+        Some(base) => base.join("qnx-foundry"),
+        None => PathBuf::from(".local/share/qnx-foundry"),
+    }
+}
+
 /// Stores state files in one directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstanceStore {
@@ -129,14 +141,10 @@ impl InstanceStore {
         Self { dir: dir.into() }
     }
 
-    /// Default state directory: `<data>/qnx-foundry/instances` under the
-    /// OS data dir (Linux `~/.local/share`, macOS `~/Library/Application
-    /// Support`, Windows `%APPDATA%`, spec 8.1).
+    /// Default instance state directory: `<data>/qnx-foundry/instances`
+    /// under the OS data dir (see [`foundry_state_dir`], spec 8.1).
     pub fn default_dir() -> PathBuf {
-        match dirs::data_dir() {
-            Some(base) => base.join("qnx-foundry").join("instances"),
-            None => PathBuf::from(".local/share/qnx-foundry/instances"),
-        }
+        foundry_state_dir().join("instances")
     }
 
     /// Directory holding the state files.
