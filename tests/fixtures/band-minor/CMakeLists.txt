@@ -1,0 +1,5 @@
+cmake_minimum_required(VERSION 3.16)
+project(band-minor C)
+# MIGRATE-LIBC-004 (Warning): explicit -lc -> effort 2 (total 4 = MINOR)
+set(LEGACY_LIBS -lc)
+add_executable(band-minor main.c)

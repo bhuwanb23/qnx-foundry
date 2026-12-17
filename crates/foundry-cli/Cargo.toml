@@ -26,3 +26,5 @@ foundry-dashboard = { path = "../foundry-dashboard" }
 
 [dev-dependencies]
 tempfile.workspace = true
+assert_cmd.workspace = true
+predicates.workspace = true
