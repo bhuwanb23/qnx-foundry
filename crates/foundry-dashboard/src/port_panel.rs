@@ -230,16 +230,32 @@ pub fn scan(jobs_dir: &Path, focus: Option<&str>) -> PortPanelData {
 pub async fn spawn_port_watcher(
     jobs_dir: PathBuf,
     focus: Option<String>,
-    tx: mpsc::Sender<PortPanelData>,
+    tx: mpsc::Sender<crate::freshness::PollMsg<PortPanelData>>,
     mut trigger_rx: mpsc::Receiver<()>,
     mut shutdown_rx: watch::Receiver<bool>,
     _log: std::sync::Arc<ActivityLog>,
+    initial_delay: Duration,
 ) {
+    if !crate::freshness::sleep_unless_shutdown(initial_delay, &mut shutdown_rx).await {
+        return;
+    }
     loop {
         if *shutdown_rx.borrow() {
             break;
         }
-        if tx.send(scan(&jobs_dir, focus.as_deref())).await.is_err() {
+        if tx
+            .send(crate::freshness::PollMsg::Started(Instant::now()))
+            .await
+            .is_err()
+        {
+            break;
+        }
+        let data = scan(&jobs_dir, focus.as_deref());
+        if tx
+            .send(crate::freshness::PollMsg::Data(data))
+            .await
+            .is_err()
+        {
             break;
         }
         tokio::select! {

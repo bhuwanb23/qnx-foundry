@@ -59,6 +59,16 @@ impl PanelId {
         }
     }
 
+    /// Index into per-panel arrays (lifecycle trackers).
+    pub fn index(self) -> usize {
+        match self {
+            PanelId::Health => 0,
+            PanelId::Qemu => 1,
+            PanelId::Port => 2,
+            PanelId::Build => 3,
+        }
+    }
+
     /// Expected poll interval of this panel's data source
     /// (freshness thresholds are multiples of it, spec 10.3).
     pub fn expected_interval(self) -> Duration {
@@ -89,6 +99,53 @@ pub struct UiState {
     pub epoch: Instant,
 }
 
+/// Rolling frame-time statistics (spec 16.5.5): last 1000
+/// `terminal.draw()` wall times, sampled by the render loop when
+/// `--perf` is on and shown in the action bar.
+#[derive(Debug, Default)]
+pub struct FramePerf {
+    samples: std::collections::VecDeque<Duration>,
+}
+
+impl FramePerf {
+    /// Maximum retained samples (spec 16.5.5 rolling window).
+    pub const WINDOW: usize = 1000;
+
+    pub fn record(&mut self, frame_time: Duration) {
+        if self.samples.len() >= Self::WINDOW {
+            self.samples.pop_front();
+        }
+        self.samples.push_back(frame_time);
+    }
+
+    pub fn len(&self) -> usize {
+        self.samples.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.samples.is_empty()
+    }
+
+    /// `"frame 2.4ms avg 3.1ms"` (one decimal, milliseconds).
+    pub fn summary(&self) -> String {
+        match (self.samples.back(), self.avg()) {
+            (Some(last), Some(avg)) => {
+                format!("frame {:.1}ms avg {:.1}ms", last.as_secs_f64() * 1000.0, avg * 1000.0)
+            }
+            _ => "frame —".to_string(),
+        }
+    }
+
+    fn avg(&self) -> Option<f64> {
+        if self.samples.is_empty() {
+            None
+        } else {
+            let total: Duration = self.samples.iter().sum();
+            Some(total.as_secs_f64() / self.samples.len() as f64)
+        }
+    }
+}
+
 /// Single-writer dashboard state (spec 10.2). Mutated only by
 /// the render loop when channel messages arrive.
 #[derive(Debug)]
@@ -101,6 +158,11 @@ pub struct AppState {
     pub qemu_at: Option<Instant>,
     pub port_at: Option<Instant>,
     pub build_at: Option<Instant>,
+    /// Per-panel polling lifecycle (spec 16.3.4), indexed by
+    /// `PanelId::index`; drives the freshness dots.
+    pub lifecycles: [freshness::Lifecycle; 4],
+    /// Frame-time samples (spec 16.5.5; filled only with `--perf`).
+    pub perf: FramePerf,
     pub ui: UiState,
 }
 
@@ -115,6 +177,8 @@ impl AppState {
             qemu_at: None,
             port_at: None,
             build_at: None,
+            lifecycles: [freshness::Lifecycle::new(); 4],
+            perf: FramePerf::default(),
             ui: UiState {
                 focused: PanelId::Health,
                 qemu_selected: 0,
@@ -127,13 +191,28 @@ impl AppState {
         }
     }
 
+    /// Records that `panel`'s poller has started a poll (spec
+    /// 16.3.4 POLLING): the render loop forwards `PollMsg::Started`.
+    pub fn poll_started(&mut self, panel: PanelId, t: Instant) {
+        self.lifecycles[panel.index()].poll_started(t);
+    }
+
+    fn poll_completed(&mut self, panel: PanelId, t: Instant) {
+        self.lifecycles[panel.index()]
+            .poll_completed(t, panel.expected_interval());
+    }
+
     pub fn apply_health(&mut self, data: HealthPanelData) {
-        self.health_at = Some(Instant::now());
+        let now = Instant::now();
+        self.health_at = Some(now);
+        self.poll_completed(PanelId::Health, now);
         self.health = data;
     }
 
     pub fn apply_qemu(&mut self, mut data: QemuPanelData) {
-        self.qemu_at = Some(Instant::now());
+        let now = Instant::now();
+        self.qemu_at = Some(now);
+        self.poll_completed(PanelId::Qemu, now);
         // `--instance` focus: that instance sorts first (spec 10.0).
         if let Some(focus) = &self.ui.focus_instance {
             if let Some(pos) = data.instances.iter().position(|i| &i.name == focus) {
@@ -149,12 +228,16 @@ impl AppState {
     }
 
     pub fn apply_port(&mut self, data: PortPanelData) {
-        self.port_at = Some(Instant::now());
+        let now = Instant::now();
+        self.port_at = Some(now);
+        self.poll_completed(PanelId::Port, now);
         self.port = data;
     }
 
     pub fn apply_build(&mut self, data: BuildPanelData) {
-        self.build_at = Some(Instant::now());
+        let now = Instant::now();
+        self.build_at = Some(now);
+        self.poll_completed(PanelId::Build, now);
         self.build = data;
     }
 
@@ -168,12 +251,10 @@ impl AppState {
         }
     }
 
+    /// Display freshness from the panel's polling lifecycle
+    /// (spec 16.3.4) — never demoted by elapsed time alone.
     pub fn freshness(&self, panel: PanelId, now: Instant) -> Freshness {
-        freshness::compute(
-            self.last_received(panel),
-            panel.expected_interval(),
-            now,
-        )
+        self.lifecycles[panel.index()].freshness_at(panel.expected_interval(), now)
     }
 }
 
@@ -392,13 +473,17 @@ pub fn draw_action_bar(
         .or_else(|| opts.focus_instance.clone())
         .unwrap_or_else(|| "all".to_string());
     let clock = chrono::Local::now().format("%H:%M:%S");
-    let row3 = format!(
+    let mut row3 = format!(
         "foundry dashboard — QNX Foundry v{} — instance: {} — {}   Focused: {}",
         opts.app_version,
         instance_label,
         clock,
         state.ui.focused.title()
     );
+    if opts.perf {
+        // Frame-time overlay (spec 16.5.5, `--perf`).
+        row3.push_str(&format!(" — {}", state.perf.summary()));
+    }
     let lines = vec![
         Line::from("  [d] Doctor   [b] Boot QEMU   [p] Port repo   [s] Scaffold   [q] Quit"),
         Line::from(Span::styled(

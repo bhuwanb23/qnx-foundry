@@ -244,16 +244,32 @@ pub fn scan(builds_dir: &Path, verdict_path: &Path) -> BuildPanelData {
 pub async fn spawn_build_watcher(
     builds_dir: PathBuf,
     verdict_path: PathBuf,
-    tx: mpsc::Sender<BuildPanelData>,
+    tx: mpsc::Sender<crate::freshness::PollMsg<BuildPanelData>>,
     mut trigger_rx: mpsc::Receiver<()>,
     mut shutdown_rx: watch::Receiver<bool>,
     _log: std::sync::Arc<ActivityLog>,
+    initial_delay: Duration,
 ) {
+    if !crate::freshness::sleep_unless_shutdown(initial_delay, &mut shutdown_rx).await {
+        return;
+    }
     loop {
         if *shutdown_rx.borrow() {
             break;
         }
-        if tx.send(scan(&builds_dir, &verdict_path)).await.is_err() {
+        if tx
+            .send(crate::freshness::PollMsg::Started(Instant::now()))
+            .await
+            .is_err()
+        {
+            break;
+        }
+        let data = scan(&builds_dir, &verdict_path);
+        if tx
+            .send(crate::freshness::PollMsg::Data(data))
+            .await
+            .is_err()
+        {
             break;
         }
         tokio::select! {

@@ -696,6 +696,7 @@ mod tests {
             theme: crate::ThemeChoice::Dark,
             log_path: None,
             test_panic: false,
+            perf: false,
             foundry_exe: PathBuf::from("foundry"),
             state_dir: PathBuf::from("/tmp/qnx-foundry"),
             app_version: "0.1.0".into(),

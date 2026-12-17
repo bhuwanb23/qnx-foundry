@@ -285,11 +285,15 @@ async fn run_doctor_once(exe: &std::path::Path) -> HealthPanelData {
 pub async fn spawn_health_poller(
     exe: PathBuf,
     enabled: bool,
-    tx: mpsc::Sender<HealthPanelData>,
+    tx: mpsc::Sender<crate::freshness::PollMsg<HealthPanelData>>,
     mut trigger_rx: mpsc::Receiver<()>,
     mut shutdown_rx: watch::Receiver<bool>,
     log: std::sync::Arc<ActivityLog>,
+    initial_delay: Duration,
 ) {
+    if !crate::freshness::sleep_unless_shutdown(initial_delay, &mut shutdown_rx).await {
+        return;
+    }
     let mut first = true;
     loop {
         if *shutdown_rx.borrow() {
@@ -308,6 +312,15 @@ pub async fn spawn_health_poller(
         if !due {
             continue;
         }
+        if tx
+            .send(crate::freshness::PollMsg::Started(
+                std::time::Instant::now(),
+            ))
+            .await
+            .is_err()
+        {
+            break;
+        }
         let data = run_doctor_once(&exe).await;
         log.log(
             "poller_health",
@@ -319,7 +332,11 @@ pub async fn spawn_health_poller(
                 data.doctor_duration_ms
             ),
         );
-        if tx.send(data).await.is_err() {
+        if tx
+            .send(crate::freshness::PollMsg::Data(data))
+            .await
+            .is_err()
+        {
             break; // render loop gone
         }
     }

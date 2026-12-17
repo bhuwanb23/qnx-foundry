@@ -30,6 +30,7 @@ use ratatui::Terminal;
 use tokio::sync::{mpsc, watch};
 
 use actions::{KeyOutcome, SuspendedCmd};
+use freshness::PollMsg;
 use state::AppState;
 use theme::Theme;
 
@@ -61,6 +62,9 @@ pub struct DashboardOptions {
     pub theme: ThemeChoice,
     /// Optional activity log path (`--log`, JSON lines).
     pub log_path: Option<PathBuf>,
+    /// Show frame-time statistics in the action bar (`--perf`,
+    /// spec 16.5.5: rolling 1000-frame `terminal.draw()` timings).
+    pub perf: bool,
     /// Test-only: panic after startup to prove restore (DoD 10.11).
     pub test_panic: bool,
     /// Path of the running `foundry` binary, for subprocess actions.
@@ -237,6 +241,8 @@ pub async fn run_dashboard(opts: DashboardOptions) -> Result<i32> {
     let (build_trig_tx, build_trig_rx) = mpsc::channel::<()>(1);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
+    // Poller staggering (spec 16.5.5): index x interval/4 initial
+    // offsets so the four pollers fire spread out, not in a burst.
     tokio::spawn(health::spawn_health_poller(
         opts.foundry_exe.clone(),
         opts.doctor_enabled,
@@ -244,6 +250,7 @@ pub async fn run_dashboard(opts: DashboardOptions) -> Result<i32> {
         doctor_trig_rx,
         shutdown_rx.clone(),
         log.clone(),
+        freshness::stagger_offset(0, health::POLL_INTERVAL),
     ));
     tokio::spawn(qemu_panel::spawn_qemu_poller(
         opts.instances_dir(),
@@ -251,6 +258,7 @@ pub async fn run_dashboard(opts: DashboardOptions) -> Result<i32> {
         refresh_trig_rx,
         shutdown_rx.clone(),
         log.clone(),
+        freshness::stagger_offset(1, qemu_panel::POLL_INTERVAL),
     ));
     tokio::spawn(port_panel::spawn_port_watcher(
         opts.jobs_dir(),
@@ -259,6 +267,7 @@ pub async fn run_dashboard(opts: DashboardOptions) -> Result<i32> {
         port_trig_rx,
         shutdown_rx.clone(),
         log.clone(),
+        freshness::stagger_offset(2, port_panel::POLL_INTERVAL),
     ));
     tokio::spawn(build_panel::spawn_build_watcher(
         opts.builds_dir(),
@@ -267,6 +276,7 @@ pub async fn run_dashboard(opts: DashboardOptions) -> Result<i32> {
         build_trig_rx,
         shutdown_rx.clone(),
         log.clone(),
+        freshness::stagger_offset(3, build_panel::POLL_INTERVAL),
     ));
 
     #[cfg(unix)]
@@ -277,11 +287,32 @@ pub async fn run_dashboard(opts: DashboardOptions) -> Result<i32> {
     let mut background: Vec<std::process::Child> = Vec::new();
     let mut last_render = Instant::now() - refresh;
     let mut dirty = true;
+    let mut last_size: Option<(u16, u16)> = None;
     let mut code = 0i32;
 
     'outer: loop {
-        if dirty && state::render_due(dirty, false, last_render, Instant::now(), refresh) {
+        // Same-tick resize (spec 16.3.3): poll the backend size
+        // every pass; on change, clear and force a redraw in this
+        // same pass - no blank intermediate frame and no waiting
+        // out the refresh floor with a stale layout on screen.
+        let cur_size = term.size().ok().map(|s| (s.width, s.height));
+        if last_size.is_none() {
+            last_size = cur_size;
+        }
+        let resized = cur_size.is_some_and(|s| last_size.is_some_and(|p| p != s));
+        if resized {
+            last_size = cur_size;
+            let _ = term.clear();
+            dirty = true;
+        }
+        if dirty
+            && (resized || state::render_due(dirty, false, last_render, Instant::now(), refresh))
+        {
+            let frame_start = Instant::now();
             term.draw(|frame| state::draw(frame, &state, &theme, &opts))?;
+            if opts.perf {
+                state.perf.record(frame_start.elapsed());
+            }
             last_render = Instant::now();
             dirty = false;
         }
@@ -295,8 +326,9 @@ pub async fn run_dashboard(opts: DashboardOptions) -> Result<i32> {
             event = key_rx.recv() => {
                 let Some(event) = event else { code = 1; break; };
                 let Event::Key(key) = event else {
-                    // Resize etc.: just redraw (event carries new size;
-                    // ratatui queries terminal size per draw).
+                    // Resize etc.: the loop-top backend-size poll
+                    // detects the new geometry and redraws in the
+                    // same pass (spec 16.3.3); just mark dirty here.
                     dirty = true;
                     continue 'outer;
                 };
@@ -357,26 +389,50 @@ pub async fn run_dashboard(opts: DashboardOptions) -> Result<i32> {
                 // Keypresses redraw immediately (spec 10.2 zero-delay
                 // input) once the refresh floor has passed OR now.
                 if dirty && last_render.elapsed() >= refresh {
+                    let frame_start = Instant::now();
                     term.draw(|frame| state::draw(frame, &state, &theme, &opts))?;
+                    if opts.perf {
+                        state.perf.record(frame_start.elapsed());
+                    }
                     last_render = Instant::now();
                     dirty = false;
                 }
             }
-            Some(data) = health_rx.recv() => {
-                state.apply_health(data);
-                dirty = true;
+            Some(msg) = health_rx.recv() => {
+                match msg {
+                    PollMsg::Started(t) => state.poll_started(state::PanelId::Health, t),
+                    PollMsg::Data(data) => {
+                        state.apply_health(data);
+                        dirty = true;
+                    }
+                }
             }
-            Some(data) = qemu_rx.recv() => {
-                state.apply_qemu(data);
-                dirty = true;
+            Some(msg) = qemu_rx.recv() => {
+                match msg {
+                    PollMsg::Started(t) => state.poll_started(state::PanelId::Qemu, t),
+                    PollMsg::Data(data) => {
+                        state.apply_qemu(data);
+                        dirty = true;
+                    }
+                }
             }
-            Some(data) = port_rx.recv() => {
-                state.apply_port(data);
-                dirty = true;
+            Some(msg) = port_rx.recv() => {
+                match msg {
+                    PollMsg::Started(t) => state.poll_started(state::PanelId::Port, t),
+                    PollMsg::Data(data) => {
+                        state.apply_port(data);
+                        dirty = true;
+                    }
+                }
             }
-            Some(data) = build_rx.recv() => {
-                state.apply_build(data);
-                dirty = true;
+            Some(msg) = build_rx.recv() => {
+                match msg {
+                    PollMsg::Started(t) => state.poll_started(state::PanelId::Build, t),
+                    PollMsg::Data(data) => {
+                        state.apply_build(data);
+                        dirty = true;
+                    }
+                }
             }
             _ = sigterm_fut => break 'outer,
             _ = tokio::time::sleep(Duration::from_millis(100)) => {
@@ -429,6 +485,7 @@ mod tests {
             theme: ThemeChoice::Dark,
             log_path: None,
             test_panic: false,
+            perf: false,
             foundry_exe: PathBuf::from("foundry"),
             state_dir: PathBuf::from("/tmp/qnx-foundry"),
             app_version: "0.1.0".to_string(),
@@ -459,6 +516,7 @@ mod tests {
             theme: ThemeChoice::Dark,
             log_path: None,
             test_panic: false,
+            perf: false,
             foundry_exe: PathBuf::from("foundry"),
             state_dir: PathBuf::from("/tmp/qnx-foundry"),
             app_version: "0.1.0".to_string(),

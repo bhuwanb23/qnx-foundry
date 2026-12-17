@@ -37,6 +37,10 @@ pub struct DashboardArgs {
     /// Test only: panic after startup to verify terminal restore.
     #[arg(long, hide = true)]
     pub test_panic: bool,
+    /// Overlay frame-time statistics (rolling last-1000 draw
+    /// timings) in the action bar.
+    #[arg(long)]
+    pub perf: bool,
 }
 
 pub async fn run(args: &DashboardArgs, ctx: &Context) -> Result<i32> {
@@ -62,6 +66,7 @@ pub async fn run(args: &DashboardArgs, ctx: &Context) -> Result<i32> {
         theme,
         log_path: args.log.clone(),
         test_panic: args.test_panic,
+        perf: args.perf,
         foundry_exe: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("foundry")),
         state_dir: foundry_state_dir(),
         app_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -106,6 +111,7 @@ mod tests {
             theme: None,
             log: None,
             test_panic: false,
+            perf: false,
         }
     }
 

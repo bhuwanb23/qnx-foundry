@@ -221,11 +221,15 @@ async fn probe_ssh(port: u16) -> bool {
 /// STOPPED transitions, sends complete snapshots.
 pub async fn spawn_qemu_poller(
     instances_dir: PathBuf,
-    tx: mpsc::Sender<QemuPanelData>,
+    tx: mpsc::Sender<crate::freshness::PollMsg<QemuPanelData>>,
     mut trigger_rx: mpsc::Receiver<()>,
     mut shutdown_rx: watch::Receiver<bool>,
     log: std::sync::Arc<ActivityLog>,
+    initial_delay: Duration,
 ) {
+    if !crate::freshness::sleep_unless_shutdown(initial_delay, &mut shutdown_rx).await {
+        return;
+    }
     let store = InstanceStore::new(instances_dir);
     let backend = SystemBackend;
     let mut verified: HashMap<String, bool> = HashMap::new();
@@ -233,6 +237,13 @@ pub async fn spawn_qemu_poller(
 
     loop {
         if *shutdown_rx.borrow() {
+            break;
+        }
+        if tx
+            .send(crate::freshness::PollMsg::Started(Instant::now()))
+            .await
+            .is_err()
+        {
             break;
         }
         if last_probe.elapsed() >= PROBE_INTERVAL {
@@ -258,7 +269,11 @@ pub async fn spawn_qemu_poller(
                 log.log("qemu_dead_pid_save_failed", &format!("{}: {err:#}", state.name));
             }
         }
-        if tx.send(data).await.is_err() {
+        if tx
+            .send(crate::freshness::PollMsg::Data(data))
+            .await
+            .is_err()
+        {
             break;
         }
         tokio::select! {

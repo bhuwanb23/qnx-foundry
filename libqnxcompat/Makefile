@@ -30,7 +30,7 @@ ARCHES = x86_64 aarch64le
 # are always installed under <DESTDIR>/lib/<arch>/.
 ARCH ?= x86_64
 
-.PHONY: all static shared install clean test host qnx-host help
+.PHONY: all static shared install clean test test-runtime host qnx-host help
 
 all: static shared
 
@@ -93,6 +93,27 @@ test: $(TESTS)
 
 build/x86_64/test_%: tests/test_%.c build/x86_64/libqnxcompat.a $(HDR) | build/x86_64
 	$(CC) -Vgcc_ntox86_64 $(CFLAGS) -pthread -Iinclude -Itests $< build/x86_64/libqnxcompat.a $(DL_LIB) -o $@
+
+RUNTIME_TESTS = $(patsubst tests-runtime/test_%.c,build/x86_64/test_%,$(wildcard tests-runtime/test_*.c))
+
+# Phase 16 runtime validation suite (section 16.2): PASS/FAIL/SKIP
+# protocol on a QNX target. The tests-runtime pattern rule below is
+# tried only when tests/test_<name>.c does not exist (make falls
+# through pattern rules whose prerequisites cannot be made).
+# Verdicts are recorded in docs/validation/libqnxcompat-runtime.md.
+test-runtime: $(RUNTIME_TESTS)
+	@if [ "$$(uname -s 2>/dev/null)" = "QNX" ]; then \
+		for t in $(RUNTIME_TESTS); do \
+			echo "== $$t =="; \
+			$$t || exit $$?; \
+		done; \
+	else \
+		echo "Built runtime tests: $(RUNTIME_TESTS)"; \
+		echo "Run them on QNX/QEMU; record PASS/FAIL/SKIP lines."; \
+	fi
+
+build/x86_64/test_%: tests-runtime/test_%.c build/x86_64/libqnxcompat.a $(HDR) | build/x86_64
+	$(CC) -Vgcc_ntox86_64 $(CFLAGS) -pthread -Iinclude -Itests-runtime $< build/x86_64/libqnxcompat.a $(DL_LIB) -o $@
 
 # Host syntax check only (not QNX proof). Compiles for the host C
 # compiler to catch syntax errors; it cannot prove QNX behaviour.
