@@ -10,9 +10,9 @@ must fire at least once against this fixture. Rule IDs are the
 | Rule | Name | Planted at | Diagnostic shape used by tests |
 |---|---|---|---|
 | 1 | Add -lsocket | `src/net.c` socket/connect/bind/listen calls | `undefined reference to 'socket'` (linker) |
-| 2 | Remove -lpthread | `CMakeLists.txt` `LEGACY_LIBS` | `library 'pthread' is unnecessary` |
-| 3 | Remove -lrt | `CMakeLists.txt` `LEGACY_LIBS` | `library 'rt' is unnecessary` |
-| 4 | Remove -ldl | `CMakeLists.txt` `LEGACY_LIBS` | `library 'dl' is unnecessary` |
+| 2 | Remove -lpthread | `CMakeLists.txt` `target_link_libraries(... -lpthread ...)` | `library 'pthread' is unnecessary` |
+| 3 | Remove -lrt | `CMakeLists.txt` `target_link_libraries(... -lrt ...)` | `library 'rt' is unnecessary` |
+| 4 | Remove -ldl | `CMakeLists.txt` `target_link_libraries(... -ldl ...)` | `library 'dl' is unnecessary` |
 | 5 | epoll.h | `src/main.c` `#include <sys/epoll.h>` | `sys/epoll.h: No such file or directory` |
 | 6 | eventfd.h | `src/main.c` `#include <sys/eventfd.h>` | `sys/eventfd.h: No such file or directory` |
 | 7 | timerfd.h | `src/main.c` `#include <sys/timerfd.h>` | `sys/timerfd.h: No such file or directory` |
@@ -44,7 +44,7 @@ must fire at least once against this fixture. Rule IDs are the
 | 33 | CLOCK_MONOTONIC_RAW | `src/main.c` `clock_gettime(CLOCK_MONOTONIC_RAW, ...)` | `‘CLOCK_MONOTONIC_RAW’ was not declared` |
 | 34 | pthread_setname_np signature | `src/main.c` 3-argument call | `too many arguments to function 'pthread_setname_np'` |
 | 35 | O_TMPFILE | `src/main.c` `open(..., O_TMPFILE \| ...)` | `‘O_TMPFILE’ was not declared` |
-| 36 | Strip libraries from pkg-config/CMake | `CMakeLists.txt` `PKG_LIBS "-lpthread -lrt"` | `-lpthread -lrt` flag cluster |
+| 36 | Strip libraries from pkg-config/CMake | `CMakeLists.txt` adjacent `-lpthread -lrt` pair on the link line | `-lpthread -lrt` flag cluster |
 | 37 | CMAKE_SYSTEM_NAME not QNX | `CMakeLists.txt` (no QNX system name anywhere) | `CMAKE_SYSTEM_NAME not set` |
 
 Guard plant (not a rule): `src/platform.c` keeps an

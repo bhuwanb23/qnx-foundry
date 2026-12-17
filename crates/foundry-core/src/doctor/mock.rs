@@ -211,7 +211,6 @@ pub fn host_from_mock_file(path: &Path) -> Result<Host> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proc::Runner as _;
 
     fn write_descriptor(dir: &Path, json: &str) -> PathBuf {
         let path = dir.join("mock.json");

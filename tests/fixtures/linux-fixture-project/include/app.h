@@ -1,7 +1,7 @@
 #ifndef FIXTURE_APP_H
 #define FIXTURE_APP_H
 
-/* Rule 23: _GNU_SOURCE without _QNX_SOURCE (context rule). */
+/* Rule 23: GNU feature macro without the QNX feature macro (context rule). */
 #define _GNU_SOURCE 1
 
 #include <stddef.h>

@@ -156,7 +156,7 @@ fn run_json(env: &FoundryEnv, descriptor: &std::path::Path) -> (i32, serde_json:
     (code, value)
 }
 
-fn check_status<'a>(report: &'a serde_json::Value, id: u64) -> &'a str {
+fn check_status(report: &serde_json::Value, id: u64) -> &str {
     report["checks"]
         .as_array()
         .unwrap()

@@ -109,23 +109,17 @@ pub fn fixture_path(rel: &str) -> PathBuf {
 /// Locate a program on the host `PATH` (`.exe` honoured on Windows).
 pub fn tool_on_path(program: &str) -> Option<PathBuf> {
     let exe = format!("{program}.exe");
-    std::env::var_os("PATH")?
-        .to_string_lossy()
-        .split(';')
+    let path_var = std::env::var_os("PATH")?;
+    std::env::split_paths(&path_var)
         .filter_map(|dir| {
-            let dir = dir.trim();
-            if dir.is_empty() {
-                None
+            let plain = dir.join(program);
+            let with_exe = dir.join(&exe);
+            if plain.is_file() {
+                Some(plain)
+            } else if with_exe.is_file() {
+                Some(with_exe)
             } else {
-                let plain = Path::new(dir).join(program);
-                let with_exe = Path::new(dir).join(&exe);
-                if plain.is_file() {
-                    Some(plain)
-                } else if with_exe.is_file() {
-                    Some(with_exe)
-                } else {
-                    None
-                }
+                None
             }
         })
         .next()

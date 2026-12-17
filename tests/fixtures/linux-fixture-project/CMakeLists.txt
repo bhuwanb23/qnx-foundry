@@ -2,10 +2,9 @@ cmake_minimum_required(VERSION 3.16)
 project(fixture-app C CXX)
 
 # --- Planted build-system violations (see ../fixture-manifest.md) ---
-# Rule 36: pkg-config style injected library cluster.
-set(PKG_LIBS "-lpthread -lrt")
-# Rule 2/3/4: legacy link flags that do not exist as separate QNX libraries.
-set(LEGACY_LIBS -lpthread -lrt -ldl)
+# Rules 2/3/4 + 36: legacy link flags on the target_link_libraries
+# line (-lpthread/-lrt/-ldl do not exist as separate QNX libraries;
+# the adjacent -lpthread -lrt pair is the pkg-config cluster).
 
 find_package(Threads REQUIRED)
 find_package(PkgConfig)
@@ -17,4 +16,4 @@ add_executable(fixture-app
     src/platform.c
 )
 target_include_directories(fixture-app PRIVATE include)
-target_link_libraries(fixture-app PRIVATE Threads::Threads ${LEGACY_LIBS} ${PKG_LIBS})
+target_link_libraries(fixture-app PRIVATE Threads::Threads -lpthread -lrt -ldl)

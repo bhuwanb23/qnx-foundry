@@ -1,7 +1,7 @@
-/* Rule 24 site: a __linux__ block with no __QNX__ branch anywhere
+/* Rule 24 site: a __linux__ block with no QNX branch anywhere
  * in this file. The guarded epoll include at the bottom is the
  * must-not-touch plant for guard-aware patching (IT-PORT-010):
- * violations inside #ifdef __linux__ must survive the patcher. */
+ * violations inside the linux guard must survive the patcher. */
 
 int platform_hook(void)
 {

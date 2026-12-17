@@ -3,8 +3,8 @@
  * rules 5, 6, 8, 9, 13, 15, 16 and 19 of the 37-rule database.
  * The porter must identify these, recommend the shim includes, and
  * report them completely without crashing. */
-#include <sys/epoll.h>    /* Rule 5: shim qnxcompat/epoll.h */
-#include <sys/eventfd.h>  /* Rule 6: shim qnxcompat/eventfd.h */
+#include <sys/epoll.h>    /* Rule 5: shim-mode epoll header */
+#include <sys/eventfd.h>  /* Rule 6: shim-mode eventfd header */
 #include <sys/signalfd.h> /* Rule 8: shim is manual guidance */
 
 #include <sys/socket.h>
