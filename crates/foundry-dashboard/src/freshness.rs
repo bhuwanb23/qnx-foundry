@@ -56,7 +56,7 @@ pub fn humanize_ago(age: Duration) -> String {
 /// DEAD-title pulse phase: alternates every 500ms from `epoch`
 /// (spec 10.3 pulsing bright/dim on the 500ms cycle).
 pub fn pulse_on(now: Instant, epoch: Instant) -> bool {
-    now.saturating_duration_since(epoch).as_millis() / 500 % 2 == 0
+    (now.saturating_duration_since(epoch).as_millis() / 500).is_multiple_of(2)
 }
 
 /// Spinner frame for PENDING panels at `now` (rotates ~4×/s).

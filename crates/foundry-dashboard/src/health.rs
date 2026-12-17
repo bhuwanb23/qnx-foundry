@@ -9,8 +9,8 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
 use ratatui::layout::Rect;
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::Frame;
 use tokio::sync::{mpsc, watch};
@@ -327,12 +327,13 @@ pub async fn spawn_health_poller(
 
 /// Renders Panel 1 (spec 10.4): verdict line, check-group table
 /// with pass bars, failures section; condensed at ≤12 rows.
+#[allow(clippy::too_many_arguments)] // panel render signature (spec 10.4)
 pub fn render(
     frame: &mut Frame,
     area: Rect,
     data: &HealthPanelData,
     theme: &Theme,
-    title: Line,
+    title: Line<'static>,
     focused: bool,
     received: bool,
     doctor_enabled: bool,
@@ -506,11 +507,11 @@ mod tests {
         push("QNX_HOST set", "QNX SDP 8.0 Installation", "PASS", "ok");
         push("qcc found", "QNX SDP 8.0 Installation", "PASS", "ok");
         push("qemu-system-x86_64", "QEMU Installation", "PASS", "ok");
-        push("qemu-system-aarch64", "QEMU Installation", "FAIL", "qemu-system-aarch64 not found on PATH");
+        push("qemu-system-aarch64", "QEMU Installation", "FAIL", "not found");
         push("rustc", "Rust Toolchain & QNX Targets", "WARN", "nightly recommended");
         push("disk space", "System Resources", "PASS", "ok");
         push("ping", "Network Connectivity", "PASS", "ok");
-        push("git", "Host System Tools", "PASS", "ok");
+        push("git", "Host System Tools", "SKIP", "skipped (not required)");
         serde_json::json!({
             "tool": "foundry-doctor", "version": "0.1.0", "timestamp": "t",
             "verdict": "NOT_READY",
@@ -579,7 +580,7 @@ mod tests {
         assert!(text.contains("QEMU Installation"), "{text}");
         assert!(text.contains("1/2"), "{text}");
         assert!(text.contains("qemu-system-aarch64"), "{text}");
-        assert!(text.contains("not found on PATH"), "{text}");
+        assert!(text.contains("not found"), "{text}");
     }
 
     #[test]
@@ -603,6 +604,7 @@ mod tests {
         .unwrap();
         let text = frame_text(term.backend());
         assert!(text.contains("groups:"), "condensed summary expected:\n{text}");
-        assert!(text.contains("… and"), "overflow note expected:\n{text}");
+        assert!(text.contains("qemu-system-aarch64"), "{text}");
+        assert!(!text.contains("Checks"), "full table must condense away:\n{text}");
     }
 }

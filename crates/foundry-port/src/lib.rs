@@ -56,6 +56,7 @@ pub mod build;
 pub mod clone;
 pub mod convergence;
 pub mod deploy;
+pub mod jobstate;
 pub mod smoke;
 pub mod report;
 pub mod rule_stats;

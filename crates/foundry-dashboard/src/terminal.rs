@@ -81,14 +81,11 @@ pub fn install_panic_hook() {
 /// render loop sees the same key/resize events, without pulling in
 /// the `futures` traits (documented deviation).
 pub fn spawn_key_reader(tx: tokio::sync::mpsc::Sender<crossterm::event::Event>) {
-    std::thread::spawn(move || loop {
-        match crossterm::event::read() {
-            Ok(event) => {
-                if tx.blocking_send(event).is_err() {
-                    break;
-                }
+    std::thread::spawn(move || {
+        while let Ok(event) = crossterm::event::read() {
+            if tx.blocking_send(event).is_err() {
+                break;
             }
-            Err(_) => break,
         }
     });
 }

@@ -143,6 +143,7 @@ pub async fn run(args: &PortArgs, ctx: &Context) -> Result<i32> {
         clone_source_override: None,
         deployer: None,
         smoke_runner: None,
+        dashboard_state_dir: None,
     };
     let mut state = PortState::new(options);
     let outcome = pipeline::run_pipeline(&mut state, &services).await;

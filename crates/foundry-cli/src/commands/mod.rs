@@ -10,7 +10,7 @@ pub mod qemu;
 pub mod scaffold;
 pub mod trace;
 
-use anyhow::{bail, Result};
+use anyhow::Result;
 use foundry_core::config::Config;
 
 use crate::Commands;
@@ -44,22 +44,8 @@ pub async fn run(command: &Commands, ctx: &Context) -> Result<i32> {
     }
 }
 
-fn stub(name: &str, phase: &str) -> Result<i32> {
-    bail!("foundry {name} is not implemented yet; it is built in {phase}. See docs/plan/master_plan.md");
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    #[test]
-    fn stubs_report_not_implemented() {
-        // `analyze buildfile` is built (Phase 7.1); the remaining
-        // stub under analyze is `logs` (Phase 7.2).
-        let err = stub("analyze logs", "Phase 7.2").unwrap_err();
-        assert!(err.to_string().contains("not implemented yet"));
-        assert!(err.to_string().contains("Phase 7.2"));
-    }
 
     #[test]
     fn port_command_is_wired_not_stubbed() {

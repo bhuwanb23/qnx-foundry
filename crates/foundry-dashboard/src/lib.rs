@@ -3,24 +3,35 @@
 //! A full-screen ratatui TUI: four live panels (environment
 //! health, QEMU instances, port job progress, build results)
 //! over a single-writer async render loop fed by background
-//! poller tasks. Rendering is `TestBackend`-testable headlessly;
-//! the live loop wires crossterm events + poller channels into
-//! the same state.
+//! poller tasks (spec 10.2). Rendering is `TestBackend`-testable
+//! headlessly; the live loop wires crossterm events + poller
+//! channels into the same state.
 
+pub mod actions;
+pub mod build_panel;
+pub mod freshness;
+pub mod health;
+pub mod layout;
+pub mod port_panel;
+pub mod qemu_panel;
+pub mod state;
 pub mod terminal;
+pub mod theme;
 
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{Event, KeyEventKind};
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::Rect;
-use ratatui::widgets::Paragraph;
 use ratatui::Terminal;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
+
+use actions::{KeyOutcome, SuspendedCmd};
+use state::AppState;
+use theme::Theme;
 
 /// Crate name, used in reports.
 pub const CRATE_NAME: &str = "foundry-dashboard";
@@ -59,6 +70,10 @@ pub struct DashboardOptions {
     pub state_dir: PathBuf,
     /// Version string shown in the action bar status row.
     pub app_version: String,
+    /// `qemu.image` config value pre-filled in the Boot modal.
+    pub default_image: Option<PathBuf>,
+    /// Default architecture (`x86_64` unless configured) for the Boot modal.
+    pub default_arch: String,
 }
 
 impl DashboardOptions {
@@ -121,11 +136,79 @@ impl ActivityLog {
     }
 }
 
+/// Runs a suspended foreground command (spec 10.8): flush,
+/// restore terminal, run child to completion, optionally gate
+/// on Enter, re-enter alternate screen, force full redraw.
+/// Blocking by design — the render loop pauses while suspended.
+fn run_suspended(
+    term: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    guard: &mut terminal::TerminalGuard,
+    cmd: &SuspendedCmd,
+    exe: &std::path::Path,
+    log: &ActivityLog,
+) {
+    let (mut command, gate, label) = match cmd {
+        SuspendedCmd::Foundry(args) => {
+            let mut c = std::process::Command::new(exe);
+            c.args(args);
+            (c, false, format!("foundry {}", args.join(" ")))
+        }
+        SuspendedCmd::FoundryGate(args) => {
+            let mut c = std::process::Command::new(exe);
+            c.args(args);
+            (c, true, format!("foundry {}", args.join(" ")))
+        }
+        SuspendedCmd::Ssh { port } => {
+            let mut c = std::process::Command::new("ssh");
+            c.args(["-p", &port.to_string(), "root@127.0.0.1"]);
+            (c, false, format!("ssh -p {port} root@127.0.0.1"))
+        }
+        SuspendedCmd::Less(path) => {
+            let mut c = std::process::Command::new("less");
+            c.arg(path);
+            (c, false, format!("less {}", path.display()))
+        }
+    };
+    log.log("suspend_launch", &label);
+    let _ = term.flush();
+    let _ = guard.suspend();
+    println!("Launching {label}…");
+    match command.status() {
+        Ok(status) => log.log("suspend_exit", &format!("{label} -> {status}")),
+        Err(err) => {
+            eprintln!("foundry dashboard: could not run {label}: {err}");
+            log.log("suspend_spawn_failed", &format!("{label}: {err}"));
+        }
+    }
+    if gate {
+        println!("Press Enter to return to the dashboard…");
+        let mut line = String::new();
+        let _ = io::stdin().read_line(&mut line);
+    }
+    let _ = guard.resume();
+    let _ = term.clear();
+}
+
 /// Runs the dashboard until quit. Exit code 0 on graceful quit
 /// (`q`/`Q`/Ctrl+C/SIGTERM), 1 on terminal/runtime failure.
+// Background port launches (spec 10.9) are detached by design:
+// they are reaped via try_wait scans on tick/abort and
+// killed+waited at exit, but never block the UI loop on wait.
+#[allow(clippy::zombie_processes)]
 pub async fn run_dashboard(opts: DashboardOptions) -> Result<i32> {
-    let log = ActivityLog::open(opts.log_path.as_deref());
+    let log = std::sync::Arc::new(ActivityLog::open(opts.log_path.as_deref()));
     log.log("dashboard_start", &format!("theme={:?}", opts.theme));
+
+    // Headless invocations (pipes/files) must fail fast, never
+    // hang in the console reader: a live TUI needs a real TTY.
+    {
+        use crossterm::tty::IsTty as _;
+        if !io::stdin().is_tty() || !io::stdout().is_tty() {
+            anyhow::bail!(
+                "foundry dashboard requires an interactive terminal (stdin/stdout is not a TTY)"
+            );
+        }
+    }
 
     terminal::install_panic_hook();
     let mut guard = terminal::TerminalGuard::enter()?;
@@ -136,51 +219,192 @@ pub async fn run_dashboard(opts: DashboardOptions) -> Result<i32> {
         panic!("--test-panic: deliberate dashboard panic (spec 10.11 DoD)");
     }
 
+    let theme = Theme::resolve(opts.theme, std::env::var_os("NO_COLOR").is_some());
+    let refresh = Duration::from_millis(opts.refresh_ms.max(1));
+
+    // Five spec channels (10.2): crossterm events via a blocking
+    // reader thread (EventStream equivalent), plus one mpsc(10)
+    // per poller. Poller triggers are separate unit channels.
     let (key_tx, mut key_rx) = mpsc::channel::<Event>(10);
     terminal::spawn_key_reader(key_tx);
+    let (health_tx, mut health_rx) = mpsc::channel(10);
+    let (qemu_tx, mut qemu_rx) = mpsc::channel(10);
+    let (port_tx, mut port_rx) = mpsc::channel(10);
+    let (build_tx, mut build_rx) = mpsc::channel(10);
+    let (doctor_trig_tx, doctor_trig_rx) = mpsc::channel::<()>(1);
+    let (refresh_trig_tx, refresh_trig_rx) = mpsc::channel::<()>(1);
+    let (port_trig_tx, port_trig_rx) = mpsc::channel::<()>(1);
+    let (build_trig_tx, build_trig_rx) = mpsc::channel::<()>(1);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    tokio::spawn(health::spawn_health_poller(
+        opts.foundry_exe.clone(),
+        opts.doctor_enabled,
+        health_tx,
+        doctor_trig_rx,
+        shutdown_rx.clone(),
+        log.clone(),
+    ));
+    tokio::spawn(qemu_panel::spawn_qemu_poller(
+        opts.instances_dir(),
+        qemu_tx,
+        refresh_trig_rx,
+        shutdown_rx.clone(),
+        log.clone(),
+    ));
+    tokio::spawn(port_panel::spawn_port_watcher(
+        opts.jobs_dir(),
+        opts.focus_port_job.clone(),
+        port_tx,
+        port_trig_rx,
+        shutdown_rx.clone(),
+        log.clone(),
+    ));
+    tokio::spawn(build_panel::spawn_build_watcher(
+        opts.builds_dir(),
+        opts.verdict_cache_path(),
+        build_tx,
+        build_trig_rx,
+        shutdown_rx.clone(),
+        log.clone(),
+    ));
 
     #[cfg(unix)]
     let mut sigterm =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
 
-    let code = loop {
-        term.draw(|frame| {
-            let area = frame.area();
-            frame.render_widget(
-                Paragraph::new("foundry dashboard — press q to quit"),
-                Rect {
-                    x: area.x + 2,
-                    y: area.y + 1,
-                    width: area.width.saturating_sub(4).max(1),
-                    height: 1,
-                },
-            );
-        })?;
+    let mut state = AppState::new(&opts);
+    let mut background: Vec<std::process::Child> = Vec::new();
+    let mut last_render = Instant::now() - refresh;
+    let mut dirty = true;
+    let mut code = 0i32;
 
-        // SIGTERM arm: real future on Unix, never-resolving elsewhere
-        // (tokio::select! does not accept #[cfg] on branches here).
+    'outer: loop {
+        if dirty && state::render_due(dirty, false, last_render, Instant::now(), refresh) {
+            term.draw(|frame| state::draw(frame, &state, &theme, &opts))?;
+            last_render = Instant::now();
+            dirty = false;
+        }
+
         #[cfg(unix)]
         let sigterm_fut = sigterm.recv();
         #[cfg(not(unix))]
         let sigterm_fut = std::future::pending::<()>();
 
         tokio::select! {
-            event = key_rx.recv() => match event {
-                Some(Event::Key(key)) if key.kind == KeyEventKind::Press => {
-                    let ctrl_c = key.code == KeyCode::Char('c')
-                        && key.modifiers.contains(KeyModifiers::CONTROL);
-                    if ctrl_c || matches!(key.code, KeyCode::Char('q') | KeyCode::Char('Q')) {
-                        break 0;
+            event = key_rx.recv() => {
+                let Some(event) = event else { code = 1; break; };
+                let Event::Key(key) = event else {
+                    // Resize etc.: just redraw (event carries new size;
+                    // ratatui queries terminal size per draw).
+                    dirty = true;
+                    continue 'outer;
+                };
+                if key.kind != KeyEventKind::Press {
+                    continue 'outer;
+                }
+                match actions::handle_key(&mut state, key, &opts) {
+                    KeyOutcome::Quit => break 'outer,
+                    KeyOutcome::None => { dirty = true; }
+                    KeyOutcome::RefreshAll => {
+                        let _ = doctor_trig_tx.try_send(());
+                        let _ = refresh_trig_tx.try_send(());
+                        let _ = port_trig_tx.try_send(());
+                        let _ = build_trig_tx.try_send(());
+                        log.log("refresh_all", "key r");
+                        dirty = true;
+                    }
+                    KeyOutcome::DoctorNow => {
+                        let _ = doctor_trig_tx.try_send(());
+                        log.log("doctor_now", "key d");
+                    }
+                    KeyOutcome::Background(argv) => {
+                        log.log("background_launch", &argv.join(" "));
+                        match std::process::Command::new(&opts.foundry_exe)
+                            .args(&argv)
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .spawn()
+                        {
+                            Ok(child) => background.push(child),
+                            Err(err) => log.log("background_spawn_failed", &err.to_string()),
+                        }
+                        dirty = true;
+                    }
+                    KeyOutcome::Suspended(cmd) => {
+                        run_suspended(&mut term, &mut guard, &cmd, &opts.foundry_exe, &log);
+                        dirty = true;
+                        last_render = Instant::now() - refresh; // force redraw next pass
+                    }
+                    KeyOutcome::AbortJob(job_id) => {
+                        log.log("abort_job", &job_id);
+                        for child in background.iter_mut() {
+                            let _ = child.kill();
+                        }
+                        let mut i = 0;
+                        while i < background.len() {
+                            match background[i].try_wait() {
+                                Ok(Some(_)) => {
+                                    background.remove(i);
+                                }
+                                _ => i += 1,
+                            }
+                        }
+                        dirty = true;
                     }
                 }
-                Some(_) => {}
-                None => break 1,
-            },
-            _ = sigterm_fut => break 0,
-            _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+                // Keypresses redraw immediately (spec 10.2 zero-delay
+                // input) once the refresh floor has passed OR now.
+                if dirty && last_render.elapsed() >= refresh {
+                    term.draw(|frame| state::draw(frame, &state, &theme, &opts))?;
+                    last_render = Instant::now();
+                    dirty = false;
+                }
+            }
+            Some(data) = health_rx.recv() => {
+                state.apply_health(data);
+                dirty = true;
+            }
+            Some(data) = qemu_rx.recv() => {
+                state.apply_qemu(data);
+                dirty = true;
+            }
+            Some(data) = port_rx.recv() => {
+                state.apply_port(data);
+                dirty = true;
+            }
+            Some(data) = build_rx.recv() => {
+                state.apply_build(data);
+                dirty = true;
+            }
+            _ = sigterm_fut => break 'outer,
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                // Reap finished background children (port modal
+                // launches are detached by design, spec 10.9).
+                let mut i = 0;
+                while i < background.len() {
+                    match background[i].try_wait() {
+                        Ok(Some(_)) => {
+                            background.remove(i);
+                        }
+                        _ => i += 1,
+                    }
+                }
+                // Tick: freshness text, DEAD pulse, clock need
+                // periodic redraws even without new data.
+                if last_render.elapsed() >= refresh {
+                    dirty = true;
+                }
+            }
         }
-    };
+    }
 
+    let _ = shutdown_tx.send(true);
+    for child in background.iter_mut() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
     guard.restore();
     log.log("dashboard_exit", &format!("code={code}"));
     Ok(code)
@@ -197,7 +421,7 @@ mod tests {
 
     #[test]
     fn state_subdirs_derive_from_state_dir() {
-        let mut opts = DashboardOptions {
+        let opts = DashboardOptions {
             refresh_ms: 500,
             focus_instance: None,
             focus_port_job: None,
@@ -208,13 +432,44 @@ mod tests {
             foundry_exe: PathBuf::from("foundry"),
             state_dir: PathBuf::from("/tmp/qnx-foundry"),
             app_version: "0.1.0".to_string(),
+            default_image: None,
+            default_arch: "x86_64".to_string(),
         };
         assert!(opts.instances_dir().ends_with("instances"));
         assert!(opts.jobs_dir().ends_with("jobs"));
         assert!(opts.builds_dir().ends_with("builds"));
         assert!(opts.verdict_cache_path().ends_with("trace-verdict.json"));
-        opts.refresh_ms = 500;
-        assert_eq!(opts.refresh_ms, 500);
+    }
+
+    #[tokio::test]
+    async fn run_dashboard_requires_tty() {
+        // With piped stdin/stdout the dashboard must fail fast
+        // (exit-1 error), never hang in the console reader.
+        // Skipped under a real terminal, where it would enter
+        // the full-screen UI.
+        use crossterm::tty::IsTty as _;
+        if std::io::stdin().is_tty() && std::io::stdout().is_tty() {
+            return;
+        }
+        let opts = DashboardOptions {
+            refresh_ms: 500,
+            focus_instance: None,
+            focus_port_job: None,
+            doctor_enabled: true,
+            theme: ThemeChoice::Dark,
+            log_path: None,
+            test_panic: false,
+            foundry_exe: PathBuf::from("foundry"),
+            state_dir: PathBuf::from("/tmp/qnx-foundry"),
+            app_version: "0.1.0".to_string(),
+            default_image: None,
+            default_arch: "x86_64".to_string(),
+        };
+        let err = run_dashboard(opts).await.unwrap_err();
+        assert!(
+            err.to_string().contains("interactive terminal"),
+            "{err}"
+        );
     }
 
     #[test]

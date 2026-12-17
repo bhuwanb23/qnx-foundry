@@ -165,6 +165,11 @@ pub struct PipelineServices<'a> {
     /// `SshSmokeRunner` on the deployed instance; tests inject a
     /// scripted fake.
     pub smoke_runner: Option<&'a dyn crate::smoke::SmokeRunner>,
+    /// Dashboard state dir for the §10.6/§10.7 job/build
+    /// producers (`<dir>/jobs`, `<dir>/builds`). `None` resolves
+    /// to the shared `foundry_state_dir()`; tests point it at a
+    /// temp dir. The CLI always passes `None`.
+    pub dashboard_state_dir: Option<PathBuf>,
 }
 
 /// Why a stage failed, for exit-code mapping in the CLI.
@@ -228,11 +233,66 @@ pub enum PipelineOutcome {
 }
 
 /// Runs the pipeline against `state`, updating it in place.
+///
+/// Wraps the inner runner with the Phase 10 dashboard producers
+/// (§10.6/§10.7): a job-state file is emitted at run start, kept
+/// current at stage changes and per iteration, and finalized
+/// (`COMPLETE`/`FAILED`) from the outcome. All writes are
+/// best-effort — they never fail the run.
 pub async fn run_pipeline(state: &mut PortState, svc: &PipelineServices<'_>) -> PipelineOutcome {
     let progress = svc.progress;
+    let base = dashboard_state_dir(svc);
+    let repo_name = validate::parse_repo_url(&state.options.url)
+        .map(|repo| repo.name)
+        .unwrap_or_else(|_| "unknown".to_string());
+    let mut job = crate::jobstate::JobStateWriter::new(
+        base.join("jobs"),
+        &state.options.url,
+        &repo_name,
+        state.options.max_iterations,
+    );
+    job_emit(&mut job, progress);
+    let outcome = run_pipeline_inner(state, svc, &mut job).await;
+    let status = if matches!(outcome, PipelineOutcome::Completed { .. }) {
+        "COMPLETE"
+    } else {
+        "FAILED"
+    };
+    let smoke = state
+        .smoke
+        .as_ref()
+        .and_then(|s| crate::jobstate::smoke_verdict_str(&s.verdict));
+    job.finish(status, smoke);
+    job_emit(&mut job, progress);
+    outcome
+}
+
+/// Shared dashboard state dir (`<state>/jobs`, `<state>/builds`).
+fn dashboard_state_dir(svc: &PipelineServices<'_>) -> PathBuf {
+    svc.dashboard_state_dir
+        .clone()
+        .unwrap_or_else(foundry_core::qemu::foundry_state_dir)
+}
+
+/// Best-effort job-state emission: write failures warn only.
+fn job_emit(job: &mut crate::jobstate::JobStateWriter, progress: &dyn ProgressReporter) {
+    if let Err(err) = job.write() {
+        progress.note(&format!("dashboard job state not written: {err}"));
+    }
+}
+
+async fn run_pipeline_inner(
+    state: &mut PortState,
+    svc: &PipelineServices<'_>,
+    job: &mut crate::jobstate::JobStateWriter,
+) -> PipelineOutcome {
+    let progress = svc.progress;
+    let builds_dir = dashboard_state_dir(svc).join("builds");
 
     // ---------------- Stage 1: validation & pre-flight (§5.3) ----------------
     progress.stage_started(Stage::InputValidation);
+    job.set_stage(Stage::InputValidation);
+    job_emit(job, progress);
     progress.set_iteration(state.iterations.len() as u32, state.options.max_iterations);
     progress.set_error_count(0);
 
@@ -307,6 +367,8 @@ pub async fn run_pipeline(state: &mut PortState, svc: &PipelineServices<'_>) -> 
 
     // ---------------- Stage 2: clone (§5.4) ----------------
     progress.stage_started(Stage::RepositoryClone);
+    job.set_stage(Stage::RepositoryClone);
+    job_emit(job, progress);
     let source = svc
         .clone_source_override
         .as_deref()
@@ -347,6 +409,8 @@ pub async fn run_pipeline(state: &mut PortState, svc: &PipelineServices<'_>) -> 
 
     // ---------------- Stage 3: detection (§5.5) ----------------
     progress.stage_started(Stage::BuildSystemDetection);
+    job.set_stage(Stage::BuildSystemDetection);
+    job_emit(job, progress);
     let detection = detect::detect_build_systems(&repo_path);
     progress.note(&detection.render());
     // §5.17.3: existing QNX support is good news, not a problem —
@@ -370,6 +434,8 @@ pub async fn run_pipeline(state: &mut PortState, svc: &PipelineServices<'_>) -> 
 
     // ---------------- Stage 4: toolchain (§5.6) ----------------
     progress.stage_started(Stage::ToolchainConfig);
+    job.set_stage(Stage::ToolchainConfig);
+    job_emit(job, progress);
     let toolchain = match &svc.toolchain_override {
         Some(tc) => tc.clone(),
         None => match Toolchain::from_config(svc.config) {
@@ -440,6 +506,9 @@ pub async fn run_pipeline(state: &mut PortState, svc: &PipelineServices<'_>) -> 
 
     // ---------------- Stage 5: initial build (§5.7) ----------------
     progress.stage_started(Stage::InitialBuild);
+    job.set_stage(Stage::InitialBuild);
+    job_emit(job, progress);
+    let build_run = crate::jobstate::build_begin(&builds_dir, &state.repo_name);
     let execution = match build::run_initial_build(
         &repo_path,
         &detection,
@@ -453,6 +522,7 @@ pub async fn run_pipeline(state: &mut PortState, svc: &PipelineServices<'_>) -> 
     {
         Ok(execution) => execution,
         Err(BuildError::ToolNotFound { tool }) => {
+            let _ = crate::jobstate::build_finish(&build_run, &builds_dir, &state.repo_name, false, &[]);
             progress.stage_finished(Stage::InitialBuild, false);
             return PipelineOutcome::Failed {
                 stage: Stage::InitialBuild,
@@ -461,6 +531,7 @@ pub async fn run_pipeline(state: &mut PortState, svc: &PipelineServices<'_>) -> 
             };
         }
         Err(BuildError::Failed(message)) => {
+            let _ = crate::jobstate::build_finish(&build_run, &builds_dir, &state.repo_name, false, &[]);
             progress.stage_finished(Stage::InitialBuild, false);
             return PipelineOutcome::Failed {
                 stage: Stage::InitialBuild,
@@ -469,6 +540,13 @@ pub async fn run_pipeline(state: &mut PortState, svc: &PipelineServices<'_>) -> 
             };
         }
     };
+    let _ = crate::jobstate::build_finish(
+        &build_run,
+        &builds_dir,
+        &state.repo_name,
+        matches!(execution.outcome, FirstBuildOutcome::Success),
+        &crate::diagnostics::parse_diagnostics(&execution.output, &repo_path),
+    );
     state.first_build_output = Some(execution.output.clone());
     state.first_build = Some(execution.outcome.clone());
     progress.note(&format!(
@@ -483,7 +561,7 @@ pub async fn run_pipeline(state: &mut PortState, svc: &PipelineServices<'_>) -> 
     // §5.7.4: a clean first build skips the auto-fix loop entirely.
     if execution.outcome == FirstBuildOutcome::Success {
         state.loop_exit = Some(LoopExit::Success);
-        return finish_after_loop(state, svc, workspace, &tool_outcome.build_dir).await;
+        return finish_after_loop(state, svc, workspace, &tool_outcome.build_dir, job).await;
     }
 
     // ---------------- Stages 6–9: auto-fix loop (§5.11) ----------------
@@ -507,6 +585,8 @@ pub async fn run_pipeline(state: &mut PortState, svc: &PipelineServices<'_>) -> 
             .filter(|d| d.severity.is_error())
             .count() as u32;
         progress.stage_started(Stage::ErrorParsing);
+        job.set_stage(Stage::ErrorParsing);
+        job_emit(job, progress);
         progress.note(&format!(
             "Iteration {iteration}: {error_count} error(s) parsed"
         ));
@@ -514,6 +594,8 @@ pub async fn run_pipeline(state: &mut PortState, svc: &PipelineServices<'_>) -> 
 
         // ---- Stage 7: rule matching (§5.9) ----
         progress.stage_started(Stage::RuleMatching);
+        job.set_stage(Stage::RuleMatching);
+        job_emit(job, progress);
         let plan = crate::rules::match_diagnostics_cached(
             &ordered,
             &repo_path,
@@ -531,6 +613,8 @@ pub async fn run_pipeline(state: &mut PortState, svc: &PipelineServices<'_>) -> 
 
         // ---- Stage 8: fix application (§5.10) ----
         progress.stage_started(Stage::FixApplication);
+        job.set_stage(Stage::FixApplication);
+        job_emit(job, progress);
         let ctx = crate::patch::ApplyContext {
             strategy: state.options.strategy,
             toolchain_config: state.toolchain_config.clone(),
@@ -568,7 +652,7 @@ pub async fn run_pipeline(state: &mut PortState, svc: &PipelineServices<'_>) -> 
         state.iterations.push(IterationRecord {
             number: iteration,
             diagnostics: ordered.clone(),
-            matched_rules,
+            matched_rules: matched_rules.clone(),
             applied_fixes: report
                 .applied
                 .iter()
@@ -584,10 +668,21 @@ pub async fn run_pipeline(state: &mut PortState, svc: &PipelineServices<'_>) -> 
                 })
                 .collect(),
         });
+        job.apply_iteration(
+            iteration,
+            error_count,
+            crate::jobstate::distinct_files_patched(&state.iterations),
+            &matched_rules,
+            ordered.first().map(|d| d.message.as_str()).unwrap_or(""),
+            &current_output,
+        );
+        job_emit(job, progress);
         progress.stage_finished(Stage::FixApplication, !report.applied.is_empty());
 
         // ---- Stage 9: rebuild + convergence (§5.11) ----
         progress.stage_started(Stage::Rebuild);
+        job.set_stage(Stage::Rebuild);
+        job_emit(job, progress);
         let exec2 = match rebuild_build(
             &repo_path,
             &detection,
@@ -595,6 +690,8 @@ pub async fn run_pipeline(state: &mut PortState, svc: &PipelineServices<'_>) -> 
             &tool_outcome.build_dir,
             &rebuild_env,
             svc,
+            &builds_dir,
+            &state.repo_name,
         )
         .await
         {
@@ -623,6 +720,8 @@ pub async fn run_pipeline(state: &mut PortState, svc: &PipelineServices<'_>) -> 
                     &new_set,
                     &[],
                 ));
+                job.set_current_errors(0);
+                job_emit(job, progress);
                 loop_exit = Some(LoopExit::Success);
                 break;
             }
@@ -661,6 +760,8 @@ pub async fn run_pipeline(state: &mut PortState, svc: &PipelineServices<'_>) -> 
                     &new_set,
                     &[],
                 ));
+                job.set_current_errors(new_count);
+                job_emit(job, progress);
                 current_output = exec2.output;
                 if iteration >= max_iterations {
                     loop_exit = Some(LoopExit::MaxIterations);
@@ -725,6 +826,8 @@ pub async fn run_pipeline(state: &mut PortState, svc: &PipelineServices<'_>) -> 
                             &tool_outcome.build_dir,
                             &rebuild_env,
                             svc,
+                            &builds_dir,
+                            &state.repo_name,
                         )
                         .await
                         {
@@ -822,9 +925,9 @@ pub async fn run_pipeline(state: &mut PortState, svc: &PipelineServices<'_>) -> 
         // report) so the user gets the full §5.14 artifact set;
         // the verdict computes to PartiallyPorted → Stopped.
         let note = partial_note(exit, state);
-        return finish_tail(state, svc, workspace, Stage::Rebuild, None, note).await;
+        return finish_tail(state, svc, workspace, Stage::Rebuild, None, note, job).await;
     }
-    finish_after_loop(state, svc, workspace, &tool_outcome.build_dir).await
+    finish_after_loop(state, svc, workspace, &tool_outcome.build_dir, job).await
 }
 
 /// Adds one flag to the `LDFLAGS` entry of a rebuild environment
@@ -842,6 +945,7 @@ fn merge_ldflag(env: &mut BuildEnvironment, flag: &str) {
 
 /// Re-runs the build for Stage 9, mapping tool failures to a
 /// `Failed` outcome at the Rebuild stage.
+#[allow(clippy::too_many_arguments)] // mirrors run_initial_build + producer params
 async fn rebuild_build(
     repo_path: &Path,
     detection: &DetectionReport,
@@ -849,8 +953,13 @@ async fn rebuild_build(
     build_dir: &Path,
     env: &BuildEnvironment,
     svc: &PipelineServices<'_>,
+    builds_dir: &Path,
+    repo_name: &str,
 ) -> Result<BuildExecution, PipelineOutcome> {
-    build::run_initial_build(
+    // §10.7 build-result producer: provisional IN_PROGRESS
+    // record at start, final verdict at completion (best-effort).
+    let run = crate::jobstate::build_begin(builds_dir, repo_name);
+    let result = build::run_initial_build(
         repo_path,
         detection,
         toolchain,
@@ -859,8 +968,23 @@ async fn rebuild_build(
         svc.runner,
         svc.progress,
     )
-    .await
-    .map_err(|err| PipelineOutcome::Failed {
+    .await;
+    match &result {
+        Ok(exec) => {
+            let diags = crate::diagnostics::parse_diagnostics(&exec.output, repo_path);
+            let _ = crate::jobstate::build_finish(
+                &run,
+                builds_dir,
+                repo_name,
+                matches!(exec.outcome, FirstBuildOutcome::Success),
+                &diags,
+            );
+        }
+        Err(_) => {
+            let _ = crate::jobstate::build_finish(&run, builds_dir, repo_name, false, &[]);
+        }
+    }
+    result.map_err(|err| PipelineOutcome::Failed {
         stage: Stage::Rebuild,
         kind: FailureKind::Build,
         message: err.to_string(),
@@ -991,6 +1115,7 @@ async fn finish_after_loop(
     svc: &PipelineServices<'_>,
     workspace: PathBuf,
     build_dir: &Path,
+    job: &mut crate::jobstate::JobStateWriter,
 ) -> PipelineOutcome {
     let progress = svc.progress;
     if state.options.no_qemu {
@@ -1001,6 +1126,7 @@ async fn finish_after_loop(
             Stage::Rebuild,
             None,
             "Build clean; QEMU deployment skipped (--no-qemu).".to_string(),
+            job,
         )
         .await;
     }
@@ -1021,10 +1147,13 @@ async fn finish_after_loop(
             "Build clean, but no QEMU instance is running; deployment \
              skipped. Start one with `foundry qemu` and re-run to deploy."
                 .to_string(),
+            job,
         )
         .await;
     };
     progress.stage_started(Stage::QemuDeployment);
+    job.set_stage(Stage::QemuDeployment);
+    job_emit(job, progress);
     let outcome = match svc.deployer {
         Some(deployer) => {
             crate::deploy::deploy_artifacts(
@@ -1068,6 +1197,7 @@ async fn finish_after_loop(
                 "Build succeeded but no binary was produced \
                  (header-only library?); deployment skipped."
                     .to_string(),
+                job,
             )
             .await
         }
@@ -1087,6 +1217,7 @@ async fn finish_after_loop(
                 Stage::QemuDeployment,
                 Some(instance.ssh_port),
                 note,
+                job,
             )
             .await
         }
@@ -1105,6 +1236,7 @@ async fn finish_tail(
     mut last_completed: Stage,
     ssh_port: Option<u16>,
     mut note: String,
+    job: &mut crate::jobstate::JobStateWriter,
 ) -> PipelineOutcome {
     let progress = svc.progress;
 
@@ -1118,6 +1250,8 @@ async fn finish_tail(
     });
     if state.options.smoke_test && state.deployment.is_some() {
         progress.stage_started(Stage::SmokeTest);
+        job.set_stage(Stage::SmokeTest);
+        job_emit(job, progress);
         let result = match deployed_binary.clone() {
             None => crate::smoke::SmokeResult::skipped(
                 "",
@@ -1181,6 +1315,8 @@ async fn finish_tail(
     state.verdict = Some(crate::report::compute_verdict(state));
     if state.options.report {
         progress.stage_started(Stage::ReportGeneration);
+        job.set_stage(Stage::ReportGeneration);
+        job_emit(job, progress);
         match crate::report::write_report_set(state, &workspace) {
             Ok(dir) => {
                 progress.note(&format!(
@@ -1411,6 +1547,7 @@ mod tests {
             clone_source_override: None,
             deployer: None,
             smoke_runner: None,
+            dashboard_state_dir: None,
         }
     }
 
@@ -1435,6 +1572,9 @@ mod tests {
             clone_source_override: Some(src.display().to_string()),
             deployer: None,
             smoke_runner: None,
+            // Job/build producer files land under the temp Paths
+            // root, never the developer's real state dir.
+            dashboard_state_dir: Some(paths.data_dir.clone()),
         }
     }
 
@@ -1868,6 +2008,67 @@ mod tests {
         let analysis = state.detection.as_ref().unwrap().cmake_analysis.clone().unwrap();
         assert!(analysis.needs_version_bump);
         assert_eq!(analysis.issues.len(), 3, "{:?}", analysis.issues);
+    }
+
+    #[tokio::test]
+    async fn dashboard_producers_write_job_and_build_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runner = RecordedRunner::success();
+        runner.build_sequence.lock().unwrap().push_back((
+            2,
+            "src/main.c:1:10: fatal error: sys/epoll.h: No such file or directory\n\
+             src/main.c:5:9: error: 'EPOLLIN' was not declared in this scope\n"
+                .into(),
+        ));
+        runner
+            .build_sequence
+            .lock()
+            .unwrap()
+            .push_back((0, String::new()));
+        let (_state, outcome, _progress, paths) = run_fixture(
+            tmp.path(),
+            &epoll_files(),
+            &runner,
+        )
+        .await;
+        assert!(matches!(outcome, PipelineOutcome::Completed { .. }), "{outcome:?}");
+
+        // §10.6: exactly one job file, COMPLETE, schema populated
+        // from the converged loop (2 errors -> 0 via rule 5).
+        let jobs_dir = paths.data_dir.join("jobs");
+        let job_files: Vec<PathBuf> = std::fs::read_dir(&jobs_dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|x| x == "json"))
+            .collect();
+        assert_eq!(job_files.len(), 1, "job files in {jobs_dir:?}");
+        let job: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&job_files[0]).unwrap()).unwrap();
+        assert_eq!(job["status"], "COMPLETE");
+        assert_eq!(job["repo_name"], "spdlog");
+        assert_eq!(job["iteration_count"], 1);
+        assert_eq!(job["total_errors_at_start"], 2);
+        assert_eq!(job["current_error_count"], 0);
+        assert_eq!(job["errors_fixed"], 2);
+        assert_eq!(job["current_stage"], 12);
+        let rules = job["rules_applied"].as_array().unwrap();
+        assert!(rules.iter().any(|r| r.as_str().unwrap().starts_with("R5")), "{rules:?}");
+
+        // §10.7: two build records (initial FAIL with 2 errors,
+        // rebuild PASS), newest PASS sorts last by start time.
+        let builds_dir = paths.data_dir.join("builds");
+        let mut builds: Vec<serde_json::Value> = std::fs::read_dir(&builds_dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|x| x == "json"))
+            .map(|p| serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap())
+            .collect();
+        builds.sort_by(|a, b| a["start_time_utc"].as_str().cmp(&b["start_time_utc"].as_str()));
+        assert_eq!(builds.len(), 2, "build records: {builds:?}");
+        assert_eq!(builds[0]["verdict"], "FAIL");
+        assert_eq!(builds[0]["error_count"], 2);
+        assert_eq!(builds[1]["verdict"], "PASS");
+        assert_eq!(builds[1]["error_count"], 0);
     }
 
     #[tokio::test]

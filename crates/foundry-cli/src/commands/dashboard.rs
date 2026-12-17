@@ -65,6 +65,12 @@ pub async fn run(args: &DashboardArgs, ctx: &Context) -> Result<i32> {
         foundry_exe: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("foundry")),
         state_dir: foundry_state_dir(),
         app_version: env!("CARGO_PKG_VERSION").to_string(),
+        default_image: ctx.config.qemu.image.clone(),
+        default_arch: ctx
+            .arch_raw
+            .clone()
+            .filter(|a| a == "x86_64" || a == "aarch64")
+            .unwrap_or_else(|| "x86_64".to_string()),
     };
     let _ = ctx;
     match foundry_dashboard::run_dashboard(opts).await {
