@@ -1,0 +1,15 @@
+{
+  "fixture_version": "1.0.0",
+  "rule_db_version": "1.0.0",
+  "migrate_pattern_count": 59,
+  "doctor_check_count": 39,
+  "phase": "12-part-1",
+  "categories": [
+    "linux-fixture-project (37-rule port fixture + fixture-manifest.md mapping)",
+    "partial-fix-fixture (shim-variant rules only)",
+    "buildfiles (B warnings, C unsafe; A reuses demo/foundry-demo.buildfile)",
+    "logs (A healthy, B degraded+burst, C critical)",
+    "mock-env (doctor descriptors A/B/C)",
+    "qnx7-fixture (59 migrate patterns) + band-{clean,minor,moderate,major}"
+  ]
+}

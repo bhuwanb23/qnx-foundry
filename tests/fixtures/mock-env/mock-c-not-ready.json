@@ -1,0 +1,16 @@
+{
+  "about": "Mock C (NOT READY): QNX_HOST/QNX_TARGET unset, empty PATH tools dir, no canned command output, unreachable network. Layer-1 env failures must cascade into SKIP (not FAIL) for dependent Layer-2 checks (3,4,5,7,8,9,10).",
+  "env": {},
+  "path_dirs": [
+    "{DESCRIPTOR_DIR}/fake-tools"
+  ],
+  "home": "{DESCRIPTOR_DIR}/home",
+  "arch": "x86_64",
+  "kvm_device": "{DESCRIPTOR_DIR}/fake-tools/kvm-dev",
+  "free_disk_bytes": 17179869184,
+  "total_ram_bytes": 17179869184,
+  "qnx_license_reachable": false,
+  "github_reachable": false,
+  "network": true,
+  "commands": []
+}

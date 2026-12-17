@@ -1,8 +1,11 @@
-# Buildfile C (UNSAFE fixture, §12.1.3): escalates to UNSAFE —
-#   1. BF-SEC-001: [+capabilities=ALL] wildcard abilities on slogger2
-#   2. BF-DEP-004: non-instrumented procnto-smp as the kernel
-#   3. BF-SVC-002: no `waitfor /dev/socket` anywhere (sshd needs it)
-#   4. services started with no slogger2 buffer discipline at all
+# Buildfile C (UNSAFE fixture, §12.1.3): verdict UNSAFE —
+#   1. BF-SEC-002 (ERROR): wildcard [+capabilities=ALL] on slogger2
+#   2. BF-DEP-004 (ERROR): non-instrumented procnto-smp as the kernel
+#   3. BF-SVC-003 (WARNING): pipe service missing from [+script]
+#   4. BF-SVC-007 (WARNING): sshd started without devc-pty before it
+#   5. BF-BP-002 (INFO): slogger2 invoked without explicit buffers
+# (Actual rule IDs verified against the analyzer; spec §12.1.3's
+# guessed IDs differed — see phase12 audit deviations.)
 
 [virtual cpu=x86_64]
 ${QNX_TARGET}/procnto-smp [perms=0750]

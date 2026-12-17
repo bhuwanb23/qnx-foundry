@@ -1,8 +1,6 @@
 #!/bin/sh
 # MIGRATE-NET-004: io-net service name reference
 io-net -ptcpip &
-# MIGRATE-NET-006: mount -t io-pkt invocation (also fires NET-001)
-mount -t io-pkt /dev/io-net
 # MIGRATE-NET-001 + MIGRATE-NET-007: io-pkt present, ifconfig en0
 io-pkt &
 ifconfig en0 up

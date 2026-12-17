@@ -1,0 +1,39 @@
+{
+  "about": "Mock A (ALL PASS): complete fake SDP 8.0 + tools. The doctor-it.rs materializer builds fake-sdp/, fake-tools/, home/ (license + qnx.img) next to this descriptor; {DESCRIPTOR_DIR} is replaced by that directory when the seam loads it.",
+  "env": {
+    "QNX_HOST": "{DESCRIPTOR_DIR}/fake-sdp/host",
+    "QNX_TARGET": "{DESCRIPTOR_DIR}/fake-sdp/target",
+    "QNX_LICENSE": "{DESCRIPTOR_DIR}/home/.qnx/license/licenses/foundry.lic"
+  },
+  "path_dirs": [
+    "{DESCRIPTOR_DIR}/fake-sdp/host/usr/bin",
+    "{DESCRIPTOR_DIR}/fake-tools"
+  ],
+  "home": "{DESCRIPTOR_DIR}/home",
+  "arch": "x86_64",
+  "kvm_device": "{DESCRIPTOR_DIR}/fake-tools/kvm-dev",
+  "free_disk_bytes": 17179869184,
+  "total_ram_bytes": 17179869184,
+  "qnx_license_reachable": true,
+  "github_reachable": true,
+  "network": true,
+  "commands": [
+    { "program": "qcc", "args_contains": "--version", "stdout": "12.2.0\n", "exit_code": 0 },
+    { "program": "qcc", "args_contains": "-Vgcc_ntox86_64", "stdout": "", "exit_code": 0, "create_output_file": true },
+    { "program": "qcc", "args_contains": "-Vgcc_ntoaarch64le", "stdout": "", "exit_code": 0, "create_output_file": true },
+    { "program": "q++", "args_contains": "--version", "stdout": "12.2.0\n", "exit_code": 0 },
+    { "program": "mkifs", "args_contains": "--help", "stdout": "usage: mkifs [options] buildfile image\n", "exit_code": 0 },
+    { "program": "rustc", "args_contains": "--version", "stdout": "rustc 1.94.0 (foundrymock 2026-01-01)\n", "exit_code": 0 },
+    { "program": "cargo", "args_contains": "--version", "stdout": "cargo 1.94.0 (foundrymock 2026-01-01)\n", "exit_code": 0 },
+    { "program": "rustup", "args_contains": "target list", "stdout": "x86_64-pc-windows-msvc\nx86_64-pc-nto-qnx800\naarch64-unknown-nto-qnx800\n", "exit_code": 0 },
+    { "program": "rustup", "args_contains": "component list", "stdout": "clippy-x86_64-pc-windows-msvc\nrustfmt-x86_64-pc-windows-msvc\n", "exit_code": 0 },
+    { "program": "rustup", "args_contains": "target add", "stdout": "", "exit_code": 0 },
+    { "program": "rustup", "args_contains": "--version", "stdout": "rustup 1.28.0\n", "exit_code": 0 },
+    { "program": "ssh", "args_contains": "-V", "stderr": "OpenSSH_for_Windows_9.5p1 LibreSSL 3.8.2\n", "exit_code": 0 },
+    { "program": "git", "args_contains": "--version", "stdout": "git version 2.47.0\n", "exit_code": 0 },
+    { "program": "cmake", "args_contains": "--version", "stdout": "cmake version 3.28.0\n", "exit_code": 0 },
+    { "program": "python3", "args_contains": "--version", "stdout": "Python 3.12.0\n", "exit_code": 0 },
+    { "program": "qemu-system-x86_64", "args_contains": "--version", "stdout": "QEMU emulator version 9.0.0\n", "exit_code": 0 },
+    { "program": "qemu-system-aarch64", "args_contains": "--version", "stdout": "QEMU emulator version 9.0.0\n", "exit_code": 0 }
+  ]
+}

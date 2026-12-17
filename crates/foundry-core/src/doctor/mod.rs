@@ -9,12 +9,14 @@
 pub mod checks;
 pub mod fix;
 pub mod host;
+pub mod mock;
 
 use std::path::Path;
 
 use serde::{Serialize, Serializer};
 
 pub use host::{Host, Os};
+pub use mock::host_from_mock_file;
 
 /// How much a failed check matters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

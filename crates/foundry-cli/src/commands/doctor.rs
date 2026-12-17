@@ -25,7 +25,12 @@ pub struct DoctorArgs {
 }
 
 pub async fn run(args: &DoctorArgs, ctx: &Context) -> Result<i32> {
-    let mut host = Host::system(&ctx.config);
+    // §12.1.5: FOUNDRY_MOCK_ENV substitutes a descriptor-built Host
+    // (integration tests); absent the variable, the real machine.
+    let mut host = match std::env::var("FOUNDRY_MOCK_ENV") {
+        Ok(path) if !path.is_empty() => doctor::host_from_mock_file(std::path::Path::new(&path))?,
+        _ => Host::system(&ctx.config),
+    };
     host.network = !args.offline;
     let image = ctx.config.qemu.image.clone();
 
