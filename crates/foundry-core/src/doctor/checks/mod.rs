@@ -19,7 +19,7 @@ mod compiler;
 mod environment;
 mod host_tools;
 mod network;
-mod qemu;
+pub mod qemu;
 mod resources;
 mod rust_env;
 mod sdp;

@@ -7,7 +7,12 @@ name: Release
 #   foundry-x86_64-unknown-linux-gnu.tar.gz
 #   SHA256SUMS
 # First run is intentionally simple and standard; if a future target
-# (aarch64, macOS) is added, extend the matrix below and the README.
+# (aarch64) is added, extend the matrix below and the README.
+# Phase 16 (spec 16.4.3): macOS jobs build both Apple targets on a
+# macOS runner and apply an ad-hoc signature (`codesign --sign -`)
+# so the binary runs without Gatekeeper refusal. Notarization needs
+# an Apple Developer account and stays out of scope. The macOS jobs
+# are YAML-only until the first tagged release exercises them.
 
 on:
   push:
@@ -49,3 +54,37 @@ jobs:
             foundry-x86_64-unknown-linux-gnu.tar.gz
             SHA256SUMS
           generate_release_notes: true
+
+  release-macos:
+    name: Build and publish (macOS ${{ matrix.target }})
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.94.0"
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-macos-${{ matrix.target }}
+      - name: Build release binary
+        run: cargo build --release --locked -p foundry-cli --target ${{ matrix.target }}
+      - name: Ad-hoc sign (spec 16.4.3)
+        run: codesign --force --sign - --timestamp=none target/${{ matrix.target }}/release/foundry
+      - name: Strip and pack
+        run: |
+          strip target/${{ matrix.target }}/release/foundry
+          tar -czf foundry-${{ matrix.target }}.tar.gz \
+            -C target/${{ matrix.target }}/release foundry
+          shasum -a 256 foundry-${{ matrix.target }}.tar.gz > SHA256SUMS-${{ matrix.target }}
+          cat SHA256SUMS-${{ matrix.target }}
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            foundry-${{ matrix.target }}.tar.gz
+            SHA256SUMS-${{ matrix.target }}

@@ -172,6 +172,13 @@ data contracts other modules read), and **configuration surface**
   panel and `trace`/`port` read exactly this.
 - **Configuration surface:** `qemu.*` (binary paths, image, memory,
   ports, timeouts, extra flags), `ssh.*`.
+- **Host networking:** user-mode NAT (`-netdev user` + `hostfwd`)
+  on every host OS — no bridge/tap interfaces, so no setuid helper
+  or elevated setup is needed (macOS bridge networking would
+  require one and is deliberately not used). Acceleration is
+  `-accel kvm|hvf|whpx|tcg` by host: on macOS, Hypervisor.framework
+  (HVF) is selected automatically when supported (`foundry doctor`
+  probes `kern.hv_support`, spec §16.4.3).
 
 ### 2.7 `foundry trace` (Phase 9)
 

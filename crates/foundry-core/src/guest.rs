@@ -940,17 +940,25 @@ mod tests {
 
     #[tokio::test]
     async fn upload_and_chmod_uploads_verifies_then_chmods() {
-        let (_d, _store, runner, executor, source) = harness(|_| out(0, "", ""));
+        // The harness source file is "binary-bytes" (12 bytes); the
+        // size read-back (`wc -c`, spec 16.4.4) reports 12.
+        let (_d, _store, runner, executor, source) = harness(|spec| {
+            if spec.args.join(" ").contains("wc -c") {
+                out(0, "12\n", "")
+            } else {
+                out(0, "", "")
+            }
+        });
         upload_and_chmod(&executor, &source, "/tmp/foundry-port/demo/demo")
             .await
             .unwrap();
         assert_eq!(runner.count("scp"), 1);
         let calls = runner.calls.lock().unwrap();
-        // scp upload, ssh `ls -l` arrival check, ssh chmod.
+        // scp upload, ssh `wc -c` size check, ssh chmod.
         assert_eq!(calls.len(), 3, "calls: {:?}", calls.iter().map(|c| c.args.join(" ")).collect::<Vec<_>>());
         let joined = calls.iter().map(|c| c.args.join(" ")).collect::<Vec<_>>().join("\n");
         assert!(joined.contains("chmod +x /tmp/foundry-port/demo/demo"), "{joined}");
-        assert!(joined.contains("ls -l"), "{joined}");
+        assert!(joined.contains("wc -c"), "{joined}");
     }
 
     #[tokio::test]

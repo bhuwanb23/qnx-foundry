@@ -524,6 +524,40 @@ mod tests {
     }
 
     #[test]
+    fn shim_skips_libqnxcompat_when_project_ships_equivalents() {
+        // Spec 16.4.2: a project already carrying qnxcompat files
+        // must not get a second (duplicate-symbol) shim injected.
+        let tmp = tempfile::tempdir().unwrap();
+        write(tmp.path(), "CMakeLists.txt", "project(d)\n");
+        write(
+            tmp.path(),
+            "vendor/qnxcompat/compat.c",
+            "#if defined(__QNX__)\nint foundry_compat;\n#endif\n",
+        );
+        let detection = detect_build_systems(tmp.path());
+        assert!(
+            detection
+                .existing_qnx_files
+                .iter()
+                .any(|p| p.contains("qnxcompat")),
+            "{:?}",
+            detection.existing_qnx_files
+        );
+        let fixes = plan_prebuild_fixes(&detection, FixStrategy::Shim);
+        assert!(
+            fixes
+                .iter()
+                .any(|f| f.description.contains("libqnxcompat link skipped")),
+            "{fixes:?}"
+        );
+        assert!(
+            !fixes.iter().any(|f| f.status == PrebuildFixStatus::PendingStage8
+                && f.description.contains("Link libqnxcompat")),
+            "{fixes:?}"
+        );
+    }
+
+    #[test]
     fn build_environment_apply_sets_vars() {
         let mut env = BuildEnvironment::default();
         env.set("CC", "qcc -Vgcc_ntox86_64");

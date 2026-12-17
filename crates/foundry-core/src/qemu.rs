@@ -2336,14 +2336,25 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_state_file_reports_the_path() {
+    fn corrupt_state_file_is_skipped_by_list_and_dead_on_load() {
+        // Spec 16.4.4 (supersedes the Phase 5 error contract): a
+        // schema-invalid file is skipped by list() and reads as a
+        // DEAD placeholder via load(), never as an error.
         let dir = tempfile::tempdir().unwrap();
         let store = InstanceStore::new(dir.path());
         std::fs::write(store.dir().join("bad.json"), "{not json").unwrap();
-        let err = store.load("bad").unwrap_err();
-        let msg = err.to_string();
-        assert!(msg.contains("instance 'bad' is corrupt"), "{msg}");
-        assert!(msg.contains(&format!("rm {}", store.dir().display())), "{msg}");
+        store.save(&test_state("good", InstanceStatus::Ready)).unwrap();
+        let names: Vec<String> = store
+            .list()
+            .unwrap()
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert_eq!(names, vec!["good".to_string()]);
+        let loaded = store.load("bad").unwrap().expect("dead placeholder");
+        assert_eq!(loaded.name, "bad");
+        assert_eq!(loaded.status, InstanceStatus::Error);
+        assert_eq!(loaded.pid, None);
     }
 
     #[test]
@@ -2946,7 +2957,11 @@ mod tests {
         assert!(line.contains("-cpu max"), "{line}");
         assert!(line.contains("-m 512M"), "{line}");
         assert!(line.contains("-kernel fake.ifs"), "{line}");
-        assert!(line.contains("hostfwd=tcp:127.0.0.1:10022-:22"), "{line}");
+        // Port comes from the live bind-probe allocator (10022
+        // unless momentarily bound by a parallel test's probe), so
+        // assert the shape rather than the exact port.
+        assert!(line.contains("hostfwd=tcp:127.0.0.1:"), "{line}");
+        assert!(line.contains("-:22"), "{line}");
         assert!(line.contains("-display none"), "{line}");
         assert!(
             h.manager.store().load("default").unwrap().is_none(),

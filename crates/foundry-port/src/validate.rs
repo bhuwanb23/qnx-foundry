@@ -204,6 +204,9 @@ pub fn parse_repo_url(url: &str) -> Result<RepoRef, ValidationError> {
         // Generic hosts: repo is the last segment, owner may be a
         // path prefix or absent entirely.
         HostKind::Generic => segments[..segments.len() - 1].join("/"),
+        // HostKind::of never yields Local (local refs are built by
+        // repo_ref_for_local_path); no owner exists for a path.
+        HostKind::Local => String::new(),
     };
 
     let mut canonical = format!("https://{host}");

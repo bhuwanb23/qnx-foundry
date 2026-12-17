@@ -158,3 +158,21 @@ jobs:
         with:
           tool: cargo-audit
       - run: cargo audit
+
+  test-macos:
+    # Spec 16.4.3 (Phase 16): build and test on a real Mac runner so
+    # the macOS code paths (HVF doctor probe, qemu flag builder)
+    # stay exercised without a local Mac. YAML-only change in this
+    # phase; the first push/PR run proves it.
+    name: Build + test (macOS)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.94.0"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: test-macos
+      - run: cargo build --workspace --locked
+      - run: cargo test --workspace --locked

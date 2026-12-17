@@ -30,6 +30,9 @@ pub enum PortJobStatus {
     Complete,
     Failed,
     Aborted,
+    /// State file failed schema validation (spec 16.4.4): the job
+    /// is treated as dead rather than silently omitted.
+    Dead,
 }
 
 impl PortJobStatus {
@@ -38,6 +41,7 @@ impl PortJobStatus {
             "COMPLETE" => PortJobStatus::Complete,
             "FAILED" => PortJobStatus::Failed,
             "ABORTED" => PortJobStatus::Aborted,
+            "DEAD" => PortJobStatus::Dead,
             _ => PortJobStatus::Running,
         }
     }
@@ -48,6 +52,7 @@ impl PortJobStatus {
             PortJobStatus::Complete => "COMPLETE",
             PortJobStatus::Failed => "FAILED",
             PortJobStatus::Aborted => "ABORTED",
+            PortJobStatus::Dead => "DEAD",
         }
     }
 
@@ -57,6 +62,7 @@ impl PortJobStatus {
             PortJobStatus::Complete => "✅",
             PortJobStatus::Failed => "❌",
             PortJobStatus::Aborted => "⛔",
+            PortJobStatus::Dead => "💀",
         }
     }
 }
@@ -202,12 +208,29 @@ pub fn scan(jobs_dir: &Path, focus: Option<&str>) -> PortPanelData {
             if !is_job {
                 continue;
             }
-            let Ok(text) = std::fs::read_to_string(&path) else {
-                continue;
-            };
-            if let Ok(job) = serde_json::from_str::<PortJobFile>(&text) {
-                if !job.job_id.is_empty() {
-                    jobs.push(job);
+            let parsed = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|text| serde_json::from_str::<PortJobFile>(&text).ok())
+                .filter(|job| !job.job_id.is_empty());
+            match parsed {
+                Some(job) => jobs.push(job),
+                None => {
+                    // Spec 16.4.4: a job file that fails schema
+                    // validation (or cannot be read) surfaces as a
+                    // DEAD placeholder named by file stem instead
+                    // of vanishing from the panel.
+                    let stem = path
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "unknown".to_string());
+                    jobs.push(PortJobFile {
+                        job_id: stem,
+                        status: PortJobStatus::Dead.label().to_string(),
+                        last_error_summary:
+                            "corrupt or unreadable state file — treated as DEAD (spec 16.4.4)"
+                                .to_string(),
+                        ..Default::default()
+                    });
                 }
             }
         }
@@ -436,7 +459,7 @@ pub fn render(
                 frame,
             );
         }
-        PortJobStatus::Failed | PortJobStatus::Aborted => {
+        PortJobStatus::Failed | PortJobStatus::Aborted | PortJobStatus::Dead => {
             gauge_row(
                 format!(
                     "{:.0}%  stalled",
@@ -488,7 +511,7 @@ pub fn render(
                 job.repo_name
             )));
         }
-        PortJobStatus::Failed | PortJobStatus::Aborted => {
+        PortJobStatus::Failed | PortJobStatus::Aborted | PortJobStatus::Dead => {
             lines.push(Line::from(format!(
                 "Fixed:   {} errors  │  Remaining: {} unresolved",
                 job.errors_fixed, job.current_error_count
@@ -671,9 +694,15 @@ mod tests {
         std::fs::write(dir.path().join("junk.json"), "{not json").unwrap();
 
         let data = scan(dir.path(), None);
-        assert_eq!(data.job_count, 2);
+        // Spec 16.4.4: the corrupt junk.json now surfaces as a DEAD
+        // placeholder instead of vanishing (job_count 3, not 2).
+        assert_eq!(data.job_count, 3);
         assert_eq!(data.active_job.as_ref().unwrap().job_id, "active");
         assert_eq!(data.last_job.as_ref().unwrap().job_id, "active");
+        let focused_dead = scan(dir.path(), Some("junk"));
+        let dead = focused_dead.active_job.as_ref().unwrap();
+        assert_eq!(dead.status_enum(), PortJobStatus::Dead);
+        assert!(dead.last_error_summary.contains("DEAD"), "{dead:?}");
 
         let focused = scan(dir.path(), Some("old"));
         assert_eq!(focused.active_job.as_ref().unwrap().job_id, "old");

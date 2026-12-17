@@ -883,6 +883,60 @@ mod tests {
     }
 
     #[test]
+    fn clean_port_reports_clean_assessment() {
+        // Spec 16.4.2: zero fixes + nothing unresolved + FULLY
+        // PORTED verdict is a clean report, communicated with the
+        // standard "no violations" assessment (not an empty error).
+        let mut s = base_state();
+        s.loop_exit = Some(LoopExit::Success);
+        s.first_build = Some(FirstBuildOutcome::Success);
+        let report = build_report(&s);
+        assert!(report.clean, "{report:?}");
+        assert_eq!(report.total_fixes, 0);
+        assert!(report.unresolved.is_empty());
+        assert!(render_markdown(&report).contains(CLEAN_MESSAGE));
+        assert!(render_html(&report).contains(CLEAN_MESSAGE));
+        let v = serde_json::to_value(&report).unwrap();
+        assert_eq!(v["clean"], serde_json::json!(true));
+        // A port that applied fixes is never "clean".
+        assert!(!build_report(&converged_state()).clean);
+    }
+
+    #[test]
+    fn report_lists_all_detected_build_systems() {
+        // Spec 16.4.1: multi-system projects report every detected
+        // system in the JSON report, not just the winner.
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("CMakeLists.txt"),
+            "project(demo)\nadd_executable(demo main.c)\n",
+        )
+        .unwrap();
+        std::fs::create_dir(tmp.path().join("cmake")).unwrap();
+        std::fs::write(tmp.path().join("main.c"), "int main(void){return 0;}\n").unwrap();
+        std::fs::write(
+            tmp.path().join("meson.build"),
+            "project('demo', 'c')\nexecutable('demo', 'main.c')\n",
+        )
+        .unwrap();
+        let mut s = base_state();
+        s.loop_exit = Some(LoopExit::Success);
+        s.first_build = Some(FirstBuildOutcome::Success);
+        s.detection = Some(crate::detect::detect_build_systems(tmp.path()));
+        let report = build_report(&s);
+        assert_eq!(
+            report.detected_build_systems.len(),
+            2,
+            "{:?}",
+            report.detected_build_systems
+        );
+        assert!(report.detected_build_systems.contains(&"cmake".to_string()));
+        assert!(report.detected_build_systems.contains(&"meson".to_string()));
+        let v = serde_json::to_value(&report).unwrap();
+        assert_eq!(v["detected_build_systems"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
     fn markdown_and_html_contain_sections_and_escape() {
         let mut s = converged_state();
         s.unresolved = vec![diag("src/x.c", 9, "'foo' was not declared in this scope")];

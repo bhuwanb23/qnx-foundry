@@ -24,6 +24,13 @@ use super::Context;
 #[derive(Subcommand, Debug)]
 pub enum QemuAction {
     /// Boot a QNX instance in QEMU (Phase 8.4).
+    ///
+    /// Networking uses QEMU user-mode NAT with a hostfwd SSH port —
+    /// no bridge or tap setup, works identically on Linux, Windows,
+    /// and macOS. (Bridge/tap networking on macOS needs a setuid
+    /// helper and is not used.) On macOS, acceleration is
+    /// Hypervisor.framework (HVF), enabled automatically when the
+    /// host CPU supports it; `foundry doctor` probes kern.hv_support.
     Boot(BootArgs),
     /// Deploy a binary to a running instance (Phase 8.5).
     Deploy(DeployArgs),

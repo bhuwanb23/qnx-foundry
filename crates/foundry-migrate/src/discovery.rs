@@ -655,8 +655,8 @@ mod tests {
     #[test]
     fn missing_root_errors() {
         let tmp = tempfile::tempdir().unwrap();
-        assert!(discover(&tmp.path().join("nope")).is_err());
+        assert!(discover(&tmp.path().join("nope"), false).is_err());
         let file = write(tmp.path(), "f.c", "int x;\n");
-        assert!(discover(&file).is_err(), "a file is not a scan root");
+        assert!(discover(&file, false).is_err(), "a file is not a scan root");
     }
 }
