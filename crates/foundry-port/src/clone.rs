@@ -76,6 +76,57 @@ impl fmt::Display for CloneError {
 
 impl std::error::Error for CloneError {}
 
+/// Backoff schedule between clone retries (spec 16.4.4): 2s, 4s, 8s
+/// (three retries after the initial attempt).
+pub const CLONE_BACKOFF_SECS: [u64; 3] = [2, 4, 8];
+
+/// Delay before retry number `retry_index + 1` (0-based), saturating
+/// at the last schedule entry.
+pub fn clone_backoff_delay(retry_index: usize) -> std::time::Duration {
+    let secs = CLONE_BACKOFF_SECS
+        .get(retry_index)
+        .copied()
+        .unwrap_or(*CLONE_BACKOFF_SECS.last().unwrap());
+    std::time::Duration::from_secs(secs)
+}
+
+/// Whether a `git clone` failure is worth retrying (spec 16.4.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloneFailureKind {
+    /// Transient network failure (reset, timeout, DNS, EOF): retry.
+    Transient,
+    /// Permanent failure (404/not-found/auth): report immediately.
+    Permanent,
+}
+
+/// Classifies a failed clone's combined output. Permanent markers
+/// are checked first (a 404 page mentioning "connection" must not
+/// retry); anything unrecognized defaults to Transient.
+pub fn classify_clone_failure(detail: &str) -> CloneFailureKind {
+    let lower = detail.to_lowercase();
+    // "repository '<name>' not found" / "repo ... not found": the
+    // name sits between the noun and "not found", so match the
+    // window rather than the literal phrase.
+    let repo_not_found = lower.contains("not found")
+        && (lower.contains("repository") || lower.contains("repo"));
+    if repo_not_found {
+        return CloneFailureKind::Permanent;
+    }
+    const PERMANENT: &[&str] = &[
+        "404",
+        "does not exist",
+        "authentication failed",
+        "permission denied",
+        "access denied",
+        "401",
+        "403",
+    ];
+    if PERMANENT.iter().any(|m| lower.contains(m)) {
+        return CloneFailureKind::Permanent;
+    }
+    CloneFailureKind::Transient
+}
+
 /// Runs Stage 2 against `workspace` (§5.4).
 pub async fn clone_repository(
     workspace: &Path,
@@ -102,35 +153,44 @@ pub async fn clone_repository(
             state.summary()
         ));
     } else {
-        // --no-local forces the transport even for path sources;
-        // without it git hardlink-copies local clones and silently
-        // ignores --depth.
-        let mut spec = CommandSpec::new("git").arg("clone").arg("--no-local");
-        if !full_clone {
-            spec = spec.arg("--depth").arg("1");
-        }
-        let spec = spec
-            .arg(source_url)
-            .arg_path(&dest)
-            .cwd(workspace)
-            .timeout_secs(1800);
-        let last_pct = Mutex::new(-1i32);
-        let mut sink = |line: &str| {
-            if let Some(pct) = parse_receiving_percent(line) {
-                let mut last = last_pct.lock().unwrap();
-                if pct >= 100 || pct - *last >= 5 {
-                    *last = pct;
-                    progress.note(&format!("Receiving objects: {pct}%"));
-                }
-            } else if line.contains("Cloning into") {
-                progress.note(line.trim());
+        // Clone with classified retries (spec 16.4.4): transient
+        // failures (connection reset, timeouts, DNS) retry up to
+        // 3 times with 2s/4s/8s backoff after cleaning the partial
+        // destination; permanent failures (404/not-found/auth) fail
+        // immediately with the git detail preserved.
+        let mut attempt = 0usize;
+        loop {
+            // --no-local forces the transport even for path sources;
+            // without it git hardlink-copies local clones and silently
+            // ignores --depth.
+            let mut spec = CommandSpec::new("git").arg("clone").arg("--no-local");
+            if !full_clone {
+                spec = spec.arg("--depth").arg("1");
             }
-        };
-        let output = runner
-            .run_streaming(&spec, &mut sink)
-            .await
-            .map_err(|e| CloneError::Failed(e.to_string()))?;
-        if !output.success() {
+            let spec = spec
+                .arg(source_url)
+                .arg_path(&dest)
+                .cwd(workspace)
+                .timeout_secs(1800);
+            let last_pct = Mutex::new(-1i32);
+            let mut sink = |line: &str| {
+                if let Some(pct) = parse_receiving_percent(line) {
+                    let mut last = last_pct.lock().unwrap();
+                    if pct >= 100 || pct - *last >= 5 {
+                        *last = pct;
+                        progress.note(&format!("Receiving objects: {pct}%"));
+                    }
+                } else if line.contains("Cloning into") {
+                    progress.note(line.trim());
+                }
+            };
+            let output = runner
+                .run_streaming(&spec, &mut sink)
+                .await
+                .map_err(|e| CloneError::Failed(e.to_string()))?;
+            if output.success() {
+                break;
+            }
             let detail = {
                 let stderr = output.stderr.trim();
                 if stderr.is_empty() {
@@ -139,7 +199,25 @@ pub async fn clone_repository(
                     stderr.to_string()
                 }
             };
-            return Err(CloneError::Failed(detail));
+            if classify_clone_failure(&detail) == CloneFailureKind::Permanent
+                || attempt >= CLONE_BACKOFF_SECS.len()
+            {
+                return Err(CloneError::Failed(detail));
+            }
+            let delay = clone_backoff_delay(attempt);
+            let first_line = detail.lines().next().unwrap_or("").trim();
+            let shown: String = first_line.chars().take(120).collect();
+            progress.note(&format!(
+                "Clone failed ({shown}); retrying in {}s (attempt {}/{})",
+                delay.as_secs(),
+                attempt + 2,
+                CLONE_BACKOFF_SECS.len() + 1
+            ));
+            if dest.exists() {
+                let _ = std::fs::remove_dir_all(&dest);
+            }
+            tokio::time::sleep(delay).await;
+            attempt += 1;
         }
 
         // Submodules (§5.17.2): initialize after cloning so the
@@ -380,6 +458,129 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(err, CloneError::EmptyRepository);
+    }
+
+    /// Runner double that fails the first `fail_times` `git clone`
+    /// invocations with a transient-looking stderr, then delegates
+    /// to the real runner (spec 16.4.4 retry-path test seam).
+    struct FlakyCloneRunner {
+        clone_calls: std::sync::Mutex<usize>,
+        fail_times: usize,
+        stderr: String,
+    }
+
+    #[async_trait::async_trait]
+    impl Runner for FlakyCloneRunner {
+        async fn run(
+            &self,
+            spec: &CommandSpec,
+        ) -> anyhow::Result<ProcessOutput> {
+            let is_clone = spec.program.to_string_lossy().ends_with("git")
+                && spec.args.iter().any(|a| a == "clone");
+            if is_clone {
+                let mut calls = self.clone_calls.lock().unwrap();
+                *calls += 1;
+                if *calls <= self.fail_times {
+                    return Ok(ProcessOutput {
+                        exit_code: Some(128),
+                        stdout: String::new(),
+                        stderr: self.stderr.clone(),
+                        duration_ms: 0,
+                        timed_out: false,
+                    });
+                }
+            }
+            SystemRunner.run(spec).await
+        }
+    }
+
+    #[test]
+    fn clone_failure_classification() {
+        assert_eq!(
+            classify_clone_failure("fatal: repository 'x' not found"),
+            CloneFailureKind::Permanent
+        );
+        assert_eq!(
+            classify_clone_failure("error: RPC failed; HTTP 404 from remote"),
+            CloneFailureKind::Permanent
+        );
+        assert_eq!(
+            classify_clone_failure("fatal: Authentication failed for 'https://..'"),
+            CloneFailureKind::Permanent
+        );
+        assert_eq!(
+            classify_clone_failure("fatal: Connection reset by peer"),
+            CloneFailureKind::Transient
+        );
+        assert_eq!(
+            classify_clone_failure("Could not resolve host: github.com"),
+            CloneFailureKind::Transient
+        );
+        assert_eq!(
+            classify_clone_failure("transfer closed with outstanding read data"),
+            CloneFailureKind::Transient
+        );
+        assert_eq!(clone_backoff_delay(0), std::time::Duration::from_secs(2));
+        assert_eq!(clone_backoff_delay(1), std::time::Duration::from_secs(4));
+        assert_eq!(clone_backoff_delay(2), std::time::Duration::from_secs(8));
+        assert_eq!(
+            clone_backoff_delay(9),
+            std::time::Duration::from_secs(8),
+            "schedule saturates at the last entry"
+        );
+    }
+
+    #[tokio::test]
+    async fn transient_clone_failure_retries_then_succeeds() {
+        // Two transient failures (2s + 4s backoff), third succeeds.
+        let tmp = tempfile::tempdir().unwrap();
+        let src = make_fixture(&tmp.path().join("src"), 1);
+        let workspace = tmp.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let progress = PlainProgress::new(false);
+        let runner = FlakyCloneRunner {
+            clone_calls: std::sync::Mutex::new(0),
+            fail_times: 2,
+            stderr: "fatal: Connection reset by peer\n".to_string(),
+        };
+        let outcome = clone_repository(
+            &workspace,
+            src.to_str().unwrap(),
+            false,
+            true,
+            &runner,
+            &progress,
+        )
+        .await
+        .expect("clone succeeds after transient retries");
+        assert!(!outcome.resumed);
+        assert_eq!(*runner.clone_calls.lock().unwrap(), 3);
+    }
+
+    #[tokio::test]
+    async fn permanent_clone_failure_does_not_retry() {
+        // 404-style failure: exactly one attempt, no backoff sleeps.
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let progress = PlainProgress::new(false);
+        let runner = FlakyCloneRunner {
+            clone_calls: std::sync::Mutex::new(0),
+            fail_times: 99,
+            stderr: "fatal: repository 'x' not found\n".to_string(),
+        };
+        let err = clone_repository(
+            &workspace,
+            "https://example.invalid/x.git",
+            false,
+            true,
+            &runner,
+            &progress,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(*runner.clone_calls.lock().unwrap(), 1, "no retries");
+        assert!(err.to_string().contains("not found"), "{err}");
     }
 
     fn git_cmd(dir: &Path, args: &[&str]) {

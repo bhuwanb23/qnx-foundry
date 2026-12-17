@@ -84,6 +84,13 @@ pub struct BuildResultFile {
     /// used by the Panel 4 Enter action to open the full record.
     #[serde(skip)]
     pub source_path: String,
+    /// Poller-precomputed display strings (spec 16.5.5), filled by
+    /// `scan()`; empty on raw deserialized records (render falls
+    /// back to the humanize helpers).
+    #[serde(skip)]
+    pub duration_text: String,
+    #[serde(skip)]
+    pub started_rel_text: String,
 }
 
 impl BuildResultFile {
@@ -168,21 +175,27 @@ pub struct TraceVerdictLine {
     pub checked_at_utc: String,
     pub anomaly_count: u64,
     pub warning_count: u64,
+    /// Poller-precomputed relative-time text (spec 16.5.5),
+    /// filled by `load_trace_verdict`.
+    pub checked_rel_text: String,
 }
 
 /// Loads the trace verdict cache if present and well-formed.
 pub fn load_trace_verdict(path: &Path) -> Option<TraceVerdictLine> {
     let text = std::fs::read_to_string(path).ok()?;
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let checked_at_utc = value
+        .get("checked_at_utc")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let checked_rel_text = relative_time(&checked_at_utc, Utc::now());
     Some(TraceVerdictLine {
         verdict: value.get("verdict")?.as_str()?.to_string(),
-        checked_at_utc: value
-            .get("checked_at_utc")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string(),
+        checked_at_utc,
         anomaly_count: value.get("anomaly_count").and_then(|v| v.as_u64()).unwrap_or(0),
         warning_count: value.get("warning_count").and_then(|v| v.as_u64()).unwrap_or(0),
+        checked_rel_text,
     })
 }
 
@@ -233,6 +246,11 @@ pub fn scan(builds_dir: &Path, verdict_path: &Path) -> BuildPanelData {
     }
     builds.sort_by(|a, b| b.start_time_utc.cmp(&a.start_time_utc));
     builds.truncate(MAX_BUILDS);
+    let now = Utc::now();
+    for build in &mut builds {
+        build.duration_text = humanize_duration_ms(build.duration_ms);
+        build.started_rel_text = relative_time(&build.start_time_utc, now);
+    }
     BuildPanelData {
         recent_builds: builds,
         trace_verdict: load_trace_verdict(verdict_path),
@@ -316,6 +334,11 @@ pub fn render(
     } else {
         let latest = &data.recent_builds[0];
         let verdict = latest.verdict_enum();
+        let latest_dur = if latest.duration_text.is_empty() {
+            humanize_duration_ms(latest.duration_ms)
+        } else {
+            latest.duration_text.clone()
+        };
         let latest_line = match verdict {
             BuildVerdict::InProgress => {
                 let prev = data.recent_builds.get(1).map(|b| b.error_count);
@@ -327,7 +350,7 @@ pub fn render(
                     "Latest:  {}  {} building…  {}{}",
                     truncate_str(&latest.name, 14),
                     spinner,
-                    humanize_duration_ms(latest.duration_ms),
+                    latest_dur,
                     prev_note
                 )
             }
@@ -336,7 +359,7 @@ pub fn render(
                 truncate_str(&latest.name, 14),
                 verdict.icon(),
                 verdict.label(),
-                humanize_duration_ms(latest.duration_ms),
+                latest_dur,
                 latest.error_count,
                 latest.warning_count
             ),
@@ -357,13 +380,14 @@ pub fn render(
             "WARNING" => ("⚠️", theme.verdict_warn),
             _ => ("✅", theme.verdict_pass),
         };
+        let checked_rel = if trace.checked_rel_text.is_empty() {
+            relative_time(&trace.checked_at_utc, now_utc)
+        } else {
+            trace.checked_rel_text.clone()
+        };
         lines.push(Line::from(vec![
             Span::styled(
-                format!(
-                    "Trace:   {icon} {}  {}",
-                    trace.verdict,
-                    relative_time(&trace.checked_at_utc, now_utc)
-                ),
+                format!("Trace:   {icon} {}  {}", trace.verdict, checked_rel),
                 Style::default().fg(color),
             ),
             Span::styled(
@@ -401,13 +425,23 @@ pub fn render(
                     BuildVerdict::Fail => theme.foreground,
                     BuildVerdict::InProgress => theme.verdict_warn,
                 };
+                let dur_text = if build.duration_text.is_empty() {
+                    humanize_duration_ms(build.duration_ms)
+                } else {
+                    build.duration_text.clone()
+                };
+                let rel_text = if build.started_rel_text.is_empty() {
+                    relative_time(&build.start_time_utc, now_utc)
+                } else {
+                    build.started_rel_text.clone()
+                };
                 let text = format!(
                     "{} {:<8} {} err   {}  {}",
                     verdict.icon(),
                     truncate_str(&build.name, 8),
                     build.error_count,
-                    humanize_duration_ms(build.duration_ms),
-                    relative_time(&build.start_time_utc, now_utc)
+                    dur_text,
+                    rel_text
                 );
                 lines.push(Line::from(Span::styled(
                     truncate_str(&text, width),
@@ -441,6 +475,8 @@ mod tests {
                 "sys/epoll.h: No such file or directory".into(),
             ],
             source_path: String::new(),
+            duration_text: "23s".to_string(),
+            started_rel_text: "just now".to_string(),
         }
     }
 
@@ -496,6 +532,7 @@ mod tests {
                 checked_at_utc: "2026-12-17T10:02:30Z".into(),
                 anomaly_count: 1,
                 warning_count: 0,
+                checked_rel_text: "1m ago".to_string(),
             }),
             last_updated: Instant::now(),
         };

@@ -67,7 +67,8 @@ pub struct BootForm {
     pub arch_index: usize,
     pub image: String,
     pub memory: String,
-    /// Active field index 0..4 (name, arch, image, memory).
+    /// Active stop index: fields 0..3 (name, arch, image, memory),
+    /// then Confirm (4) and Cancel (5) buttons (spec 16.3.5).
     pub field: usize,
     pub error: Option<String>,
 }
@@ -78,7 +79,8 @@ pub struct PortForm {
     pub url: String,
     pub instance: String,
     pub max_iter: String,
-    /// Active field index 0..3 (url, instance, max_iterations).
+    /// Active stop index: fields 0..2 (url, instance,
+    /// max_iterations), then Confirm (3) and Cancel (4).
     pub field: usize,
     pub error: Option<String>,
 }
@@ -89,7 +91,8 @@ pub struct ScaffoldForm {
     pub template_index: usize,
     pub name: String,
     pub dir: String,
-    /// Active field index 0..3 (template, name, directory).
+    /// Active stop index: fields 0..2 (template, name,
+    /// directory), then Confirm (3) and Cancel (4).
     pub field: usize,
     pub error: Option<String>,
 }
@@ -339,6 +342,13 @@ fn handle_modal_key(state: &mut AppState, key: KeyEvent) -> KeyOutcome {
             state.ui.modal = None;
             KeyOutcome::None
         }
+        // Enter on a focused Cancel button dismisses exactly like
+        // Escape (spec 16.3.5 dismiss consistency); Enter anywhere
+        // else confirms.
+        KeyCode::Enter if cancel_focused(state) => {
+            state.ui.modal = None;
+            KeyOutcome::None
+        }
         KeyCode::Enter => confirm_modal(state),
         KeyCode::Tab => {
             tab_cycle(state, 1);
@@ -374,27 +384,51 @@ fn handle_modal_key(state: &mut AppState, key: KeyEvent) -> KeyOutcome {
     }
 }
 
+/// Focus stops per modal (spec 16.3.5): form fields first, then
+/// the Confirm and Cancel buttons. Boot: 4 fields + 2 buttons;
+/// Port/Scaffold: 3 fields + 2 buttons.
+fn modal_confirm_index(modal: &Modal) -> usize {
+    match modal {
+        Modal::Boot(_) => 4,
+        Modal::Port(_) | Modal::Scaffold(_) => 3,
+        Modal::Help { .. } => usize::MAX,
+    }
+}
+
+fn modal_cancel_index(modal: &Modal) -> usize {
+    modal_confirm_index(modal) + 1
+}
+
 fn modal_form_mut(state: &mut AppState) -> Option<(usize, &mut usize, &mut Option<String>)> {
     match &mut state.ui.modal {
-        Some(Modal::Boot(f)) => Some((4, &mut f.field, &mut f.error)),
-        Some(Modal::Port(f)) => Some((3, &mut f.field, &mut f.error)),
-        Some(Modal::Scaffold(f)) => Some((3, &mut f.field, &mut f.error)),
+        Some(Modal::Boot(f)) => Some((6, &mut f.field, &mut f.error)),
+        Some(Modal::Port(f)) => Some((5, &mut f.field, &mut f.error)),
+        Some(Modal::Scaffold(f)) => Some((5, &mut f.field, &mut f.error)),
         _ => None,
     }
 }
 
-/// Tab/Shift+Tab: on a dropdown field cycles its values
-/// (spec 10.9 Boot modal); otherwise moves between fields.
+/// Tab/Shift+Tab cycles focus through every stop: fields, then
+/// Confirm, then Cancel (spec 16.3.5). Dropdown values are cycled
+/// with ←/→ (`cycle_dropdown`), keeping Tab for focus movement.
 fn tab_cycle(state: &mut AppState, delta: i64) {
-    let on_dropdown = match &state.ui.modal {
-        Some(Modal::Boot(f)) => f.field == 1,
-        Some(Modal::Scaffold(f)) => f.field == 0,
-        _ => false,
-    };
-    if on_dropdown {
-        cycle_dropdown(state, delta);
-    } else {
-        cycle_field(state, delta);
+    cycle_field(state, delta);
+}
+
+/// True when the Cancel button stop is focused.
+fn cancel_focused(state: &AppState) -> bool {
+    match &state.ui.modal {
+        Some(m) => field_of(m) == modal_cancel_index(m),
+        None => false,
+    }
+}
+
+fn field_of(modal: &Modal) -> usize {
+    match modal {
+        Modal::Boot(f) => f.field,
+        Modal::Port(f) => f.field,
+        Modal::Scaffold(f) => f.field,
+        Modal::Help { .. } => usize::MAX,
     }
 }
 
@@ -421,34 +455,92 @@ fn cycle_dropdown(state: &mut AppState, delta: i64) {
 
 fn edit_field(state: &mut AppState, edit: impl Fn(&mut String)) {
     match &mut state.ui.modal {
-        Some(Modal::Boot(f)) => {
-            f.error = None;
-            match f.field {
-                0 => edit(&mut f.name),
-                2 => edit(&mut f.image),
-                3 => edit(&mut f.memory),
-                _ => {}
-            }
-        }
-        Some(Modal::Port(f)) => {
-            f.error = None;
-            match f.field {
-                0 => edit(&mut f.url),
-                1 => edit(&mut f.instance),
-                2 => edit(&mut f.max_iter),
-                _ => {}
-            }
-        }
-        Some(Modal::Scaffold(f)) => {
-            f.error = None;
-            match f.field {
-                1 => edit(&mut f.name),
-                2 => edit(&mut f.dir),
-                _ => {}
-            }
-        }
+        Some(Modal::Boot(f)) => match f.field {
+            0 => edit(&mut f.name),
+            2 => edit(&mut f.image),
+            3 => edit(&mut f.memory),
+            _ => {}
+        },
+        Some(Modal::Port(f)) => match f.field {
+            0 => edit(&mut f.url),
+            1 => edit(&mut f.instance),
+            2 => edit(&mut f.max_iter),
+            _ => {}
+        },
+        Some(Modal::Scaffold(f)) => match f.field {
+            1 => edit(&mut f.name),
+            2 => edit(&mut f.dir),
+            _ => {}
+        },
         _ => {}
     }
+    // Inline validation (spec 16.3.5): re-validate the edited
+    // field after every keystroke (Char or Backspace) so the
+    // error line under the field tracks the current value instead
+    // of only surfacing at submit. Advisory for the Boot image
+    // path (existence) - submit still hard-requires non-empty only.
+    let err = inline_error(state);
+    match &mut state.ui.modal {
+        Some(Modal::Boot(f)) => f.error = err,
+        Some(Modal::Port(f)) => f.error = err,
+        Some(Modal::Scaffold(f)) => f.error = err,
+        _ => {}
+    }
+}
+
+/// Per-keystroke validation of the currently focused field.
+/// Empty values stay silent while typing (submit-time checks
+/// catch them); invalid non-empty values flag immediately.
+fn inline_error(state: &AppState) -> Option<String> {
+    const NAME_MSG: &str = "Name must be alphanumeric, hyphens, underscores only.";
+    match &state.ui.modal {
+        Some(Modal::Boot(f)) => match f.field {
+            0 if !f.name.is_empty() && !valid_instance_name(&f.name) => {
+                Some(NAME_MSG.to_string())
+            }
+            2 if !f.image.is_empty() && !std::path::Path::new(&f.image).exists() => {
+                Some("Image path not found.".to_string())
+            }
+            3 if !f.memory.is_empty()
+                && f.memory.trim().parse::<u64>().map_or(true, |m| m < 256) =>
+            {
+                Some("Memory must be a number ≥ 256.".to_string())
+            }
+            _ => None,
+        },
+        Some(Modal::Port(f)) => match f.field {
+            0 if !f.url.is_empty() && !looks_like_repo(&f.url) => {
+                Some("Enter a repository URL or local path.".to_string())
+            }
+            1 if !f.instance.is_empty() && !valid_instance_name(&f.instance) => {
+                Some(NAME_MSG.to_string())
+            }
+            2 if !f.max_iter.is_empty()
+                && f.max_iter
+                    .trim()
+                    .parse::<u64>()
+                    .map_or(true, |n| !(1..=1000).contains(&n)) =>
+            {
+                Some("Max iterations must be a number 1–1000.".to_string())
+            }
+            _ => None,
+        },
+        Some(Modal::Scaffold(f)) => match f.field {
+            1 if !f.name.is_empty() && !valid_instance_name(&f.name) => {
+                Some(NAME_MSG.to_string())
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn looks_like_repo(s: &str) -> bool {
+    s.contains("://")
+        || s.starts_with('/')
+        || s.starts_with('.')
+        || s.ends_with(".git")
+        || s.contains('\\')
 }
 
 fn confirm_modal(state: &mut AppState) -> KeyOutcome {
@@ -601,13 +693,36 @@ pub fn help_lines() -> Vec<Line<'static>> {
     ]
 }
 
+/// Confirm/Cancel button row (spec 16.3.5): the focused stop is
+/// bold in the title color, the other dimmed.
+fn buttons_line(confirm_focused: bool, cancel_focused: bool, theme: &Theme) -> Line<'static> {
+    let styled = |label: &str, focused: bool| {
+        let style = if focused {
+            Style::default()
+                .fg(theme.title_text)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.dim_text)
+        };
+        Span::styled(label.to_string(), style)
+    };
+    Line::from(vec![
+        Span::raw("  "),
+        styled("[ Confirm ]", confirm_focused),
+        Span::raw("  "),
+        styled("[ Cancel ]", cancel_focused),
+    ])
+}
+
 /// Draws the open modal over the dashboard (spec 10.9). Called
-/// by `state::draw` after the panels.
+/// by `state::draw` after the panels. Modal state lives in
+/// `AppState` independent of geometry (spec 16.3.5), so a resize
+/// never loses in-progress field values.
 pub fn render_modal(frame: &mut Frame, area: Rect, modal: &Modal, theme: &Theme) {
     let (title, height) = match modal {
-        Modal::Boot(_) => ("Boot QEMU", 9u16),
-        Modal::Port(_) => ("Port Repository", 8u16),
-        Modal::Scaffold(_) => ("Scaffold Project", 8u16),
+        Modal::Boot(_) => ("Boot QEMU", 10u16),
+        Modal::Port(_) => ("Port Repository", 9u16),
+        Modal::Scaffold(_) => ("Scaffold Project", 9u16),
         Modal::Help { .. } => ("Help — Keyboard Bindings", (area.height * 70 / 100).max(6)),
     };
     let rect = centered_rect(area, height);
@@ -620,6 +735,9 @@ pub fn render_modal(frame: &mut Frame, area: Rect, modal: &Modal, theme: &Theme)
     }
     let width = inner.width as usize;
     let mut lines: Vec<Line> = Vec::new();
+    // (confirm stop index, current focus stop) for the button row.
+    // Assigned in every form arm below; the Help arm returns early.
+    let focus_stop: Option<(usize, usize)>;
     let error: Option<&str> = match modal {
         Modal::Boot(f) => {
             lines.push(Line::from(""));
@@ -627,6 +745,7 @@ pub fn render_modal(frame: &mut Frame, area: Rect, modal: &Modal, theme: &Theme)
             lines.push(field_line("Architecture:", &format!("{} ▼", f.arch()), f.field == 1, width));
             lines.push(field_line("Image path:", &f.image, f.field == 2, width));
             lines.push(field_line("Memory (MB):", &f.memory, f.field == 3, width));
+            focus_stop = Some((modal_confirm_index(modal), f.field));
             f.error.as_deref()
         }
         Modal::Port(f) => {
@@ -635,6 +754,7 @@ pub fn render_modal(frame: &mut Frame, area: Rect, modal: &Modal, theme: &Theme)
             lines.push(Line::from(""));
             lines.push(field_line("QEMU instance:", &f.instance, f.field == 1, width));
             lines.push(field_line("Max iterations:", &f.max_iter, f.field == 2, width));
+            focus_stop = Some((modal_confirm_index(modal), f.field));
             f.error.as_deref()
         }
         Modal::Scaffold(f) => {
@@ -646,6 +766,7 @@ pub fn render_modal(frame: &mut Frame, area: Rect, modal: &Modal, theme: &Theme)
             ));
             lines.push(field_line("Name:", &f.name, f.field == 1, width));
             lines.push(field_line("Directory:", &f.dir, f.field == 2, width));
+            focus_stop = Some((modal_confirm_index(modal), f.field));
             f.error.as_deref()
         }
         Modal::Help { scroll } => {
@@ -662,6 +783,15 @@ pub fn render_modal(frame: &mut Frame, area: Rect, modal: &Modal, theme: &Theme)
         }
     };
 
+    // Confirm/Cancel button row (spec 16.3.5): focus stops after
+    // the last field; the focused button renders bold.
+    if let Some((confirm_idx, field)) = focus_stop {
+        lines.push(buttons_line(
+            field == confirm_idx,
+            field == confirm_idx + 1,
+            theme,
+        ));
+    }
     if let Some(err) = error {
         lines.push(Line::from(Span::styled(
             truncate_str(&format!("  {err}"), width),
@@ -669,7 +799,7 @@ pub fn render_modal(frame: &mut Frame, area: Rect, modal: &Modal, theme: &Theme)
         )));
     }
     // Help line pinned to the last inner row.
-    let help_text = "  [Enter] Confirm  [Esc] Cancel";
+    let help_text = "  [Enter] Confirm  [Esc] Cancel  [Tab] Next";
     let help_y = inner.y + inner.height.saturating_sub(1);
     while lines.len() + 1 < inner.height as usize {
         lines.push(Line::from(""));
@@ -805,6 +935,113 @@ mod tests {
     }
 
     #[test]
+    fn modal_inline_validation_fires_per_keystroke() {
+        // Spec 16.3.5: invalid input flags immediately on the
+        // keystroke, without waiting for submit.
+        let o = opts();
+        let mut state = AppState::new(&o);
+        handle_key(&mut state, key(KeyCode::Char('b')), &o);
+        handle_key(&mut state, key(KeyCode::Char('!')), &o);
+        match &state.ui.modal {
+            Some(Modal::Boot(f)) => assert_eq!(
+                f.error.as_deref(),
+                Some("Name must be alphanumeric, hyphens, underscores only."),
+                "inline error appears before any Enter"
+            ),
+            _ => panic!("boot modal expected"),
+        }
+        handle_key(&mut state, key(KeyCode::Backspace), &o);
+        match &state.ui.modal {
+            Some(Modal::Boot(f)) => {
+                assert_eq!(f.error, None, "backspacing to a valid value clears it");
+            }
+            _ => panic!("boot modal expected"),
+        }
+    }
+
+    #[test]
+    fn tab_cycles_to_buttons_and_enter_on_cancel_dismisses() {
+        // Spec 16.3.5: Tab cycles fields AND buttons; Enter on the
+        // focused Cancel dismisses exactly like Escape.
+        let o = opts();
+        let mut state = AppState::new(&o);
+        handle_key(&mut state, key(KeyCode::Char('p')), &o);
+        // Port stops: 0 url, 1 instance, 2 max_iter, 3 Confirm, 4 Cancel.
+        for _ in 0..4 {
+            handle_key(&mut state, key(KeyCode::Tab), &o);
+        }
+        match &state.ui.modal {
+            Some(Modal::Port(f)) => assert_eq!(f.field, 4, "Tab lands on the Cancel stop"),
+            _ => panic!("port modal expected"),
+        }
+        let outcome = handle_key(&mut state, key(KeyCode::Enter), &o);
+        assert_eq!(outcome, KeyOutcome::None);
+        assert!(state.ui.modal.is_none(), "Enter on Cancel dismisses");
+        // Focus wraps from Cancel back to the first field.
+        handle_key(&mut state, key(KeyCode::Char('p')), &o);
+        for _ in 0..5 {
+            handle_key(&mut state, key(KeyCode::Tab), &o);
+        }
+        match &state.ui.modal {
+            Some(Modal::Port(f)) => assert_eq!(f.field, 0, "Tab wraps Cancel -> URL field"),
+            _ => panic!("port modal expected"),
+        }
+    }
+
+    #[test]
+    fn enter_on_confirm_stop_confirms() {
+        let o = opts();
+        let mut state = AppState::new(&o);
+        handle_key(&mut state, key(KeyCode::Char('p')), &o);
+        for c in "https://example.com/repo.git".chars() {
+            handle_key(&mut state, key(KeyCode::Char(c)), &o);
+        }
+        for _ in 0..3 {
+            handle_key(&mut state, key(KeyCode::Tab), &o);
+        }
+        match &state.ui.modal {
+            Some(Modal::Port(f)) => assert_eq!(f.field, 3, "Tab lands on the Confirm stop"),
+            _ => panic!("port modal expected"),
+        }
+        let outcome = handle_key(&mut state, key(KeyCode::Enter), &o);
+        assert!(matches!(outcome, KeyOutcome::Background(_)), "{outcome:?}");
+        assert!(state.ui.modal.is_none());
+    }
+
+    #[test]
+    fn modal_state_survives_resize() {
+        // Spec 16.3.5: resizing with a modal open preserves the
+        // typed field values (state is geometry-independent).
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let o = opts();
+        let mut state = AppState::new(&o);
+        handle_key(&mut state, key(KeyCode::Char('b')), &o);
+        handle_key(&mut state, key(KeyCode::Char('X')), &o);
+        let draw_text = |w: u16, h: u16| {
+            let backend = TestBackend::new(w, h);
+            let mut term = Terminal::new(backend).unwrap();
+            term.draw(|f| crate::state::draw(f, &state, &Theme::dark(), &o))
+                .unwrap();
+            let buffer = term.backend().buffer();
+            let mut out = String::new();
+            for y in 0..buffer.area().height {
+                for x in 0..buffer.area().width {
+                    out.push_str(buffer[(x, y)].symbol());
+                }
+                out.push('\n');
+            }
+            out
+        };
+        let big = draw_text(120, 40);
+        assert!(big.contains("defaultX"), "typed value rendered at 120x40:\n{big}");
+        assert!(big.contains("[ Confirm ]"), "button row rendered:\n{big}");
+        let small = draw_text(80, 24);
+        assert!(small.contains("defaultX"), "typed value survives resize to 80x24:\n{small}");
+        assert!(matches!(state.ui.modal, Some(Modal::Boot(_))));
+    }
+
+    #[test]
     fn port_modal_confirm_launches_background() {
         let o = opts();
         let mut state = AppState::new(&o);
@@ -838,8 +1075,10 @@ mod tests {
             kvm_enabled: false,
             memory_mb: 512,
             uptime_seconds: Some(60),
+            uptime_text: "1m".to_string(),
             ssh_verified: true,
             last_active_ago: Some(0),
+            last_active_text: "just now".to_string(),
         };
         state.apply_qemu(crate::qemu_panel::QemuPanelData {
             instances: vec![inst("alpha"), inst("beta")],
@@ -904,8 +1143,10 @@ mod tests {
                 kvm_enabled: false,
                 memory_mb: 512,
                 uptime_seconds: Some(3600),
+                uptime_text: "1h".to_string(),
                 ssh_verified: true,
                 last_active_ago: Some(3),
+                last_active_text: "3s ago".to_string(),
             }],
             last_updated: Instant::now(),
         });

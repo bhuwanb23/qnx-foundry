@@ -104,6 +104,11 @@ pub struct PortJobFile {
     pub elapsed_seconds: u64,
     #[serde(default)]
     pub build_log_tail: Vec<String>,
+    /// Poller-precomputed elapsed display string (spec 16.5.5):
+    /// filled by `scan()`; empty on raw deserialized jobs (render
+    /// falls back to `elapsed_human()`).
+    #[serde(default, skip_serializing)]
+    pub elapsed_text: String,
 }
 
 impl PortJobFile {
@@ -208,6 +213,9 @@ pub fn scan(jobs_dir: &Path, focus: Option<&str>) -> PortPanelData {
         }
     }
     jobs.sort_by(|a, b| b.start_time_utc.cmp(&a.start_time_utc));
+    for job in &mut jobs {
+        job.elapsed_text = humanize_elapsed(job.elapsed_seconds);
+    }
     let job_count = jobs.len() as u32;
     let last_job = jobs.first().cloned();
     let active_job = focus
@@ -348,7 +356,13 @@ pub fn render(
         return;
     }
 
-    // Header line.
+    // Header line (elapsed text precomputed by the watcher,
+    // spec 16.5.5; fallback for hand-built jobs in tests).
+    let elapsed = if job.elapsed_text.is_empty() {
+        job.elapsed_human()
+    } else {
+        job.elapsed_text.clone()
+    };
     let header = format!(
         "{}  {} {}  Stage {}/12: {}  {}",
         truncate_str(&job.repo_name, 18),
@@ -356,7 +370,7 @@ pub fn render(
         status.label(),
         job.current_stage,
         job.current_stage_name,
-        job.elapsed_human()
+        elapsed
     );
     let header_area = Rect {
         height: 1,

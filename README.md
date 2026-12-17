@@ -939,6 +939,7 @@ foundry dashboard [OPTIONS]
 | `--no-doctor` |  |
 | `--theme` | Color theme: `dark` (default), `light`, or `mono` |
 | `--log` | Write dashboard activity log (JSON lines) to this path |
+| `--perf` |  |
 
 **Exit codes**
 

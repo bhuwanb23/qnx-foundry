@@ -554,6 +554,30 @@ mod tests {
     }
 
     #[test]
+    fn frame_perf_rolls_last_1000_and_summarizes() {
+        // Spec 16.5.5: rolling 1000-frame window over draw times.
+        let mut perf = FramePerf::default();
+        assert!(perf.is_empty());
+        assert_eq!(perf.summary(), "frame —");
+        perf.record(Duration::from_micros(2400));
+        perf.record(Duration::from_micros(3600));
+        assert_eq!(perf.summary(), "frame 3.6ms avg 3.0ms");
+        for _ in 0..1005 {
+            perf.record(Duration::from_millis(1));
+        }
+        assert_eq!(perf.len(), FramePerf::WINDOW);
+        assert_eq!(perf.summary(), "frame 1.0ms avg 1.0ms");
+    }
+
+    #[test]
+    fn panel_index_matches_tab_order() {
+        assert_eq!(PanelId::Health.index(), 0);
+        assert_eq!(PanelId::Qemu.index(), 1);
+        assert_eq!(PanelId::Port.index(), 2);
+        assert_eq!(PanelId::Build.index(), 3);
+    }
+
+    #[test]
     fn focus_cycles_in_tab_order() {
         assert_eq!(PanelId::Health.next(), PanelId::Qemu);
         assert_eq!(PanelId::Qemu.next(), PanelId::Port);

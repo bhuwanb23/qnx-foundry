@@ -95,6 +95,11 @@ pub struct QemuInstanceDisplay {
     pub uptime_seconds: Option<u64>,
     pub ssh_verified: bool,
     pub last_active_ago: Option<u64>,
+    /// Poller-precomputed display strings (spec 16.5.5): the
+    /// render path paints these verbatim instead of recomputing
+    /// humanizations per frame. Empty when the value is absent.
+    pub uptime_text: String,
+    pub last_active_text: String,
 }
 
 /// Panel 2 data (spec 10.5 `QemuPanelData`).
@@ -174,6 +179,10 @@ pub fn collect(
         };
         let last_active_ago = parse_state_time(&state.last_active_utc)
             .map(|t| (now_utc - t).num_seconds().max(0) as u64);
+        let uptime_text = uptime_seconds.map(humanize_uptime).unwrap_or_default();
+        let last_active_text = last_active_ago
+            .map(|s| crate::freshness::humanize_ago(Duration::from_secs(s)))
+            .unwrap_or_default();
         displays.push(QemuInstanceDisplay {
             name: state.name.clone(),
             status,
@@ -193,6 +202,8 @@ pub fn collect(
             uptime_seconds,
             ssh_verified: ssh_verified.get(&state.name).copied().unwrap_or(false),
             last_active_ago,
+            uptime_text,
+            last_active_text,
         });
     }
     (
@@ -347,10 +358,11 @@ pub fn render(
                 .ssh_port
                 .map(|p| p.to_string())
                 .unwrap_or_else(|| "—".to_string());
-            let uptime = inst
-                .uptime_seconds
-                .map(humanize_uptime)
-                .unwrap_or_else(|| "—".to_string());
+            let uptime = if inst.uptime_text.is_empty() {
+                "—".to_string()
+            } else {
+                inst.uptime_text.clone()
+            };
             let text = format!(
                 "{}  {}  {}  {}",
                 crate::state::truncate_str(&inst.name, 16),
@@ -381,10 +393,11 @@ pub fn render(
                 .ssh_port
                 .map(|p| p.to_string())
                 .unwrap_or_else(|| "—".to_string());
-            let uptime = inst
-                .uptime_seconds
-                .map(humanize_uptime)
-                .unwrap_or_else(|| "—".to_string());
+            let uptime = if inst.uptime_text.is_empty() {
+                "—".to_string()
+            } else {
+                inst.uptime_text.clone()
+            };
             let kvm = match inst.status {
                 QemuDisplayStatus::Stopped => "—",
                 _ if inst.kvm_enabled => "✅",
@@ -510,8 +523,10 @@ mod tests {
                     kvm_enabled: true,
                     memory_mb: 512,
                     uptime_seconds: Some(42 * 60),
+                    uptime_text: "42m".to_string(),
                     ssh_verified: true,
                     last_active_ago: Some(3),
+                    last_active_text: "3s ago".to_string(),
                 },
                 QemuInstanceDisplay {
                     name: "arm-test".into(),
@@ -522,8 +537,10 @@ mod tests {
                     kvm_enabled: false,
                     memory_mb: 512,
                     uptime_seconds: None,
+                    uptime_text: String::new(),
                     ssh_verified: false,
                     last_active_ago: None,
+                    last_active_text: String::new(),
                 },
                 QemuInstanceDisplay {
                     name: "old-build".into(),
@@ -534,8 +551,10 @@ mod tests {
                     kvm_enabled: false,
                     memory_mb: 512,
                     uptime_seconds: None,
+                    uptime_text: String::new(),
                     ssh_verified: false,
                     last_active_ago: Some(3600),
+                    last_active_text: "1h ago".to_string(),
                 },
                 QemuInstanceDisplay {
                     name: "broken".into(),
@@ -546,8 +565,10 @@ mod tests {
                     kvm_enabled: false,
                     memory_mb: 512,
                     uptime_seconds: None,
+                    uptime_text: String::new(),
                     ssh_verified: false,
                     last_active_ago: None,
+                    last_active_text: String::new(),
                 },
             ],
             last_updated: now,

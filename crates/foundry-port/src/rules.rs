@@ -1136,6 +1136,93 @@ fn linux_guarded_lines(text: &str) -> Vec<bool> {
     out
 }
 
+/// Lines inside a non-QNX branch — the first branch of
+/// `#ifndef __QNX__` / `#if !defined(__QNX__)`, or an `#elif` whose
+/// condition is itself a `!defined(__QNX__)` test — are exempt
+/// from all rules (spec 16.4.2): that code never compiles on QNX,
+/// so "fixing" it would only churn already-guarded sources. The
+/// `#else` of such a frame is the QNX branch and is NOT exempt.
+/// Index 0 is a dummy (lines are 1-based), mirroring
+/// `linux_guarded_lines`.
+fn qnx_exempt_lines(text: &str) -> Vec<bool> {
+    fn mentions_qnx(expr: &str) -> bool {
+        expr.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .any(|t| t == "__QNX__")
+    }
+    fn cond_is_non_qnx(expr: &str) -> bool {
+        // `!defined(__QNX__)` / `!__QNX__` with whitespace removed.
+        let squashed: String = expr.chars().filter(|c| !c.is_whitespace()).collect();
+        squashed.contains("!defined(__QNX__)") || squashed.contains("!__QNX__")
+    }
+    struct Frame {
+        exempt_branch: Option<usize>,
+        branch: usize,
+    }
+    let mut out: Vec<bool> = vec![false];
+    let mut stack: Vec<Frame> = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix('#') {
+            let rest = rest.trim();
+            let mut words = rest.splitn(2, char::is_whitespace);
+            let kw = words.next().unwrap_or("");
+            let arg = words.next().unwrap_or("").trim();
+            match kw {
+                "ifdef" => {
+                    stack.push(Frame {
+                        exempt_branch: None,
+                        branch: 0,
+                    });
+                    out.push(false);
+                    continue;
+                }
+                "ifndef" => {
+                    stack.push(Frame {
+                        exempt_branch: mentions_qnx(arg).then_some(0),
+                        branch: 0,
+                    });
+                    out.push(false);
+                    continue;
+                }
+                "if" => {
+                    stack.push(Frame {
+                        exempt_branch: cond_is_non_qnx(arg).then_some(0),
+                        branch: 0,
+                    });
+                    out.push(false);
+                    continue;
+                }
+                "elif" => {
+                    if let Some(f) = stack.last_mut() {
+                        f.branch += 1;
+                        if f.exempt_branch.is_none() && cond_is_non_qnx(arg) {
+                            f.exempt_branch = Some(f.branch);
+                        }
+                    }
+                    out.push(false);
+                    continue;
+                }
+                "else" => {
+                    if let Some(f) = stack.last_mut() {
+                        f.branch = usize::MAX;
+                    }
+                    out.push(false);
+                    continue;
+                }
+                "endif" => {
+                    stack.pop();
+                    out.push(false);
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        let exempt = stack.iter().any(|f| f.exempt_branch == Some(f.branch));
+        out.push(exempt);
+    }
+    out
+}
+
 /// Matches with an explicit cache (the pipeline reuses one cache
 /// across loop iterations, §5.16.2).
 pub fn match_diagnostics_cached(
@@ -1158,7 +1245,10 @@ pub fn match_diagnostics_cached(
     // Guard suppression (§12.4 IT-PORT-010): diagnostics inside a
     // `__linux__`-only branch are partitioned out before matching —
     // neither fixed nor unresolved. Their ids are reported back in
-    // `suppressed_by_guard` (and in `suppressed`).
+    // `suppressed_by_guard` (and in `suppressed`). The same applies
+    // to diagnostics inside a non-QNX branch (`#ifndef __QNX__`
+    // first branch etc., spec 16.4.2): that code never compiles on
+    // QNX, so no rule may fire there.
     //
     // §16.1 finding (nlohmann/json): a symbol diagnostic pointing
     // AT a conditional directive line — `#if defined(__linux__) &&
@@ -1170,10 +1260,11 @@ pub fn match_diagnostics_cached(
     let mut suppressed_by_guard: Vec<u64> = Vec::new();
     let effective: Vec<PortDiagnostic> = {
         let mut guard_cache: HashMap<String, Vec<bool>> = HashMap::new();
+        let mut exempt_cache: HashMap<String, Vec<bool>> = HashMap::new();
         let mut text_cache: HashMap<String, String> = HashMap::new();
         let mut kept: Vec<PortDiagnostic> = Vec::new();
         for diag in diagnostics {
-            let guarded = diag.file != "<linker>"
+            let linux_guarded = diag.file != "<linker>"
                 && diag.line >= 1
                 && guard_cache
                     .entry(diag.file.clone())
@@ -1181,6 +1272,15 @@ pub fn match_diagnostics_cached(
                     .get(diag.line as usize)
                     .copied()
                     .unwrap_or(false);
+            let qnx_exempt = diag.file != "<linker>"
+                && diag.line >= 1
+                && exempt_cache
+                    .entry(diag.file.clone())
+                    .or_insert_with(|| qnx_exempt_lines(&read_repo_file(repo, &diag.file)))
+                    .get(diag.line as usize)
+                    .copied()
+                    .unwrap_or(false);
+            let guarded = linux_guarded || qnx_exempt;
             // Only when the directive mentions the diagnosed
             // symbol (the `defined(X)` artifact) — a diagnostic
             // anchored at an unrelated `#ifdef __linux__` line must
@@ -1734,6 +1834,86 @@ mod tests {
             plan.items.iter().map(|i| i.rule_id).collect::<Vec<_>>()
         );
         assert!(!plan.items.iter().any(|i| i.rule_id == 32));
+    }
+
+    #[test]
+    fn qnx_exempt_lines_classify_branches() {
+        // Lines (1-based): 1 #ifndef __QNX__ | 2 epoll include |
+        // 3 #else | 4 qnx branch | 5 #endif | 6 #if !defined(__QNX__)
+        // 7 also exempt | 8 #elif defined(__linux__) | 9 NOT exempt
+        // (elif of a non-QNX frame compiles on QNX) | 10 #endif |
+        // 11 #ifdef __QNX__ | 12 qnx branch not exempt | 13 #endif
+        let text = "\
+#ifndef __QNX__
+#include <sys/epoll.h>
+#else
+int qnx_branch;
+#endif
+#if !defined(__QNX__)
+int also_exempt;
+#elif defined(__linux__)
+int elif_not_exempt;
+#endif
+#ifdef __QNX__
+int qnx_only;
+#endif
+";
+        let e = qnx_exempt_lines(text);
+        assert!(e[2], "first branch of #ifndef __QNX__ is exempt");
+        assert!(!e[4], "#else of #ifndef __QNX__ is QNX code");
+        assert!(e[7], "#if !defined(__QNX__) first branch is exempt");
+        assert!(!e[9], "#elif branch compiles on QNX: not exempt");
+        assert!(!e[12], "#ifdef __QNX__ branch is never exempt");
+    }
+
+    #[test]
+    fn ifndef_qnx_block_is_exempt_from_all_rules() {
+        // Spec 16.4.2 exact example: zero rule matches inside
+        // #ifndef __QNX__, while the same include outside it fires.
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            tmp.path(),
+            "src/guarded.c",
+            "#ifndef __QNX__\n#include <sys/epoll.h>\n#endif\nint guarded_ok(void){return 0;}\n",
+        );
+        write(
+            tmp.path(),
+            "src/plain.c",
+            "#include <sys/epoll.h>\nint plain(void){return 0;}\n",
+        );
+        let mk = |file: &str, line: u32| {
+            PortDiagnostic::new(
+                file.into(),
+                line,
+                1,
+                DiagSeverity::Error,
+                "sys/epoll.h: No such file or directory".into(),
+                None,
+                Vec::new(),
+                Vec::new(),
+                None,
+            )
+        };
+        let guarded = mk("src/guarded.c", 2);
+        let plain = mk("src/plain.c", 1);
+        let guarded_id = guarded.id;
+        let plan = match_diagnostics(&[guarded, plain], tmp.path(), FixStrategy::Patch);
+        assert!(
+            plan.suppressed_by_guard.contains(&guarded_id),
+            "exempt diagnostic partitioned as suppressed_by_guard"
+        );
+        assert!(
+            !plan.items.iter().any(|i| i.file == "src/guarded.c"),
+            "no rule fires inside #ifndef __QNX__: {:?}",
+            plan.items
+        );
+        assert!(
+            plan.items
+                .iter()
+                .any(|i| i.file == "src/plain.c" && i.rule_id == 5),
+            "unguarded include still fixed: {:?}",
+            plan.items
+        );
     }
 
     #[test]
