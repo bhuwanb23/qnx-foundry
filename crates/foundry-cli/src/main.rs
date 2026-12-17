@@ -75,7 +75,7 @@ enum Commands {
         action: Option<Box<commands::trace::TraceAction>>,
     },
     /// Live terminal dashboard (Phase 10).
-    Dashboard,
+    Dashboard(Box<commands::dashboard::DashboardArgs>),
 }
 
 #[tokio::main]

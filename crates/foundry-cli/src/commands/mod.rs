@@ -2,6 +2,7 @@
 
 pub mod analyze;
 pub mod config;
+pub mod dashboard;
 pub mod doctor;
 pub mod migrate;
 pub mod port;
@@ -39,7 +40,7 @@ pub async fn run(command: &Commands, ctx: &Context) -> Result<i32> {
         Commands::Analyze { action } => analyze::run(action.as_ref(), ctx),
         Commands::Qemu { action } => qemu::run(action.as_deref(), ctx).await,
         Commands::Trace { action } => trace::run(action.as_deref(), ctx).await,
-        Commands::Dashboard => stub("dashboard", "Phase 10"),
+        Commands::Dashboard(args) => dashboard::run(args, ctx).await,
     }
 }
 

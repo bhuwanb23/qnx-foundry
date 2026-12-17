@@ -23,8 +23,10 @@ repository = "https://github.com/bhuwanb23/qnx-foundry"
 # Deliberately NOT added yet, with reasons (see docs/dev-environment.md):
 #   git2      - needs libgit2 headers; git CLI is used instead (same API shape)
 #   tree-sitter (+ c/cpp grammars) - needs a host C compiler; Phase 5
-#   ratatui, crossterm, reqwest, owo-colors - their phases
+#   reqwest, owo-colors - their phases
 #   assert_cmd, predicates - add with the CLI integration tests that use them
+#
+# ratatui + crossterm are added in Phase 10 (dashboard TUI, spec 10.11/10.12).
 #
 # tera is added in Phase 3 (scaffold template engine, spec 3.1.5).
 # indicatif is added in Phase 5 (port pipeline progress display, spec 5.3.3).
@@ -56,6 +58,8 @@ tracing-subscriber = { version = "0.3", features = ["json"] }
 tempfile = "3"
 tera = "1"
 indicatif = "0.17"
+ratatui = "0.29"
+crossterm = { version = "0.28", features = ["event-stream"] }
 
 [profile.release]
 lto = true
